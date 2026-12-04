@@ -321,3 +321,20 @@ class TestMessageListLimit:
         assert stored[1]['content'][0] == tool_use
         assert stored[2]['content'][1]['source']['media_type'] == 'image/png'
         assert result['promptsTruncated'] is True
+
+    def test_a_long_list_system_prompt_is_valid_json_within_the_limit(self):
+        """BACK-4483: a list ``system`` over the limit is cut inside its texts and still parses."""
+        cached = {'type': 'ephemeral'}
+        system = [
+            {'type': 'text', 'text': 'A' * 30_000, 'cache_control': cached},
+            {'type': 'text', 'text': 'B' * 30_000},
+        ]
+
+        result = extract_prompts_from_request({'system': system, 'messages': [_user('Hi')]})
+
+        stored = json.loads(result['systemPrompt'])
+        assert len(result['systemPrompt']) <= LIMIT
+        assert len(stored) == 2
+        assert stored[0]['cache_control'] == cached
+        assert any(block['text'].endswith(TRUNCATION_MARKER) for block in stored)
+        assert result['promptsTruncated'] is True

@@ -6,7 +6,6 @@ and Vertex AI SDK middleware implementations.
 """
 
 import datetime
-import hashlib
 import logging
 import re
 import uuid
@@ -15,8 +14,11 @@ from typing import Dict, Any, List, NamedTuple, Optional
 from revenium_middleware import client, get_client, run_async_in_thread, shutdown_event
 from revenium_middleware._core.metering import current_client
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.config import is_debug_enabled
-from revenium_middleware._core.context import _MAX_IDEMPOTENCY_KEY_LENGTH, next_idempotency_key
+from revenium_middleware._core.context import next_idempotency_key
+from revenium_middleware._core.image_record import image_idempotency_key as _image_idempotency_key, image_record_args
+from revenium_middleware._core.metadata_args import common_metadata_args as _build_common_metadata_args
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.fields import (
     extract_field_with_fallback as _core_extract_field_with_fallback,
@@ -374,6 +376,8 @@ async def log_token_usage(
         result = submit_ai_event("completion", completion_args, idempotency_key=idempotency_key)
         logger.debug("Metering call result: %s", result)
         _log_sent("Metering call", result)
+    except RedirectedRecordDropped:
+        pass
     except Exception as e:
         if not shutdown_event.is_set():
             # Create a structured error for better handling
@@ -532,13 +536,6 @@ def _remove_image_share(usage_data: UsageData, image_output: ImageOutput) -> Non
     usage_data.total_token_count = max(usage_data.total_token_count - share, 0)
 
 
-def _image_idempotency_key(main_key: str) -> str:
-    derived = f"{main_key}-image"
-    if len(derived) <= _MAX_IDEMPOTENCY_KEY_LENGTH:
-        return derived
-    return f"{hashlib.sha256(main_key.encode()).hexdigest()}-image"
-
-
 async def _send_with_image_record(send_completion, usage_data: UsageData, usage_metadata: Dict[str, Any],
                                   image_output: ImageOutput, idempotency_key: Optional[str]) -> None:
     """Send the completion, then the image record, even when the completion failed.
@@ -569,126 +566,6 @@ async def _send_with_image_record(send_completion, usage_data: UsageData, usage_
             )
         except Exception as e:
             logger.warning("Image metering call for %s failed: %s", image_transaction_id, e)
-
-
-def _build_common_metadata_args(usage_metadata: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Build common metadata arguments shared across all metering endpoints.
-
-    Extracts trace fields, subscriber data, organization/product names, etc.
-    from usage_metadata and environment variables.
-
-    Returns:
-        Dictionary of common keyword arguments for metering API calls.
-    """
-    args = {}
-
-    organization_name, product_name = extract_org_and_product(usage_metadata)
-    if organization_name:
-        args["organization_name"] = organization_name
-    if product_name:
-        args["product_name"] = product_name
-
-    meta = extract_common_metadata(usage_metadata)
-    if meta["trace_id"]:
-        args["trace_id"] = meta["trace_id"]
-    if meta["task_type"]:
-        args["task_type"] = meta["task_type"]
-    if meta["subscription_id"]:
-        args["subscription_id"] = meta["subscription_id"]
-    if meta["agent"]:
-        args["agent"] = meta["agent"]
-
-    # Trace visualization fields
-    environment = usage_metadata.get("environment") or trace_fields.get_environment()
-    if environment:
-        args["environment"] = environment
-
-    region = usage_metadata.get("region") or trace_fields.get_region()
-    if region:
-        args["region"] = region
-
-    credential_alias = (
-        usage_metadata.get("credential_alias") or
-        usage_metadata.get("credentialAlias") or
-        trace_fields.get_credential_alias()
-    )
-    if credential_alias:
-        args["credential_alias"] = credential_alias
-
-    trace_type = (
-        usage_metadata.get("trace_type") or
-        usage_metadata.get("traceType") or
-        trace_fields.get_trace_type()
-    )
-    if trace_type:
-        if usage_metadata.get("trace_type") or usage_metadata.get("traceType"):
-            trace_type = trace_fields.validate_trace_type(trace_type)
-        if trace_type:
-            args["trace_type"] = trace_type
-
-    trace_name = (
-        usage_metadata.get("trace_name") or
-        usage_metadata.get("traceName") or
-        trace_fields.get_trace_name()
-    )
-    if trace_name:
-        if usage_metadata.get("trace_name") or usage_metadata.get("traceName"):
-            trace_name = trace_fields.validate_trace_name(trace_name)
-        if trace_name:
-            args["trace_name"] = trace_name
-
-    parent_transaction_id = (
-        usage_metadata.get("parent_transaction_id") or
-        usage_metadata.get("parentTransactionId") or
-        trace_fields.get_parent_transaction_id()
-    )
-    if parent_transaction_id:
-        args["parent_transaction_id"] = parent_transaction_id
-
-    transaction_name = trace_fields.get_transaction_name(usage_metadata)
-    if transaction_name:
-        args["transaction_name"] = transaction_name
-
-    retry_number = trace_fields.get_retry_number(usage_metadata)
-    args["retry_number"] = retry_number
-
-    # Subscriber data
-    subscriber_data = {}
-    flat_keys_used = []
-    if "subscriber" in usage_metadata:
-        nested_subscriber = usage_metadata["subscriber"]
-        if isinstance(nested_subscriber, dict):
-            subscriber_data = nested_subscriber.copy()
-    else:
-        subscriber_id = usage_metadata.get("subscriber_id")
-        subscriber_email = usage_metadata.get("subscriber_email")
-        credential_name = usage_metadata.get("subscriber_credential_name")
-        credential_value = usage_metadata.get("subscriber_credential")
-        if subscriber_id:
-            subscriber_data["id"] = subscriber_id
-            flat_keys_used.append("subscriber_id")
-        if subscriber_email:
-            subscriber_data["email"] = subscriber_email
-            flat_keys_used.append("subscriber_email")
-        credential_data = {}
-        if credential_name:
-            credential_data["name"] = credential_name
-            flat_keys_used.append("subscriber_credential_name")
-        if credential_value:
-            credential_data["value"] = credential_value
-            flat_keys_used.append("subscriber_credential")
-        if credential_data:
-            subscriber_data["credential"] = credential_data
-        if flat_keys_used:
-            logger.warning(
-                f"Flat subscriber keys are deprecated: {flat_keys_used}. "
-                "Please use nested 'subscriber' object format."
-            )
-    if subscriber_data:
-        args["subscriber"] = subscriber_data
-
-    return args
 
 
 async def log_image_usage(
@@ -742,50 +619,24 @@ async def log_image_usage(
         transaction_id,
     )
 
-    image_args = {
-        "model": model,
-        "provider": provider,
-        "model_source": model_source,
-        "request_time": request_time,
-        "response_time": response_time,
-        "request_duration": int(request_duration),
-        "transaction_id": transaction_id,
-        "requested_image_count": requested_image_count,
-        "actual_image_count": actual_image_count,
-        "operation_subtype": operation_subtype,
-        "middleware_source": "PYTHON",
-    }
-
-    if resolution:
-        image_args["resolution"] = resolution
-    if quality:
-        image_args["quality"] = quality
-    if style:
-        image_args["style"] = style
-    if aspect_ratio:
-        image_args["aspect_ratio"] = aspect_ratio
-
-    # Add common metadata
-    image_args.update(_build_common_metadata_args(usage_metadata))
-
-    # Ticket ID field
-    ticket_id = trace_fields.get_ticket_id(usage_metadata)
-    if ticket_id:
-        image_args["ticket_id"] = ticket_id
-
-    agent_version = trace_fields.get_agent_version(usage_metadata)
-    if agent_version:
-        image_args["agent_version"] = agent_version
-
-    # Media lineage fields (source attribution for edit-and-regenerate flows)
-    image_args.update(extract_media_lineage_fields(usage_metadata))
-    # Service tier and pricing fields
-    image_args.update(extract_service_tier_fields(usage_metadata, "image"))
-
-    agentic_fields = extract_agentic_job_fields(usage_metadata)
-    extra_body = merge_extra_body(image_args.get("extra_body"), agentic_fields)
-    if extra_body:
-        image_args["extra_body"] = extra_body
+    image_args = image_record_args(
+        transaction_id=transaction_id,
+        model=model,
+        requested_image_count=requested_image_count,
+        actual_image_count=actual_image_count,
+        request_time=request_time,
+        response_time=response_time,
+        request_duration=request_duration,
+        usage_metadata=usage_metadata,
+        provider=provider,
+        model_source=model_source,
+        operation_subtype=operation_subtype,
+        resolution=resolution,
+        quality=quality,
+        style=style,
+        aspect_ratio=aspect_ratio,
+        middleware_source="PYTHON",
+    )
 
     logger.debug("Calling client.ai.create_image with args: %s", sanitize_for_logging(image_args))
 
@@ -796,6 +647,8 @@ async def log_image_usage(
             result = submit_ai_event("image", image_args, idempotency_key=idempotency_key)
         logger.debug("Image metering call result: %s", result)
         _log_sent("Image metering call", result)
+    except RedirectedRecordDropped:
+        pass
     except Exception as e:
         if not shutdown_event.is_set():
             error_details = {
@@ -935,6 +788,8 @@ async def log_video_usage(
             result = submit_ai_event("video", video_args, idempotency_key=idempotency_key)
         logger.debug("Video metering call result: %s", result)
         _log_sent("Video metering call", result)
+    except RedirectedRecordDropped:
+        pass
     except Exception as e:
         if not shutdown_event.is_set():
             error_details = {

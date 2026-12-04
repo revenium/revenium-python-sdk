@@ -41,7 +41,7 @@ from ..common import (
     OperationType,
     UsageData,
     TokenCounts,
-    normalize_stop_reason,
+    answer_stop_reason,
     Provider,
     create_metering_call,
     create_image_metering_call,
@@ -120,8 +120,8 @@ def extract_google_ai_usage_data(
             if hasattr(candidate, "finish_reason"):
                 google_finish_reason = candidate.finish_reason
 
-        stop_reason = normalize_stop_reason(
-            google_finish_reason, Provider.GOOGLE_AI_SDK
+        stop_reason = answer_stop_reason(
+            google_finish_reason, safe_getattr(response, "prompt_feedback"), Provider.GOOGLE_AI_SDK
         )
 
     # Create standardized UsageData
@@ -835,6 +835,7 @@ class _StreamMetering:
         self.accumulated_text = []
         self.model = None
         self.finish_reason = None
+        self.prompt_feedback = None
         self.usage_metadata = None
         self.generated_images = 0
         self.first_chunk_time = None
@@ -906,6 +907,10 @@ class _StreamMetering:
             finish_reason = safe_getattr(candidates[0], "finish_reason")
             if finish_reason:
                 self.finish_reason = finish_reason
+
+        prompt_feedback = safe_getattr(chunk, "prompt_feedback")
+        if prompt_feedback:
+            self.prompt_feedback = prompt_feedback
 
         usage_metadata = safe_getattr(chunk, "usage_metadata")
         if usage_metadata:
@@ -1012,7 +1017,8 @@ class _StreamMetering:
             return _refused_response()
         candidates = [SimpleNamespace(finish_reason=self.finish_reason)] if self.finish_reason else []
         return SimpleNamespace(
-            model_version=self.model, usage_metadata=self.usage_metadata, candidates=candidates
+            model_version=self.model, usage_metadata=self.usage_metadata, candidates=candidates,
+            prompt_feedback=self.prompt_feedback,
         )
 
 

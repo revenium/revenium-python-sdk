@@ -23,6 +23,7 @@ from revenium_middleware._core.prompt_extraction import sanitize_credentials
 from revenium_middleware._core.wire_guards import stored_subscriber_value
 from revenium_middleware._core.metering import StopReason
 from revenium_middleware._metering import ReveniumMetering
+from revenium_middleware._metering._exceptions import APIStatusError
 from revenium_middleware._metering.resources.ai import AIResource, AsyncAIResource
 from revenium_middleware._metering.types.ai_create_completion_params import AICreateCompletionParams
 
@@ -1290,6 +1291,7 @@ STORED_TAG_LENGTHS = [
     ("product_name", 224),
     ("subscriber.id", 255),
     ("subscriber.email", 255),
+    ("model", 255),
 ]
 
 
@@ -1333,6 +1335,31 @@ def test_caller_tags_at_their_limit_are_sent_unchanged(mock_client, caplog, fiel
     assert _field_warnings(caplog) == []
 
 
+@pytest.mark.parametrize("operation", ["completion", "image", "video", "audio"])
+def test_a_model_longer_than_revenium_stores_is_cut_on_every_operation(mock_client, caplog, operation):
+    value = "".join(chr(ord("a") + i % 26) for i in range(300))
+
+    with caplog.at_level(logging.WARNING, logger="revenium_middleware"):
+        submit_ai_event(operation, _usage_args(model=value))
+
+    create = getattr(mock_client.ai, f"create_{operation}")
+    create.assert_called_once()
+    assert create.call_args.kwargs["model"] == value[:255]
+    warnings = _field_warnings(caplog)
+    assert len(warnings) == 1
+    assert "model" in warnings[0].getMessage()
+    assert value[:20] not in caplog.text
+
+
+def test_a_model_that_is_not_text_is_sent_as_given(mock_client, caplog):
+    with caplog.at_level(logging.WARNING, logger="revenium_middleware"):
+        submit_ai_event("completion", _usage_args(model=["a"]))
+
+    mock_client.ai.create_completion.assert_called_once()
+    assert _sent(mock_client)["model"] == ["a"]
+    assert not any("left off the record" in w.getMessage() for w in _field_warnings(caplog))
+
+
 def test_cutting_a_subscriber_field_does_not_change_the_callers_dict(mock_client):
     subscriber = {"id": "i" * 300, "email": "e" * 300, "credential": {"name": "key", "value": "v"}}
     args = _usage_args(subscriber=subscriber)
@@ -1371,3 +1398,79 @@ def test_stop_reason_names_every_stop_reason_create_completion_accepts(declarati
     accepted = typing.get_type_hints(declaration)["stop_reason"]
 
     assert typing.get_args(StopReason) == _literal_values(accepted)
+
+
+# Revenium answers a repeat under the same Idempotency-Key with a different
+# body with a 409 and no Retry-After (idempotency_key_mismatch, permanent), and
+# a repeat still in flight with a 409 and Retry-After (in progress).
+
+class ConflictingMeter:
+    """The real metering client, retrying as configured, on a MockTransport that answers every request 409."""
+
+    def __init__(self, retry_after=None):
+        self.requests = 0
+        headers = {"retry-after": retry_after} if retry_after else {}
+        self._response = lambda: httpx.Response(409, headers=headers, json={"error": "idempotency_key_mismatch"})
+        self.client = ReveniumMetering(
+            api_key="hak_test_dummy_key_for_ci_testing_only",
+            base_url="http://revenium.test/meter/",
+            http_client=httpx.Client(transport=httpx.MockTransport(self._answer)),
+            max_retries=2,
+        )
+
+    def _answer(self, request):
+        self.requests += 1
+        return self._response()
+
+
+@pytest.fixture
+def conflicting_meter(isolated_buffer, monkeypatch):
+    meters = []
+
+    def install(retry_after=None):
+        meter = ConflictingMeter(retry_after)
+        meters.append(meter)
+        monkeypatch.setattr("revenium_middleware._core.metering_submission.current_client", lambda: meter.client)
+        return meter
+
+    yield install
+    for meter in meters:
+        meter.client.close()
+
+
+def _metering_errors():
+    from revenium_middleware._core.metering_status import get_metering_status
+    return get_metering_status().error_count
+
+
+def test_a_409_without_retry_after_is_sent_once(conflicting_meter):
+    """BACK-4438: a refused repeat is permanent, so the client does not send it again."""
+    meter = conflicting_meter()
+
+    with pytest.raises(APIStatusError):
+        submit_ai_event("completion", _completion_args())
+
+    assert meter.requests == 1
+
+
+def test_a_409_with_retry_after_is_still_retried(conflicting_meter, isolated_buffer):
+    meter = conflicting_meter(retry_after="0.001")
+
+    assert submit_ai_event("completion", _completion_args()) is None
+
+    assert meter.requests == 3
+    assert [event.kind for event in isolated_buffer._events] == ["ai"]
+
+
+@pytest.mark.parametrize("refused_repeat_expected, errors_logged", [(True, 0), (False, 1)])
+def test_an_expected_refused_repeat_raises_without_the_permanent_failure_error(
+        conflicting_meter, caplog, refused_repeat_expected, errors_logged):
+    """BACK-4438: the caller that expects a refusal logs it; submit_ai_event still raises and counts it."""
+    conflicting_meter()
+    errors_before = _metering_errors()
+
+    with caplog.at_level(logging.WARNING), pytest.raises(APIStatusError):
+        submit_ai_event("completion", _completion_args(), refused_repeat_expected=refused_repeat_expected)
+
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == errors_logged
+    assert _metering_errors() == errors_before + 1

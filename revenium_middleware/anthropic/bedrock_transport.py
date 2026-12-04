@@ -7,7 +7,8 @@ invocation (InvokeModel, InvokeModelWithResponseStream, Converse,
 ConverseStream) for the Anthropic Claude model family, including Claude
 behind an application inference profile or a Provisioned Throughput, resolved
 once per ARN with GetInferenceProfile or GetProvisionedModelThroughput in the
-background, never on the caller's call.
+background, never on the caller's call. A call made before that lookup answers
+is held and recorded once it does (see ``held_records``).
 
 Activation is opt-in via ``REVENIUM_BEDROCK_TRANSPORT=1`` (canary). The same
 variable is the runtime kill switch: it is re-read on every call, so setting
@@ -29,18 +30,29 @@ import json
 import logging
 import os
 import uuid
-from typing import Any, Dict, Iterator, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Iterator, Optional
 
+from revenium_middleware._core.bedrock_arns import bedrock_transport_flag_set
 from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts
-from revenium_middleware._core.call_ownership import BEDROCK, claim_call_for_transport, with_callback_metadata
+from revenium_middleware._core.call_ownership import (
+    BEDROCK, claim_call_for_transport, has_open_callback, with_callback_metadata,
+)
 from revenium_middleware._core.context import merge_metadata
 from revenium_middleware._core.enforcement import check_enforcement, check_unmetered_call
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
+from revenium_middleware._core.failed_calls import ERROR_STOP_REASON, CallFailure, exception_in_flight
 from revenium_middleware._core.call_context import CallContext
-from revenium_middleware._core.metering import current_client, recorded_under
+from revenium_middleware._core.metering import current_client, on_flush, recorded_under
 from revenium_middleware._core.patch_registry import wrap_once
+from revenium_middleware._core.streamed_reply import TOOL_INPUT, StreamedReply
 from revenium_middleware._core.selective_metering import selectively_unmetered
+from revenium_middleware.anthropic.bedrock_failed_calls import bedrock_failure_of
 from revenium_middleware.anthropic.bedrock_model_names import cap_model_names, recorded_bedrock_model_id
-from revenium_middleware.anthropic.inference_profiles import UNMETERED, InferenceProfileResolver, is_routed_arn
+from revenium_middleware.anthropic.held_records import HeldRecords
+from revenium_middleware.anthropic.inference_profiles import (
+    UNMETERED, CachedRoute, InferenceProfileResolver, RouteState, is_routed_arn,
+)
 
 logger = logging.getLogger("revenium_middleware")
 
@@ -78,7 +90,7 @@ _STOP_REASON_MAP = {
 
 def is_transport_enabled() -> bool:
     """Re-read the flag on every call: this is also the runtime kill switch."""
-    return os.getenv("REVENIUM_BEDROCK_TRANSPORT", "").strip().lower() in ("1", "true")
+    return bedrock_transport_flag_set()
 
 
 @contextlib.contextmanager
@@ -96,11 +108,21 @@ def intercepts_model(model_id: str) -> bool:
     return "anthropic." in model_id
 
 
-_profile_resolver = InferenceProfileResolver(is_claude=intercepts_model)
+def _release_held_records(profile_arn: str) -> None:
+    """Send the calls held for ``profile_arn`` now that a lookup of it finished."""
+    _held_records.release(profile_arn)
+
+
+def _release_all_held_records(wait_seconds: float) -> None:
+    _held_records.release_all(wait_seconds)
+
+
+_profile_resolver = InferenceProfileResolver(is_claude=intercepts_model, on_lookup_finished=_release_held_records)
 
 
 def _forget_profile_lookups_in_flight() -> None:
     _profile_resolver.forget_in_flight()
+    _held_records.forget()
 
 
 if hasattr(os, "register_at_fork"):
@@ -115,6 +137,29 @@ def resolve_application_profile(runtime_client, profile_arn, *, unresolved=UNMET
 def cached_application_profile(profile_arn) -> Optional[str]:
     """The Claude model id ``profile_arn`` routes to when it was already looked up, without a lookup."""
     return _profile_resolver.cached_claude_model_id(profile_arn)
+
+
+def cached_route(profile_arn) -> CachedRoute:
+    """What the shared lookup cache says ``profile_arn`` runs, without a lookup."""
+    return _profile_resolver.cached_route(profile_arn)
+
+
+def lookup_in_flight(profile_arn: str) -> bool:
+    """Whether the shared resolver is looking ``profile_arn`` up right now."""
+    return _profile_resolver.lookup_in_flight(profile_arn)
+
+
+def _new_held_records() -> HeldRecords:
+    return HeldRecords(route_of=cached_route, in_flight=lookup_in_flight)
+
+
+_held_records = _new_held_records()
+on_flush(_release_all_held_records)
+
+
+def held_records() -> HeldRecords:
+    """The calls this process holds until their routed ARN's model is known."""
+    return _held_records
 
 
 def _request_id(response: Any) -> Optional[str]:
@@ -170,6 +215,9 @@ def _emit_completion(
     usage_metadata: Optional[Dict[str, Any]] = None,
     cache_creation_ttl_counts: Optional[Dict[str, int]] = None,
     prompt_fields: Optional[Dict[str, Any]] = None,
+    response_time_dt: Optional[datetime.datetime] = None,
+    broke_off: bool = False,
+    failure: Optional[CallFailure] = None,
 ) -> None:
     from revenium_middleware import run_async_in_thread, shutdown_event
     from revenium_middleware._core import submit_ai_event
@@ -193,7 +241,7 @@ def _emit_completion(
     if usage_metadata is None:
         usage_metadata = merge_metadata(_ambient_usage_metadata())
 
-    response_time_dt = datetime.datetime.now(datetime.timezone.utc)
+    response_time_dt = response_time_dt or datetime.datetime.now(datetime.timezone.utc)
     request_time = request_time_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     response_time = response_time_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     duration_ms = int((response_time_dt - request_time_dt).total_seconds() * 1000)
@@ -230,7 +278,8 @@ def _emit_completion(
         "completion_start_time": completion_start_time,
         "request_duration": duration_ms,
         "time_to_first_token": time_to_first_token,
-        "stop_reason": _STOP_REASON_MAP.get(stop_reason, "END"),
+        "stop_reason": ERROR_STOP_REASON if broke_off else _STOP_REASON_MAP.get(stop_reason, "END"),
+        **(failure.record_fields() if failure else {}),
         "total_token_count": input_tokens + output_tokens,
         "transaction_id": transaction_id,
         "is_streamed": is_streamed,
@@ -278,6 +327,8 @@ def _emit_completion(
         try:
             result = submit_ai_event("completion", completion_args)
             logger.debug("Bedrock transport metering result: %s", result)
+        except RedirectedRecordDropped:
+            pass
         except Exception as exc:  # noqa: BLE001 - metering must never break callers
             if not shutdown_event.is_set():
                 logger.warning("Bedrock transport metering failed: %s", exc)
@@ -299,9 +350,10 @@ def _rewrap_streaming_body(response: Dict[str, Any]) -> bytes:
 class _MeteredEventStream:
     """Pass-through wrapper over a botocore EventStream that meters exactly
     once: on exhaustion, on a mid-stream provider error, on close(), or --
-    as a last resort for abandoned streams -- on garbage collection."""
+    as a last resort for abandoned streams -- on garbage collection.
+    ``finalize`` is handed the error that broke the stream, or None."""
 
-    def __init__(self, inner: Any, on_event, finalize) -> None:
+    def __init__(self, inner: Any, on_event, finalize: Callable[[Optional[Exception]], None]) -> None:
         self._inner = inner
         self._on_event = on_event
         self._finalize = finalize
@@ -312,16 +364,27 @@ class _MeteredEventStream:
     def __iter__(self) -> Iterator[Any]:
         # finally: a provider error mid-stream (throttle, connection reset)
         # still meters the partial usage observed so far -- AWS consumed
-        # tokens even though the stream did not finish.
+        # tokens even though the stream did not finish. The yield stays
+        # outside the try so an error the caller throws in at it, a break or
+        # a close() is never counted as a broken stream.
+        iterator = iter(self._inner)
+        breaking_error: Optional[Exception] = None
         try:
-            for event in self._inner:
+            while True:
+                try:
+                    event = next(iterator)
+                except StopIteration:
+                    return
+                except Exception as error:
+                    breaking_error = error
+                    raise
                 try:
                     self._on_event(event)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Bedrock transport stream parse error: %s", exc)
                 yield event
         finally:
-            self._finish()
+            self._finish(breaking_error)
 
     def close(self) -> None:
         try:
@@ -338,12 +401,12 @@ class _MeteredEventStream:
         except Exception:  # noqa: BLE001 - never raise from a finalizer
             pass
 
-    def _finish(self) -> None:
+    def _finish(self, breaking_error: Optional[Exception] = None) -> None:
         if self._done:
             return
         self._done = True
         try:
-            self._call_context.run_recorded_under(self._metering_client, self._finalize)
+            self._call_context.run_recorded_under(self._metering_client, self._finalize, breaking_error)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Bedrock transport stream metering failed: %s", exc)
 
@@ -354,12 +417,10 @@ class _MeteredEventStream:
 class _StreamUsage:
     __slots__ = ("input_tokens", "output_tokens", "cache_read", "cache_creation",
                  "cache_creation_ttl_counts", "stop_reason", "first_event_dt",
-                 "keep_text", "reply_text", "reply_length")
+                 "reply")
 
     def __init__(self, keep_text: bool = False) -> None:
-        self.keep_text = keep_text
-        self.reply_text = []
-        self.reply_length = 0
+        self.reply = StreamedReply(keep_text)
         self.input_tokens = 0
         self.output_tokens = 0
         self.cache_read = 0
@@ -372,17 +433,39 @@ class _StreamUsage:
         if self.first_event_dt is None:
             self.first_event_dt = datetime.datetime.now(datetime.timezone.utc)
 
-    def add_reply_text(self, text: Any) -> None:
-        """Keep streamed reply text for prompt capture, only while capture is on
-        and only up to one character past the capture cap, which is enough for
-        the cap to cut it and flag it."""
-        from revenium_middleware._core.config import Config
 
-        if not self.keep_text or not isinstance(text, str) or self.reply_length > Config.MAX_PROMPT_LENGTH:
-            return
-        kept = text[:Config.MAX_PROMPT_LENGTH + 1 - self.reply_length]
-        self.reply_text.append(kept)
-        self.reply_length += len(kept)
+def _key_reader(payload: Dict[str, Any], key: str):
+    node = payload.get(key) or {}
+    return lambda name, default: node.get(name, default)
+
+
+def _add_converse_tool_start(start_event: Dict[str, Any], reply: StreamedReply) -> None:
+    tool_use = (start_event.get("start") or {}).get("toolUse")
+    if isinstance(tool_use, dict):
+        holder = {"toolUseId": tool_use.get("toolUseId"), "name": tool_use.get("name"), TOOL_INPUT: {}}
+        reply.start_block(start_event.get("contentBlockIndex"), {"toolUse": holder}, holder)
+
+
+def _add_converse_reasoning(index: Any, reasoning: Dict[str, Any], reply: StreamedReply) -> None:
+    if "redactedContent" in reasoning:
+        holder = {"redactedContent": _BINARY_PLACEHOLDER}
+        reply.start_block(index, {"reasoningContent": holder}, holder)
+        return
+    holder = {"text": ""}
+    reply.start_block(index, {"reasoningContent": {"reasoningText": holder}}, holder)
+    for field in ("text", "signature"):
+        reply.add_to_block(index, field, reasoning.get(field))
+
+
+def _add_converse_delta(delta_event: Dict[str, Any], reply: StreamedReply) -> None:
+    delta = delta_event.get("delta") or {}
+    index = delta_event.get("contentBlockIndex")
+    if isinstance(delta.get("toolUse"), dict):
+        reply.add_to_block(index, TOOL_INPUT, delta["toolUse"].get("input"))
+    elif isinstance(delta.get("reasoningContent"), dict):
+        _add_converse_reasoning(index, delta["reasoningContent"], reply)
+    else:
+        reply.add_text(index, delta.get("text"))
 
 
 def _parse_invoke_chunk(event: Dict[str, Any], usage: _StreamUsage) -> None:
@@ -398,8 +481,10 @@ def _parse_invoke_chunk(event: Dict[str, Any], usage: _StreamUsage) -> None:
         usage.cache_read = message_usage.get("cache_read_input_tokens", 0) or 0
         usage.cache_creation = message_usage.get("cache_creation_input_tokens", 0) or 0
         usage.cache_creation_ttl_counts = extract_cache_creation_ttl_counts(message_usage)
+    elif kind == "content_block_start":
+        usage.reply.start_messages_block(payload.get("index"), _key_reader(payload, "content_block"))
     elif kind == "content_block_delta":
-        usage.add_reply_text(payload.get("delta", {}).get("text"))
+        usage.reply.add_messages_delta(payload.get("index"), _key_reader(payload, "delta"))
     elif kind == "message_delta":
         delta_usage = payload.get("usage", {})
         if delta_usage.get("output_tokens") is not None:
@@ -427,8 +512,10 @@ def _parse_converse_event(event: Dict[str, Any], usage: _StreamUsage) -> None:
             "cacheWriteInputTokens", usage.cache_creation
         )
         usage.cache_creation_ttl_counts = extract_cache_creation_ttl_counts(converse_usage)
+    elif "contentBlockStart" in event:
+        _add_converse_tool_start(event["contentBlockStart"], usage.reply)
     elif "contentBlockDelta" in event:
-        usage.add_reply_text(event["contentBlockDelta"].get("delta", {}).get("text"))
+        _add_converse_delta(event["contentBlockDelta"], usage.reply)
     elif "messageStop" in event:
         usage.stop_reason = event["messageStop"].get("stopReason")
 
@@ -515,6 +602,14 @@ def _capture_enabled() -> bool:
     return is_capture_prompts_enabled()
 
 
+def _flagged_if_cut(fields: Dict[str, Any], reply: StreamedReply, broke_off: bool = False) -> Dict[str, Any]:
+    """fields with prompts_truncated set when the streamed reply was cut before it was rendered
+    or the stream broke off with a reply in hand."""
+    if (reply.was_cut or broke_off) and "output_response" in fields:
+        return dict(fields, prompts_truncated=True)
+    return fields
+
+
 def _captured_fields(operation_name: str, api_params: Dict[str, Any], reply_source: Any) -> Dict[str, Any]:
     """The record's prompt capture fields, empty when capture is off or the
     request or reply cannot be read. ``reply_source`` is the parsed
@@ -541,13 +636,19 @@ def _observe_response(
     request_time_dt: datetime.datetime,
     usage_metadata: Optional[Dict[str, Any]] = None,
     model_id: Optional[str] = None,
+    record: Optional[Callable[..., None]] = None,
 ) -> Dict[str, Any]:
+    """Parse the call's usage, or wrap its stream to parse it, and hand the
+    built record to ``record`` (``_emit_completion`` unless given)."""
     model_id = model_id or api_params.get("modelId", "")
     region = getattr(getattr(instance, "meta", None), "region_name", None)
     transaction_id = _transaction_id(response)
+    outer = exception_in_flight()
 
-    def emit(usage: _StreamUsage, is_streamed: bool, reply_source: Any) -> None:
-        _emit_completion(
+    def emit(usage: _StreamUsage, is_streamed: bool, reply_source: Any,
+             breaking_error: Optional[Exception] = None) -> None:
+        broke_off = breaking_error is not None
+        (record or _emit_completion)(
             model_id=model_id,
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
@@ -561,8 +662,15 @@ def _observe_response(
             completion_start_dt=usage.first_event_dt,
             usage_metadata=usage_metadata,
             cache_creation_ttl_counts=usage.cache_creation_ttl_counts,
-            prompt_fields=_captured_fields(operation_name, api_params, reply_source),
+            prompt_fields=_flagged_if_cut(
+                _captured_fields(operation_name, api_params, reply_source), usage.reply, broke_off),
+            broke_off=broke_off,
+            failure=bedrock_failure_of(breaking_error, outer) if broke_off else None,
         )
+
+    def finishing_stream(usage: _StreamUsage) -> Callable[[Optional[Exception]], None]:
+        return lambda breaking_error: emit(usage, is_streamed=True, reply_source=usage.reply.text(),
+                                           breaking_error=breaking_error)
 
     if operation_name == "InvokeModel":
         raw = _rewrap_streaming_body(response)
@@ -593,7 +701,7 @@ def _observe_response(
         response["body"] = _MeteredEventStream(
             response["body"],
             lambda event: _parse_invoke_chunk(event, usage),
-            lambda: emit(usage, is_streamed=True, reply_source="".join(usage.reply_text)),
+            finishing_stream(usage),
         )
 
     elif operation_name == "ConverseStream":
@@ -601,10 +709,27 @@ def _observe_response(
         response["stream"] = _MeteredEventStream(
             response["stream"],
             lambda event: _parse_converse_event(event, usage),
-            lambda: emit(usage, is_streamed=True, reply_source="".join(usage.reply_text)),
+            finishing_stream(usage),
         )
 
     return response
+
+
+def _supported_model_id(instance, args) -> Optional[str]:
+    """The model id of a Bedrock Runtime call this transport meters when it
+    runs Claude, or None for every other call."""
+    if not is_transport_enabled():
+        return None
+    operation_name = args[0]
+    api_params = args[1] if len(args) > 1 else {}
+    service_name = instance.meta.service_model.service_name
+    if (
+        service_name != "bedrock-runtime"
+        or operation_name not in _SUPPORTED_OPERATIONS
+        or _internal_adapter_call.get()
+    ):
+        return None
+    return api_params.get("modelId", "")
 
 
 def _metered_model_id(instance, args) -> Optional[str]:
@@ -613,18 +738,9 @@ def _metered_model_id(instance, args) -> Optional[str]:
     call, so a gate error can safely fall back to plain pass-through without
     risking a second invocation."""
     try:
-        if not is_transport_enabled():
+        model_id = _supported_model_id(instance, args)
+        if model_id is None:
             return None
-        operation_name = args[0]
-        api_params = args[1] if len(args) > 1 else {}
-        service_name = instance.meta.service_model.service_name
-        if (
-            service_name != "bedrock-runtime"
-            or operation_name not in _SUPPORTED_OPERATIONS
-            or _internal_adapter_call.get()
-        ):
-            return None
-        model_id = api_params.get("modelId", "")
         if intercepts_model(model_id):
             return recorded_bedrock_model_id(model_id)
         if is_routed_arn(model_id):
@@ -635,10 +751,104 @@ def _metered_model_id(instance, args) -> Optional[str]:
         return None
 
 
+def _held_arn(instance, args) -> Optional[str]:
+    """The routed ARN of a call ``_metered_model_id`` turned away whose record
+    this transport holds until the lookup names its model, or None to pass the
+    call through. An attached LangChain callback holds its own record instead.
+    An ARN already known to run another model passes through as before: that
+    answer is final, so it cannot change while the call runs."""
+    try:
+        model_id = _supported_model_id(instance, args)
+        if (
+            not is_routed_arn(model_id)
+            or has_open_callback(BEDROCK)
+            or selectively_unmetered()
+            or cached_route(model_id).state is RouteState.NOT_CLAUDE
+        ):
+            return None
+        return model_id
+    except Exception as exc:  # noqa: BLE001 - never break the caller's request
+        logger.debug("Bedrock transport hold gate error: %s", type(exc).__name__)
+        return None
+
+
+def _is_claude_request(operation_name: str, api_params: Dict[str, Any]) -> bool:
+    """Whether a call whose ARN's model cannot be looked up is recorded under
+    the ARN: an InvokeModel body passed as bytes or a string in the Anthropic
+    Messages shape (it carries ``anthropic_version``), and every Converse call,
+    whatever model the ARN runs, because a Converse request does not name one."""
+    if operation_name in ("Converse", "ConverseStream"):
+        return True
+    body = api_params.get("body")
+    try:
+        request = json.loads(body) if isinstance(body, (str, bytes, bytearray)) else None
+    except ValueError:
+        return False
+    return isinstance(request, dict) and "anthropic_version" in request
+
+
+@dataclass(frozen=True)
+class _HeldTransportRecord:
+    """A raw boto3 call's record, built when the call ended, with its prompt
+    and reply already cut, waiting for the model its routed ARN runs."""
+
+    completion: Dict[str, Any]
+    call_context: CallContext
+    metering_client: Any
+    response_time_dt: datetime.datetime
+    sends_when_unresolved: bool
+    sends_when_not_claude: bool = False
+
+    def send(self, model_id: str) -> bool:
+        self.call_context.run_recorded_under(
+            self.metering_client, _emit_completion,
+            **dict(self.completion, model_id=model_id, response_time_dt=self.response_time_dt))
+        return True
+
+
+def _holding_for(arn: str, claude_request: bool) -> Callable[..., None]:
+    def hold(**completion: Any) -> None:
+        _held_records.hold(arn, _HeldTransportRecord(
+            completion=completion, call_context=CallContext(), metering_client=current_client(),
+            response_time_dt=datetime.datetime.now(datetime.timezone.utc), sends_when_unresolved=claude_request))
+    return hold
+
+
+def _observed_and_claimed(response, instance, args, request_time_dt, usage_metadata, metering_client, model_id,
+                          record=None):
+    try:
+        with recorded_under(metering_client):
+            observed = _observe_response(
+                args[0], args[1] if len(args) > 1 else {}, response, instance,
+                request_time_dt, usage_metadata, model_id=model_id, record=record,
+            )
+        _claim_for_langchain_callback(response)
+        return observed
+    except Exception as exc:  # noqa: BLE001 - metering must never break callers
+        logger.warning("Bedrock transport observation failed: %s", exc)
+        return response
+
+
+def _call_held_until_routed(wrapped, instance, args, kwargs, arn):
+    """Make a call by a routed ARN whose model is not known yet at once, and
+    hold its record until the lookup names the model. Not checked against caps:
+    no cap can be judged before the model is known."""
+    claude_request = _is_claude_request(args[0], args[1] if len(args) > 1 else {})
+    request_time_dt = datetime.datetime.now(datetime.timezone.utc)
+    usage_metadata = _call_usage_metadata()
+    metering_client = current_client()
+    response = wrapped(*args, **kwargs)  # exceptions/retries pass through untouched
+    return _observed_and_claimed(response, instance, args, request_time_dt, usage_metadata, metering_client,
+                                 arn, record=_holding_for(arn, claude_request))
+
+
 def _make_api_call_wrapper(wrapped, instance, args, kwargs):
     model_id = _metered_model_id(instance, args)
     if model_id is None:
-        return wrapped(*args, **kwargs)
+        held_arn = _held_arn(instance, args)
+        if held_arn is None:
+            return wrapped(*args, **kwargs)
+        return _call_held_until_routed(wrapped, instance, args, kwargs, held_arn)
 
     requested_model_id = args[1].get("modelId") if len(args) > 1 else None
     if selectively_unmetered():
@@ -651,18 +861,8 @@ def _make_api_call_wrapper(wrapped, instance, args, kwargs):
     check_enforcement(usage_metadata, model=cap_model_names(model_id, requested_model_id), provider=_PROVIDER_LABEL)
     metering_client = current_client()
     response = wrapped(*args, **kwargs)  # exceptions/retries pass through untouched
-
-    try:
-        with recorded_under(metering_client):
-            observed = _observe_response(
-                args[0], args[1] if len(args) > 1 else {}, response, instance,
-                request_time_dt, usage_metadata, model_id=model_id
-            )
-        _claim_for_langchain_callback(response)
-        return observed
-    except Exception as exc:  # noqa: BLE001 - metering must never break callers
-        logger.warning("Bedrock transport observation failed: %s", exc)
-        return response
+    return _observed_and_claimed(response, instance, args, request_time_dt, usage_metadata, metering_client,
+                                 model_id)
 
 
 def _claim_for_langchain_callback(response: Any) -> None:

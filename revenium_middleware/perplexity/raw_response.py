@@ -17,6 +17,8 @@ import logging
 from types import SimpleNamespace
 
 from revenium_middleware._core.sse_body_tap import _as_attributes
+from revenium_middleware._core import whole_body_tap
+from revenium_middleware._core.whole_body_tap import is_body_read  # noqa: F401
 
 logger = logging.getLogger("revenium_middleware.perplexity")
 
@@ -58,65 +60,12 @@ def decoded_body(body):
         return SimpleNamespace()
 
 
-def is_body_read(raw_response):
-    return getattr(raw_response.http_response, "is_stream_consumed", True)
-
-
-class _WholeBodyTap:
-    """Hands the body to ``on_body`` once, when the caller's first read of it
-    reaches the end. A read abandoned part-way hands over nothing."""
-
-    def __init__(self, on_body):
-        self._on_body = on_body
-        self.started = False
-
-    def finish(self, chunks):
-        try:
-            self._on_body(b"".join(chunks))
-        except Exception as e:
-            logger.warning("Error metering a Perplexity raw response: %s", e)
-
-    def pieces(self, body):
-        self.started = True
-        chunks = []
-        for chunk in body:
-            chunks.append(chunk)
-            yield chunk
-        self.finish(chunks)
-
-    async def apieces(self, body):
-        self.started = True
-        chunks = []
-        async for chunk in body:
-            chunks.append(chunk)
-            yield chunk
-        self.finish(chunks)
-
-
 def tap_whole_body(raw_response, on_body):
-    http_response = raw_response.http_response
-    read_bytes = http_response.iter_bytes
-    tap = _WholeBodyTap(on_body)
-
-    def iter_bytes(chunk_size=None):
-        if tap.started:
-            return read_bytes(chunk_size)
-        return tap.pieces(read_bytes(chunk_size))
-
-    http_response.iter_bytes = iter_bytes
+    whole_body_tap.tap_whole_body(raw_response, on_body, logger, "Perplexity")
 
 
 def tap_async_whole_body(raw_response, on_body):
-    http_response = raw_response.http_response
-    read_bytes = http_response.aiter_bytes
-    tap = _WholeBodyTap(on_body)
-
-    def aiter_bytes(chunk_size=None):
-        if tap.started:
-            return read_bytes(chunk_size)
-        return tap.apieces(read_bytes(chunk_size))
-
-    http_response.aiter_bytes = aiter_bytes
+    whole_body_tap.tap_async_whole_body(raw_response, on_body, logger, "Perplexity")
 
 
 class LazyMeteredResponse:

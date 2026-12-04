@@ -565,14 +565,14 @@ def _broken_stream_record(keyed_records, monkeypatch, call, events_before_cut):
     monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
     stub = CutOffStubAnthropic(events_before_cut)
     with idempotency_block("blk"):
-        with pytest.raises(httpx2.ReadError) as exc_info:
+        with pytest.raises((httpx2.ReadError, anthropic.APIConnectionError)) as exc_info:
             call(stub)
 
-    assert exc_info.value is stub.error
+    assert stub.error in (exc_info.value, exc_info.value.__cause__)
     assert len(keyed_records) == 1, keyed_records
     record, key = keyed_records[0]
     assert record["stop_reason"] == "ERROR"
-    assert "ReadError" in record["error_reason"]
+    assert record["error_reason"] in ("ReadError", "APIConnectionError")
     assert record.get("error_code") is None
     assert record["is_streamed"] is True
     assert key.startswith("blk:err:")

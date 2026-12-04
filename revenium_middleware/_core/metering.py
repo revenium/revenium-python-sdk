@@ -12,7 +12,7 @@ import re
 import http.cookiejar
 import weakref
 from collections import OrderedDict
-from typing import Literal, Awaitable, Any, Dict, Iterator, Optional, Callable, Tuple
+from typing import Literal, Awaitable, Any, Dict, Iterator, List, Optional, Callable, Tuple
 
 import httpx
 
@@ -402,6 +402,26 @@ def metering_key(api_key: str, base_url: Optional[str] = None) -> Iterator[None]
 shutdown_event = threading.Event()
 
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+# At most this, and half the budget, is spent waiting for held records before the rest of a drain.
+_LONGEST_HELD_RECORD_WAIT_SECONDS = 2.0
+
+_flush_releases: List[Callable[[float], None]] = []
+
+
+def on_flush(release: Callable[[float], None]) -> None:
+    """Have ``release(wait_seconds)`` send the records an integration holds,
+    at the start of every exit drain and ``flush_metering()``, before the queue
+    is drained. It may wait up to ``wait_seconds`` for them to be ready."""
+    _flush_releases.append(release)
+
+
+def _release_held_records(deadline: float) -> None:
+    wait_seconds = min(_LONGEST_HELD_RECORD_WAIT_SECONDS, _seconds_left(deadline) / 2)
+    for release in list(_flush_releases):
+        try:
+            release(wait_seconds)
+        except Exception as e:
+            logger.debug("Releasing held metering records failed: %s", e)
 
 
 def _is_valid_budget(budget: float) -> bool:
@@ -489,6 +509,7 @@ def _drain_within(budget: float, deadline: float) -> None:
     # or an overflowed one the buffer has not built yet, would be dropped.
     # The LiteLLM guardrail and proxy callbacks and tool events do not check
     # it and are sent whenever they run.
+    _release_held_records(deadline)
     queued = _drain_worker_queue(deadline)
     lost_before = _overflow_lost_to_deadlines()
     _build_overflow(deadline)
@@ -570,6 +591,7 @@ def flush_metering(timeout_seconds: Optional[float] = None) -> int:
 def _flush_until(deadline: float) -> int:
     if shutdown_event.is_set():
         return 0
+    _release_held_records(deadline)
     lost_before = _overflow_lost_to_deadlines()
     left = _drain_worker_queue(deadline) + _drain_buffer(deadline)
     return left + _overflow_lost_to_deadlines() - lost_before
@@ -607,7 +629,7 @@ _child_exit_flush_armed = False
 _child_exit_flush_lock = threading.Lock()
 
 
-def _arm_child_exit_flush() -> None:
+def arm_child_exit_flush() -> None:
     """In a multiprocessing child, flush when its target returns, which ends the process without atexit."""
     global _child_exit_flush_armed
     if _child_exit_flush_armed:
@@ -692,7 +714,7 @@ def run_async_in_thread(coroutine_or_func, *, gated_by_circuit: bool = True) -> 
     if shutdown_event.is_set():
         logger.warning("Not queueing metering event during shutdown")
         return None
-    _arm_child_exit_flush()
+    arm_child_exit_flush()
 
     if asyncio.iscoroutine(coroutine_or_func):
         coro, blocks_synchronously = coroutine_or_func, False

@@ -1,4 +1,4 @@
-"""What the provider wrappers record for a model call the provider refused or broke off."""
+"""What the provider wrappers record for a model call the provider refused, broke off, or the caller cancelled."""
 
 import hashlib
 import logging
@@ -14,28 +14,37 @@ from revenium_middleware._core.wire_guards import STORED_LENGTHS
 logger = logging.getLogger("revenium_middleware")
 
 ERROR_STOP_REASON = "ERROR"
+CANCELLED_STOP_REASON = "CANCELLED"
 _MAX_ERROR_REASON_LENGTH = STORED_LENGTHS["error_reason"]
 _STATUS_CODE_ATTRIBUTE = object()
 
 
 class CallFailure(NamedTuple):
-    """The error reason, Idempotency-Key and error code of one failed call's record."""
+    """The stop reason, error reason, Idempotency-Key and error code of the
+    record of one call that ended without a full answer."""
 
-    error_reason: str
+    error_reason: Optional[str]
     idempotency_key: str
     error_code: Optional[int] = None
+    stop_reason: str = ERROR_STOP_REASON
 
     def record_fields(self) -> Dict[str, Any]:
         """The fields this failure adds to its usage record; a call with no
-        HTTP error status sends no error code at all."""
-        fields: Dict[str, Any] = {"error_reason": self.error_reason}
+        HTTP error status sends no error code at all, and a cancelled call
+        no error reason."""
+        fields: Dict[str, Any] = {}
+        if self.error_reason is not None:
+            fields["error_reason"] = self.error_reason
         if self.error_code is not None:
             fields["error_code"] = self.error_code
         return fields
 
 
-def _chain(error: Optional[BaseException], excluded=frozenset()):
-    """``error`` and every exception it was raised from or while handling."""
+def exception_chain(error: Optional[BaseException], excluded=frozenset()):
+    """``error`` and every exception it was raised from or while handling.
+
+    The spending-cap check and the LiteLLM status attribution both walk it.
+    """
     pending = [error]
     seen = set(excluded)
     while pending:
@@ -50,8 +59,8 @@ def _chain(error: Optional[BaseException], excluded=frozenset()):
 def raised_from_any(error: BaseException, outer: Optional[BaseException], error_types) -> bool:
     """Whether ``error`` or an exception it was raised from is one of
     ``error_types``, leaving out ``outer``, the call's ``exception_in_flight()``."""
-    earlier = {id(e) for e in _chain(outer)}
-    return any(isinstance(e, error_types) for e in _chain(error, earlier))
+    earlier = {id(e) for e in exception_chain(outer)}
+    return any(isinstance(e, error_types) for e in exception_chain(error, earlier))
 
 
 def _caused_by_spending_cap(error: BaseException, outer: Optional[BaseException] = None) -> bool:
@@ -91,17 +100,17 @@ def _error_code(error: BaseException, status=_STATUS_CODE_ATTRIBUTE) -> Optional
     return status if _is_http_status(status) and status >= 400 else None
 
 
-def _error_idempotency_key() -> str:
-    """A key of its own, so a failed call never takes the key of the
-    caller's idempotency block that its successful rerun must get."""
+def _idempotency_key_of_its_own(tag: str) -> str:
+    """A key of its own, so a failed or cancelled call never takes the key
+    of the caller's idempotency block that its successful rerun must get."""
     suffix = uuid.uuid4().hex
     block_key = get_idempotency_key()
     if block_key is None:
-        return f"err:{suffix}"
-    key = f"{block_key}:err:{suffix[:8]}"
+        return f"{tag}:{suffix}"
+    key = f"{block_key}:{tag}:{suffix[:8]}"
     if len(key) <= _MAX_IDEMPOTENCY_KEY_LENGTH:
         return key
-    return f"{hashlib.sha256(block_key.encode()).hexdigest()}:err:{suffix[:8]}"
+    return f"{hashlib.sha256(block_key.encode()).hexdigest()}:{tag}:{suffix[:8]}"
 
 
 def failure_of(error: BaseException, outer: Optional[BaseException] = None,
@@ -116,11 +125,18 @@ def failure_of(error: BaseException, outer: Optional[BaseException] = None,
     try:
         if _caused_by_spending_cap(error, outer):
             return None
-        return CallFailure(_error_reason(error, status, quotes_request), _error_idempotency_key(),
+        return CallFailure(_error_reason(error, status, quotes_request), _idempotency_key_of_its_own("err"),
                            _error_code(error, status))
     except Exception as e:
         logger.warning("Could not describe a failed call for its usage record: %s", e)
         return None
+
+
+def cancelled_call() -> CallFailure:
+    """The record fields for a call cancelled before the provider answered:
+    stop reason CANCELLED and no error reason, so it is not counted as a
+    failed call."""
+    return CallFailure(None, _idempotency_key_of_its_own("cancel"), stop_reason=CANCELLED_STOP_REASON)
 
 
 def failed_transaction_id() -> str:

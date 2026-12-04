@@ -12,6 +12,8 @@ from .types import (
     UsageData,
     TokenCounts,
     normalize_stop_reason,
+    answer_stop_reason,
+    vertex_finish_reason_name,
     GOOGLE_AI_STOP_REASONS,
     VERTEX_AI_STOP_REASONS,
 )
@@ -76,6 +78,8 @@ __all__ = [
     "UsageData",
     "TokenCounts",
     "normalize_stop_reason",
+    "answer_stop_reason",
+    "vertex_finish_reason_name",
     "GOOGLE_AI_STOP_REASONS",
     "VERTEX_AI_STOP_REASONS",
     # Utils

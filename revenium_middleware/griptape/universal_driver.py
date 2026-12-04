@@ -9,7 +9,7 @@ Supported Providers:
 - Tier 2 (via LiteLLM): Google/Gemini, Cohere, Azure OpenAI, Bedrock, and 100+ others
 """
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Union
 
 import attrs
 from griptape.drivers.prompt.base_prompt_driver import BasePromptDriver
@@ -32,7 +32,16 @@ def _openai_driver_class_for(base_driver: BasePromptDriver) -> type:
     return ReveniumOpenAiDriver
 
 
-def _driver_settings(base_driver: BasePromptDriver, target: type) -> Dict[str, Any]:
+def _openai_embedding_driver_class_for(base_driver: BaseEmbeddingDriver) -> type:
+    from griptape.drivers.embedding.azure_openai_embedding_driver import AzureOpenAiEmbeddingDriver
+    from .openai_embedding_driver import ReveniumAzureOpenAiEmbeddingDriver, ReveniumOpenAiEmbeddingDriver
+
+    if isinstance(base_driver, AzureOpenAiEmbeddingDriver):
+        return ReveniumAzureOpenAiEmbeddingDriver
+    return ReveniumOpenAiEmbeddingDriver
+
+
+def _driver_settings(base_driver: Union[BasePromptDriver, BaseEmbeddingDriver], target: type) -> Dict[str, Any]:
     """Every constructor setting of base_driver that target accepts, keyed by its init alias."""
     return {
         field.alias: getattr(base_driver, field.name)
@@ -41,7 +50,7 @@ def _driver_settings(base_driver: BasePromptDriver, target: type) -> Dict[str, A
     }
 
 
-def _unsupported_settings(base_driver: BasePromptDriver, target: type) -> List[str]:
+def _unsupported_settings(base_driver: Union[BasePromptDriver, BaseEmbeddingDriver], target: type) -> List[str]:
     """Init aliases of base_driver's own fields that target cannot accept."""
     if not attrs.has(type(base_driver)):
         return []
@@ -51,6 +60,17 @@ def _unsupported_settings(base_driver: BasePromptDriver, target: type) -> List[s
         for field in attrs.fields(type(base_driver))
         if field.init and field.alias not in _SERIALIZATION_FIELDS and field.alias not in accepted
     ]
+
+
+def _rebuild_keeping_settings(
+    base_driver: Union[BasePromptDriver, BaseEmbeddingDriver], target: type, usage_metadata: Optional[Dict[str, Any]]
+):
+    dropped = _unsupported_settings(base_driver, target)
+    if dropped:
+        logger.warning(
+            "Wrapping %s: the Revenium driver does not support these settings, so they were not kept: %s",
+            type(base_driver).__name__, ", ".join(dropped))
+    return target(usage_metadata=usage_metadata, **_driver_settings(base_driver, target))
 
 
 class ReveniumDriver:
@@ -244,15 +264,15 @@ class ReveniumDriver:
         
         try:
             if provider == "openai":
-                return self._rebuild_keeping_settings(base_driver, _openai_driver_class_for(base_driver))
+                return _rebuild_keeping_settings(base_driver, _openai_driver_class_for(base_driver), self.usage_metadata)
 
             elif provider == "anthropic":
                 from .anthropic_driver import ReveniumAnthropicDriver
-                return self._rebuild_keeping_settings(base_driver, ReveniumAnthropicDriver)
+                return _rebuild_keeping_settings(base_driver, ReveniumAnthropicDriver, self.usage_metadata)
 
             elif provider == "ollama":
                 from .ollama_driver import ReveniumOllamaDriver
-                return self._rebuild_keeping_settings(base_driver, ReveniumOllamaDriver)
+                return _rebuild_keeping_settings(base_driver, ReveniumOllamaDriver, self.usage_metadata)
 
             else:
                 # For unknown drivers, we can't wrap them yet — fail loudly rather
@@ -269,14 +289,6 @@ class ReveniumDriver:
                 f"the {provider} driver could not be imported ({e}). "
                 f"Construct the driver via ReveniumDriver(model=..., force_provider=...) instead."
             )
-
-    def _rebuild_keeping_settings(self, base_driver: BasePromptDriver, target: type) -> BasePromptDriver:
-        dropped = _unsupported_settings(base_driver, target)
-        if dropped:
-            logger.warning(
-                "Wrapping %s: the Revenium driver does not support these settings, so they were not kept: %s",
-                type(base_driver).__name__, ", ".join(dropped))
-        return target(usage_metadata=self.usage_metadata, **_driver_settings(base_driver, target))
 
     # Delegate all method calls to the wrapped driver
     def __getattr__(self, name):
@@ -315,6 +327,15 @@ class ReveniumEmbeddingDriver:
     Other detected providers (voyageai, cohere, huggingface, ollama, ...) raise
     a ValueError; if unmetered usage is acceptable, use that provider's native
     Griptape embedding driver directly.
+
+    Wrapping an OpenAI or Azure OpenAI embedding driver keeps every setting of
+    the original driver, including a client you passed in; an Azure driver keeps
+    calling your Azure resource. The tokenizer object is shared by identity
+    between the original and the wrapped driver; the wrapped driver builds its
+    own chunker from it, so a chunker you changed on the original is not
+    carried over. A setting the Revenium
+    driver cannot accept, such as an extra field on your own subclass, is dropped
+    with a warning that names it (never its value).
 
     Usage:
         # Auto-detect from model name
@@ -484,17 +505,9 @@ class ReveniumEmbeddingDriver:
         
         try:
             if provider == "openai":
-                from .openai_embedding_driver import ReveniumOpenAiEmbeddingDriver
-                # Extract parameters from base driver
-                wrapped = ReveniumOpenAiEmbeddingDriver(
-                    model=base_driver.model,
-                    api_key=getattr(base_driver, 'api_key', None),
-                    base_url=getattr(base_driver, 'base_url', None),
-                    organization=getattr(base_driver, 'organization', None),
-                    usage_metadata=self.usage_metadata
-                )
-                return wrapped
-                
+                return _rebuild_keeping_settings(
+                    base_driver, _openai_embedding_driver_class_for(base_driver), self.usage_metadata)
+
             else:
                 # Revenium metering currently only supports wrapping OpenAI embedding
                 # drivers — fail loudly rather than silently returning an unmetered driver.

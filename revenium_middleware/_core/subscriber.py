@@ -80,10 +80,7 @@ def subscriber_with_credential_alias(subscriber, credential_alias):
         return subscriber
     alias = credential_alias.strip()
 
-    # Imported here: the metering client imports this module while its own package is initialising.
-    from revenium_middleware._metering._types import NotGiven
-
-    if subscriber is None or isinstance(subscriber, NotGiven):
+    if _is_absent(subscriber):
         return {"credential": {"name": alias}}
     if not isinstance(subscriber, dict):
         logger.debug("Credential alias not applied: subscriber is not a dict")
@@ -101,6 +98,55 @@ def subscriber_with_credential_alias(subscriber, credential_alias):
         return subscriber
 
     return {**subscriber, "credential": {**credential, "name": alias}}
+
+
+def subscriber_with_flat_identity(subscriber, subscriber_email, subscriber_id):
+    """
+    Return the subscriber to send, carrying a flat subscriber email and id inside it.
+
+    The metering API declares only the nested ``subscriber`` object on the media
+    endpoints, so a flat ``subscriber_email`` / ``subscriber_id`` travels as
+    ``subscriber.email`` / ``subscriber.id``. A non-blank value already on the
+    nested subscriber wins over the flat one. The caller's dicts are never
+    modified.
+
+    Args:
+        subscriber: The subscriber as given (a dict, NOT_GIVEN or None)
+        subscriber_email: The flat email; anything other than a non-blank str is ignored
+        subscriber_id: The flat id; anything other than a non-blank str or an int is ignored
+
+    Returns:
+        The subscriber unchanged when no flat value is usable or the caller's
+        subscriber is not a dict; otherwise a copy with each usable flat value
+        filling the key the nested subscriber leaves blank.
+    """
+    flat_identity = {}
+    if _is_non_blank_str(subscriber_email):
+        flat_identity["email"] = subscriber_email
+    if _is_non_blank_str(subscriber_id) or type(subscriber_id) is int:
+        flat_identity["id"] = subscriber_id
+    if not flat_identity:
+        return subscriber
+
+    if _is_absent(subscriber):
+        return flat_identity
+    if not isinstance(subscriber, dict):
+        logger.debug("Flat subscriber email and id not applied: subscriber is not a dict")
+        return subscriber
+
+    missing = {key: value for key, value in flat_identity.items() if not _is_identity(subscriber.get(key))}
+    return {**subscriber, **missing}
+
+
+def _is_non_blank_str(value) -> bool:
+    return isinstance(value, str) and value.strip() != ""
+
+
+def _is_absent(subscriber) -> bool:
+    # Imported here: the metering client imports this module while its own package is initialising.
+    from revenium_middleware._metering._types import NotGiven
+
+    return subscriber is None or isinstance(subscriber, NotGiven)
 
 
 def _is_non_empty_str(value) -> bool:

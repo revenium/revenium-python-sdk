@@ -7,9 +7,7 @@ call must carry the metadata for its record and its spending-cap check.
 
 Each import configuration runs once, in a fresh interpreter, with every
 scenario below; the tests read its outcomes. Perplexity is an httpx
-MockTransport that keeps every request body. The legacy OpenAI-client
-``completions.create`` is not covered: Perplexity has no text-completion
-endpoint, so it is not a Perplexity entry point.
+MockTransport that keeps every request body. Every request a Perplexity-bound client sends is checked, named or not.
 """
 import json
 import os
@@ -53,6 +51,19 @@ NATIVE_UNMETERED_CALLS = (
 )
 NATIVE_CALLS = ("native_chat", "async_native_chat", "native_responses", "async_native_responses") + \
     NATIVE_UNMETERED_CALLS
+UNWRAPPED_OPENAI_CLIENT_CALLS = (
+    "beta_responses_create", "async_beta_responses_create", "responses_compact", "async_responses_compact",
+    "responses_input_tokens_count", "async_responses_input_tokens_count", "legacy_completions_create",
+    "async_legacy_completions_create",
+)
+DEFINED_SINCE_OPENAI_2 = (
+    "beta_responses_create", "async_beta_responses_create", "responses_compact", "async_responses_compact",
+    "responses_input_tokens_count", "async_responses_input_tokens_count",
+)
+RAW_OPENAI_CLIENT_CALLS = ("raw_post", "async_raw_post")
+RAW_NATIVE_CALLS = ("native_raw_post", "async_native_raw_post")
+ABSENT = "absent"
+PERPLEXITY_INTEGRATION_LOADED = "perplexity_integration_loaded"
 FORMS = ("keyword", "extra_body")
 OPENAI_ONLY_CALLS = ("responses_create", "responses_parse", "chat_parse", "embeddings")
 RECORDED_RESPONSES_CALLS = ("responses_create", "async_responses_create", "responses_stream_true")
@@ -61,7 +72,7 @@ RECORDED_RESPONSES_CALLS = ("responses_create", "async_responses_create", "respo
 REFUSED_WITHOUT_THE_OPENAI_INTEGRATION = {"responses_stream_helper", "async_responses_stream_helper"}
 
 _PROBE = textwrap.dedent("""
-    import asyncio, copy, importlib, json, sys
+    import asyncio, copy, importlib, inspect, json, sys
     from unittest.mock import MagicMock, patch
 
     import httpx
@@ -73,6 +84,7 @@ _PROBE = textwrap.dedent("""
     )
 
     OPENAI_BASE_URL = "https://api.openai.com/v1"
+    PERPLEXITY_INTEGRATION_LOADED = "perplexity_integration_loaded"
     SETUP = json.loads(sys.argv[1])
     META = SETUP["metadata"]
     BODIES = []
@@ -150,6 +162,28 @@ _PROBE = textwrap.dedent("""
         return asyncio.run(coroutine)
 
 
+    ABSENT = "absent"
+
+
+    def settled(result):
+        return run(result) if inspect.iscoroutine(result) else result
+
+
+    def call_if_defined(client, path, **kwargs):
+        method = client
+        for name in path.split("."):
+            method = getattr(method, name, None)
+            if method is None:
+                return ABSENT
+        return settled(method(**kwargs))
+
+
+    def raw_post(client, metadata):
+        options = {"extra_json": metadata["extra_body"]} if "extra_body" in metadata else {}
+        return settled(client.post("/anything", cast_to=httpx.Response, body={"model": PERPLEXITY_MODEL},
+                                   options=options))
+
+
     def sync_stream_helper(**metadata):
         with openai_client().responses.stream(**RESPONSES, **metadata) as stream:
             list(stream)
@@ -195,6 +229,25 @@ _PROBE = textwrap.dedent("""
         "async_native_browser_session": lambda m: run(async_native_client().browser.sessions.create(**m)),
         "plain_openai_responses_create": lambda m: openai_client("https://api.openai.com/v1").responses.create(
             **RESPONSES, **m),
+        "beta_responses_create": lambda m: call_if_defined(openai_client(), "beta.responses.create", **RESPONSES, **m),
+        "async_beta_responses_create": lambda m: call_if_defined(
+            async_openai_client(), "beta.responses.create", **RESPONSES, **m),
+        "responses_compact": lambda m: call_if_defined(openai_client(), "responses.compact", **RESPONSES, **m),
+        "async_responses_compact": lambda m: call_if_defined(
+            async_openai_client(), "responses.compact", **RESPONSES, **m),
+        "responses_input_tokens_count": lambda m: call_if_defined(
+            openai_client(), "responses.input_tokens.count", **RESPONSES, **m),
+        "async_responses_input_tokens_count": lambda m: call_if_defined(
+            async_openai_client(), "responses.input_tokens.count", **RESPONSES, **m),
+        "legacy_completions_create": lambda m: call_if_defined(
+            openai_client(), "completions.create", model=PERPLEXITY_MODEL, prompt="hi", **m),
+        "async_legacy_completions_create": lambda m: call_if_defined(
+            async_openai_client(), "completions.create", model=PERPLEXITY_MODEL, prompt="hi", **m),
+        "raw_post": lambda m: raw_post(openai_client(), m),
+        "async_raw_post": lambda m: raw_post(async_openai_client(), m),
+        "native_raw_post": lambda m: raw_post(native_client(), m),
+        "async_native_raw_post": lambda m: raw_post(async_native_client(), m),
+        "plain_openai_raw_post": lambda m: raw_post(openai_client(OPENAI_BASE_URL), m),
     }
 
 
@@ -236,8 +289,8 @@ _PROBE = textwrap.dedent("""
             for kwargs in ([shared] * scenario["repeat"] if shared is not None
                            else [metadata_kwargs(scenario["form"], META)] * scenario["repeat"]):
                 try:
-                    CALLS[scenario["call"]](kwargs)
-                    errors.append(None)
+                    result = CALLS[scenario["call"]](kwargs)
+                    errors.append(ABSENT if result is ABSENT else None)
                 except Exception as exc:
                     errors.append(type(exc).__name__)
             wait_until_idle(10.0)
@@ -249,6 +302,7 @@ _PROBE = textwrap.dedent("""
                 "cap_checks": len(checks) - checks_before,
                 "shared_kwargs_after": shared,
             }
+    outcomes[PERPLEXITY_INTEGRATION_LOADED] = "revenium_middleware.perplexity" in sys.modules
     print(json.dumps(outcomes))
 """)
 
@@ -257,6 +311,7 @@ METADATA = {
                    "credential": {"name": "prod-key", "value": CREDENTIAL_VALUE}},
     "organizationName": ORGANIZATION,
 }
+WITHOUT_METADATA = {"search_mode": "web"}
 BREACHED_FOR_THE_SUBSCRIBER = breached_rule(4369, scoped("SUBSCRIBER", "IS", SUBSCRIBER_EMAIL))
 ALLOWING = breached_rule(4369, scoped("AGENT", "IS", "nobody"))
 
@@ -282,6 +337,11 @@ def _scenarios():
     scenarios.append(_scenario("keyword_wins:stream_helper", "responses_stream_helper", shared_kwargs=conflicting))
     scenarios.append(_scenario("reused_extra_body", "responses_create", repeat=2,
                                shared_kwargs={"extra_body": {"usage_metadata": METADATA}}))
+    scenarios += [_scenario(f"leak:extra_body:{call}", call) for call in UNWRAPPED_OPENAI_CLIENT_CALLS]
+    scenarios += [_scenario(f"raw:{call}", call, shared_kwargs={"extra_body": {"usage_metadata": METADATA}})
+                  for call in RAW_OPENAI_CLIENT_CALLS + RAW_NATIVE_CALLS + ("plain_openai_raw_post",)]
+    scenarios += [_scenario(f"raw_without_metadata:{call}", call, shared_kwargs={"extra_body": WITHOUT_METADATA})
+                  for call in RAW_OPENAI_CLIENT_CALLS + RAW_NATIVE_CALLS]
     return scenarios
 
 
@@ -439,10 +499,88 @@ def test_native_calls_the_sdk_does_not_meter_send_no_record(outcomes):
         assert outcome["cap_checks"] == 0, call
 
 
-@pytest.mark.parametrize("config", BOTH_ORDERS)
+def test_a_native_client_with_only_the_openai_integration_sends_no_revenium_metadata(outcomes):
+    result = outcomes(OPENAI_ONLY)
+
+    assert result[PERPLEXITY_INTEGRATION_LOADED] is False
+    for call in NATIVE_CALLS:
+        outcome = result[f"leak:extra_body:{call}"]
+        assert outcome["errors"] == [None], f"{call}: {outcome['errors']}"
+        _assert_clean(outcome, call)
+        assert outcome["records"] == [], call
+        assert outcome["cap_checks"] == 0, call
+
+        refused = result[f"leak:keyword:{call}"]
+        assert refused["errors"] == ["TypeError"], call
+        assert refused["bodies"] == [], call
+
+
+@pytest.mark.parametrize("config", list(IMPORTS))
 def test_a_plain_openai_responses_call_keeps_extra_body_untouched(outcomes, config):
     outcome = outcomes(config)["plain_openai"]
 
     assert outcome["errors"] == [None]
     assert [json.loads(body) for body in outcome["bodies"]] == [
         {"model": "sonar", "input": "hi", "usage_metadata": METADATA}]
+
+
+def _installed_openai_major():
+    import openai
+    return int(openai.__version__.split(".")[0])
+
+
+@pytest.mark.parametrize("config", list(IMPORTS))
+def test_unwrapped_perplexity_bound_openai_calls_send_no_revenium_metadata(outcomes, config):
+    result = outcomes(config)
+
+    for call in UNWRAPPED_OPENAI_CLIENT_CALLS:
+        outcome = result[f"leak:extra_body:{call}"]
+        label = f"{config} {call}"
+        if outcome["errors"] == [ABSENT]:
+            assert call not in DEFINED_SINCE_OPENAI_2 or _installed_openai_major() < 2, \
+                f"{label}: the openai under test should define this call"
+            continue
+        _assert_clean(outcome, label)
+
+
+@pytest.mark.parametrize("config", list(IMPORTS))
+def test_any_request_a_perplexity_client_sends_carries_no_revenium_metadata(outcomes, config):
+    result = outcomes(config)
+
+    for call in RAW_OPENAI_CLIENT_CALLS + RAW_NATIVE_CALLS:
+        outcome = result[f"raw:{call}"]
+        label = f"{config} {call}"
+        assert outcome["errors"] == [None], f"{label}: {outcome['errors']}"
+        _assert_clean(outcome, label)
+        assert outcome["shared_kwargs_after"] == {"extra_body": {"usage_metadata": METADATA}}, label
+
+
+@pytest.mark.parametrize("config", WITH_THE_PERPLEXITY_INTEGRATION)
+def test_a_native_request_without_revenium_metadata_goes_out_as_it_would_without_the_sdk(outcomes, config):
+    without_the_perplexity_integration = outcomes(OPENAI_ONLY)
+    result = outcomes(config)
+
+    for call in RAW_NATIVE_CALLS:
+        scenario = f"raw_without_metadata:{call}"
+        assert result[scenario]["errors"] == [None], call
+        assert result[scenario]["bodies"] == without_the_perplexity_integration[scenario]["bodies"], call
+        assert [json.loads(body) for body in result[scenario]["bodies"]] == [
+            {"model": "sonar", **WITHOUT_METADATA}], call
+
+
+@pytest.mark.parametrize("config", list(IMPORTS))
+def test_a_perplexity_bound_raw_post_without_revenium_metadata_keeps_its_extra_body(outcomes, config):
+    result = outcomes(config)
+
+    for call in RAW_OPENAI_CLIENT_CALLS:
+        outcome = result[f"raw_without_metadata:{call}"]
+        assert outcome["errors"] == [None], call
+        assert [json.loads(body) for body in outcome["bodies"]] == [{"model": "sonar", **WITHOUT_METADATA}], call
+
+
+@pytest.mark.parametrize("config", list(IMPORTS))
+def test_a_plain_openai_raw_post_keeps_extra_body_untouched(outcomes, config):
+    outcome = outcomes(config)["raw:plain_openai_raw_post"]
+
+    assert outcome["errors"] == [None]
+    assert [json.loads(body) for body in outcome["bodies"]] == [{"model": "sonar", "usage_metadata": METADATA}]

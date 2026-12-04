@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-from revenium_middleware._core import enforcement, tool_event_transport
+from revenium_middleware._core import enforcement, outcomes, tool_event_transport
 
 URL = "https://api.test/v2/api/ai/enforcement-rules/team-1"
 
@@ -105,6 +105,7 @@ def reset_refresh_cooldown(monkeypatch):
     otherwise suppress the refresh in whichever test ran next.
     """
     monkeypatch.setattr(enforcement, "_refresh_cooldown_until", 0.0)
+    monkeypatch.setattr(enforcement, "_inspection_cooldown_until", 0.0)
 
 
 @pytest.fixture(autouse=True)
@@ -382,6 +383,55 @@ def isolated_metering(monkeypatch):
         client.close()
     reset_metering_status()
     delivery_circuit.reset()
+
+
+PROCESS_KEY = "hak_fake_emit_delivery_process_key"
+
+
+def _process_client_modules():
+    import revenium_middleware
+    import revenium_middleware._core as core
+    from revenium_middleware._core import metering
+
+    return [metering] + [module for module in (revenium_middleware, core) if hasattr(module, "client")]
+
+
+@pytest.fixture()
+def process_client(monkeypatch):
+    """Lets a test call initialize_metering(); the process client and its re-exports are restored after."""
+    from revenium_middleware._core import metering
+
+    for module in _process_client_modules():
+        monkeypatch.setattr(module, "client", module.client)
+    built = []
+
+    def initialize(base_url):
+        metering.initialize_metering(api_key=PROCESS_KEY, base_url=base_url)
+        built.append(metering.client)
+
+    yield initialize
+    for client in built:
+        client.close()
+
+
+@pytest.fixture()
+def no_process_client(monkeypatch):
+    """No process-wide metering client, and no environment key to build one from, for the whole test."""
+    for module in _process_client_modules():
+        monkeypatch.setattr(module, "client", None)
+    monkeypatch.delenv("REVENIUM_METERING_API_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def reset_several_teams_warnings():
+    """Forget which accounts were warned about having several teams, around every test.
+
+    The warn-once set is module state mutated in place, so an account warned in
+    one test would otherwise stay silent in whichever test ran next.
+    """
+    outcomes._accounts_warned_about_several_teams.clear()
+    yield
+    outcomes._accounts_warned_about_several_teams.clear()
 
 
 @pytest.fixture(autouse=True)

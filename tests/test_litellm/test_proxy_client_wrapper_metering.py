@@ -54,7 +54,9 @@ from revenium_middleware.litellm.proxy import _metering_owner  # noqa: E402
 from revenium_middleware.litellm.proxy.guardrail import ReveniumGuardrail  # noqa: E402
 from revenium_middleware.litellm.proxy.middleware import MiddlewareHandler  # noqa: E402
 
-from .fake_openai_upstream import EMBEDDING_USAGE, USAGE, api_base, start_upstream  # noqa: E402
+from .fake_openai_upstream import (  # noqa: E402
+    DROPPED_STREAM_MODEL, EMBEDDING_USAGE, REFUSED_MODEL, USAGE, api_base, start_upstream
+)
 
 # hosted_vllm rather than openai: it keeps /v1/messages on the chat-completions
 # bridge, which calls litellm.acompletion, where an OpenAI model would go to the
@@ -72,6 +74,12 @@ RESPONSES_BRIDGE_ALIAS = "back-3918-responses-bridge"
 # litellm.acompletion, so only the guardrail sees these calls.
 RESPONSES_NATIVE_ALIAS = "back-4001-responses-native"
 EMBEDDING_ALIAS = "back-3918-embedding"
+# LiteLLM's OpenAI text handler streams on any truthy ``stream``.
+TEXT_OPENAI_ALIAS = "text-completion-openai"
+# mock_response answers without a stream unless ``stream is True``, as a strict provider path does.
+PLAIN_ANSWER_ALIAS = "text-completion-plain-answer"
+REFUSED_TEXT_ALIAS = "text-completion-refused"
+DROPPED_STREAM_ALIAS = "text-completion-dropped-stream"
 
 GUARDRAIL_SOURCE = "GUARDRAIL"
 CLIENT_WRAPPER_SOURCE = "PYTHON"
@@ -97,6 +105,10 @@ def _deployment(alias, model, upstream):
     }
 
 
+def _with_mock_response(deployment):
+    return {**deployment, "litellm_params": {**deployment["litellm_params"], "mock_response": "hello"}}
+
+
 STREAM_USAGE_SETTINGS = {
     "readme": {},
     "without-stream-usage": {"general_settings": {"always_include_stream_usage": False}},
@@ -112,6 +124,10 @@ def _readme_config(upstream, extra_settings):
             _deployment(RESPONSES_BRIDGE_ALIAS, "ovhcloud/back-3918-model", upstream),
             _deployment(RESPONSES_NATIVE_ALIAS, "openai/back-3918-model", upstream),
             _deployment(EMBEDDING_ALIAS, "hosted_vllm/back-3918-embedding-model", upstream),
+            _deployment(TEXT_OPENAI_ALIAS, "text-completion-openai/back-3918-instruct-model", upstream),
+            _with_mock_response(_deployment(PLAIN_ANSWER_ALIAS, "hosted_vllm/back-3918-model", upstream)),
+            _deployment(REFUSED_TEXT_ALIAS, "hosted_vllm/" + REFUSED_MODEL, upstream),
+            _deployment(DROPPED_STREAM_ALIAS, "hosted_vllm/" + DROPPED_STREAM_MODEL, upstream),
         ],
         "guardrails": [
             {
@@ -360,6 +376,66 @@ def _usage_in(chunks):
     return [(chunk["usage"]["prompt_tokens"], chunk["usage"]["completion_tokens"]) for chunk in chunks if chunk.get("usage")]
 
 
+ABSENT = object()
+STREAM_TRUE = [pytest.param(True, id="true")]
+TRUTHY_NOT_TRUE = [pytest.param(1, id="one"), pytest.param("true", id="string-true")]
+NOT_ASKED = [pytest.param(False, id="false"), pytest.param(ABSENT, id="absent")]
+
+
+def _rows_for(alias, streams, status, row):
+    return [pytest.param(alias, stream.values[0], status, [row], id="{}-{}".format(alias, stream.id))
+            for stream in streams]
+
+
+TEXT_COMPLETION_ROWS = [
+    *_rows_for(CHAT_ALIAS, STREAM_TRUE, 200, (CLIENT_WRAPPER_SOURCE, True, "END")),
+    *_rows_for(CHAT_ALIAS, TRUTHY_NOT_TRUE, 500, (GUARDRAIL_SOURCE, False, "ERROR")),
+    *_rows_for(CHAT_ALIAS, NOT_ASKED, 200, (GUARDRAIL_SOURCE, False, "END")),
+    *_rows_for(TEXT_OPENAI_ALIAS, STREAM_TRUE, 200, (CLIENT_WRAPPER_SOURCE, True, "END")),
+    *_rows_for(TEXT_OPENAI_ALIAS, TRUTHY_NOT_TRUE, 500, (GUARDRAIL_SOURCE, False, "ERROR")),
+    *_rows_for(TEXT_OPENAI_ALIAS, NOT_ASKED, 200, (GUARDRAIL_SOURCE, False, "END")),
+    *_rows_for(PLAIN_ANSWER_ALIAS, TRUTHY_NOT_TRUE, 200, (GUARDRAIL_SOURCE, False, "END")),
+    *_rows_for(PLAIN_ANSWER_ALIAS, NOT_ASKED, 200, (GUARDRAIL_SOURCE, False, "END")),
+    *_rows_for(REFUSED_TEXT_ALIAS, STREAM_TRUE, 400, (GUARDRAIL_SOURCE, True, "ERROR")),
+    *_rows_for(REFUSED_TEXT_ALIAS, TRUTHY_NOT_TRUE, 500, (GUARDRAIL_SOURCE, False, "ERROR")),
+    *_rows_for(REFUSED_TEXT_ALIAS, NOT_ASKED, 400, (GUARDRAIL_SOURCE, False, "ERROR")),
+]
+
+
+class TestATextCompletionIsMeteredOnce:
+    """One row per ``/v1/completions`` call, whichever ``stream`` value it sends and however the provider answers."""
+
+    @pytest.mark.parametrize("alias, stream, status, expected_rows", TEXT_COMPLETION_ROWS)
+    def test_one_row_per_call_for_every_stream_value(self, proxy, metered_rows, alias, stream, status, expected_rows):
+        body = {"model": alias, "prompt": "hi"}
+        if stream is not ABSENT:
+            body["stream"] = stream
+
+        response = proxy.post("/v1/completions", json=body, headers=SUBSCRIBER_HEADERS)
+
+        rows = metered_rows(expected_rows[0][0])
+        assert (response.status_code, _outcomes(rows)) == (status, expected_rows)
+
+    @pytest.mark.parametrize("stream", TRUTHY_NOT_TRUE)
+    def test_a_plain_answer_row_carries_its_tokens_and_the_subscriber(self, proxy, metered_rows, stream):
+        _post(proxy, "/v1/completions", {"model": PLAIN_ANSWER_ALIAS, "prompt": "hi", "stream": stream})
+
+        rows = metered_rows(GUARDRAIL_SOURCE)
+        assert [(row["subscriber"]["id"], row["input_token_count"] > 0, row["output_token_count"] > 0)
+                for row in rows] == [(SUBSCRIBER_ID, True, True)]
+
+    def test_a_stream_the_provider_drops_after_one_chunk_is_one_error_row(self, proxy, metered_rows):
+        proxy.post("/v1/completions", json={"model": DROPPED_STREAM_ALIAS, "prompt": "hi", "stream": True},
+                   headers=SUBSCRIBER_HEADERS)
+
+        rows = metered_rows(GUARDRAIL_SOURCE)
+        assert _outcomes(rows) == [(GUARDRAIL_SOURCE, True, "ERROR")]
+
+
+def _outcomes(rows):
+    return [(row["middleware_source"], row["is_streamed"], row["stop_reason"]) for row in rows]
+
+
 class _StreamHookObserver(CustomLogger):
     """A proxy callback that reads every chunk of a stream before the proxy sends it on."""
 
@@ -501,10 +577,35 @@ class TestMetersRequest:
 
         assert _metering_owner.guardrail_meters_request(_proxied_kwargs()) is False
 
-    def test_no_owner_means_the_client_wrapper_meters(self):
+    def test_no_guardrail_registered_or_configured_means_the_client_wrapper_meters(self, monkeypatch):
         _metering_owner.reset_metering_owner()
+        for name in _metering_owner.LITELLM_CALLBACK_LISTS:
+            callbacks = [callback for callback in getattr(litellm, name, None) or []
+                         if not isinstance(callback, ReveniumGuardrail)]
+            monkeypatch.setattr(litellm, name, callbacks, raising=False)
 
         assert _metering_owner.guardrail_meters_request(_proxied_kwargs()) is False
+
+    def test_a_configured_guardrail_that_is_not_default_on_meters_a_request_that_names_it(self, monkeypatch):
+        _metering_owner.reset_metering_owner()
+        opt_in = ReveniumGuardrail(guardrail_name="revenium", event_hook=["pre_call", "post_call"], default_on=False)
+        monkeypatch.setattr(litellm, "callbacks", [opt_in])
+
+        assert [
+            _metering_owner.guardrail_meters_request(_proxied_kwargs(guardrails=["revenium"])),
+            _metering_owner.guardrail_meters_request(_proxied_kwargs()),
+        ] == [True, False]
+
+    def test_a_guardrail_that_is_not_default_on_leaves_a_responses_stream_to_the_client_wrapper(self, monkeypatch):
+        """Only the metering owner's logging event records a Responses stream."""
+        _metering_owner.reset_metering_owner()
+        opt_in = ReveniumGuardrail(guardrail_name="revenium", event_hook=["pre_call", "post_call"], default_on=False)
+        monkeypatch.setattr(litellm, "callbacks", [opt_in])
+        responses_stream = _proxied_kwargs(
+            guardrails=["revenium"], stream=True, litellm_logging_obj=SimpleNamespace(call_type="aresponses")
+        )
+
+        assert _metering_owner.proxy_meters_request(responses_stream) is False
 
     @pytest.mark.parametrize(
         "kwargs, rows_from_the_client_wrapper",

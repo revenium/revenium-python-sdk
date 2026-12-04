@@ -23,7 +23,7 @@ from .._response import (
     async_to_streamed_response_wrapper,
 )
 from .._base_client import make_request_options
-from ..._core.subscriber import subscriber_with_credential_alias
+from ..._core.subscriber import subscriber_with_flat_identity, subscriber_with_credential_alias
 from ..._core.wire_guards import guard_wire_fields
 from ..types.metering_response_resource import MeteringResponseResource
 
@@ -34,6 +34,13 @@ def _accepted_completion(body: dict[str, object]) -> dict[str, object]:
     given = {field: value for field, value in body.items() if not isinstance(value, NotGiven)}
     accepted = guard_wire_fields(given, "completion")
     return {field: accepted.get(field, NOT_GIVEN) for field in body}
+
+
+def _media_subscriber(
+    subscriber: object, subscriber_email: object, subscriber_id: object, credential_alias: object
+) -> object:
+    with_identity = subscriber_with_flat_identity(subscriber, subscriber_email, subscriber_id)
+    return subscriber_with_credential_alias(with_identity, credential_alias)
 
 
 class AIResource(SyncAPIResource):
@@ -653,9 +660,11 @@ class AIResource(SyncAPIResource):
 
           subscriber: The subscriber metadata
 
-          subscriber_email: The email address of the subscriber
+          subscriber_email: The email address of the subscriber, sent as subscriber.email unless
+              the subscriber already has an email
 
-          subscriber_id: Unique identifier for the subscriber
+          subscriber_id: Unique identifier for the subscriber, sent as subscriber.id unless the
+              subscriber already has an id
 
           subscription_id: Unique identifier of the subscription
 
@@ -766,9 +775,7 @@ class AIResource(SyncAPIResource):
                     "error_code": error_code,
                     "billing_skipped": billing_skipped,
                     "skip_reason": skip_reason,
-                    "subscriber": subscriber_with_credential_alias(subscriber, credential_alias),
-                    "subscriber_email": subscriber_email,
-                    "subscriber_id": subscriber_id,
+                    "subscriber": _media_subscriber(subscriber, subscriber_email, subscriber_id, credential_alias),
                     "subscription_id": subscription_id,
                     "organization_name": organization_name if organization_name is not NOT_GIVEN else organization_id,
                     "product_name": product_name if product_name is not NOT_GIVEN else product_id,
@@ -939,9 +946,11 @@ class AIResource(SyncAPIResource):
 
           subscriber: The subscriber metadata
 
-          subscriber_email: The email address of the subscriber
+          subscriber_email: The email address of the subscriber, sent as subscriber.email unless
+              the subscriber already has an email
 
-          subscriber_id: Unique identifier for the subscriber
+          subscriber_id: Unique identifier for the subscriber, sent as subscriber.id unless the
+              subscriber already has an id
 
           subscription_id: Unique identifier of the subscription
 
@@ -1049,9 +1058,7 @@ class AIResource(SyncAPIResource):
                     "error_code": error_code,
                     "billing_skipped": billing_skipped,
                     "skip_reason": skip_reason,
-                    "subscriber": subscriber_with_credential_alias(subscriber, credential_alias),
-                    "subscriber_email": subscriber_email,
-                    "subscriber_id": subscriber_id,
+                    "subscriber": _media_subscriber(subscriber, subscriber_email, subscriber_id, credential_alias),
                     "subscription_id": subscription_id,
                     "organization_name": organization_name if organization_name is not NOT_GIVEN else organization_id,
                     "product_name": product_name if product_name is not NOT_GIVEN else product_id,
@@ -1220,9 +1227,11 @@ class AIResource(SyncAPIResource):
 
           subscriber: The subscriber metadata
 
-          subscriber_email: The email address of the subscriber
+          subscriber_email: The email address of the subscriber, sent as subscriber.email unless
+              the subscriber already has an email
 
-          subscriber_id: Unique identifier for the subscriber
+          subscriber_id: Unique identifier for the subscriber, sent as subscriber.id unless the
+              subscriber already has an id
 
           subscription_id: Unique identifier of the subscription
 
@@ -1329,9 +1338,7 @@ class AIResource(SyncAPIResource):
                     "error_code": error_code,
                     "billing_skipped": billing_skipped,
                     "skip_reason": skip_reason,
-                    "subscriber": subscriber_with_credential_alias(subscriber, credential_alias),
-                    "subscriber_email": subscriber_email,
-                    "subscriber_id": subscriber_id,
+                    "subscriber": _media_subscriber(subscriber, subscriber_email, subscriber_id, credential_alias),
                     "subscription_id": subscription_id,
                     "organization_name": organization_name if organization_name is not NOT_GIVEN else organization_id,
                     "product_name": product_name if product_name is not NOT_GIVEN else product_id,
@@ -1992,9 +1999,11 @@ class AsyncAIResource(AsyncAPIResource):
 
           subscriber: The subscriber metadata
 
-          subscriber_email: The email address of the subscriber
+          subscriber_email: The email address of the subscriber, sent as subscriber.email unless
+              the subscriber already has an email
 
-          subscriber_id: Unique identifier for the subscriber
+          subscriber_id: Unique identifier for the subscriber, sent as subscriber.id unless the
+              subscriber already has an id
 
           subscription_id: Unique identifier of the subscription
 
@@ -2105,9 +2114,7 @@ class AsyncAIResource(AsyncAPIResource):
                     "error_code": error_code,
                     "billing_skipped": billing_skipped,
                     "skip_reason": skip_reason,
-                    "subscriber": subscriber_with_credential_alias(subscriber, credential_alias),
-                    "subscriber_email": subscriber_email,
-                    "subscriber_id": subscriber_id,
+                    "subscriber": _media_subscriber(subscriber, subscriber_email, subscriber_id, credential_alias),
                     "subscription_id": subscription_id,
                     "organization_name": organization_name if organization_name is not NOT_GIVEN else organization_id,
                     "product_name": product_name if product_name is not NOT_GIVEN else product_id,
@@ -2278,9 +2285,11 @@ class AsyncAIResource(AsyncAPIResource):
 
           subscriber: The subscriber metadata
 
-          subscriber_email: The email address of the subscriber
+          subscriber_email: The email address of the subscriber, sent as subscriber.email unless
+              the subscriber already has an email
 
-          subscriber_id: Unique identifier for the subscriber
+          subscriber_id: Unique identifier for the subscriber, sent as subscriber.id unless the
+              subscriber already has an id
 
           subscription_id: Unique identifier of the subscription
 
@@ -2388,9 +2397,7 @@ class AsyncAIResource(AsyncAPIResource):
                     "error_code": error_code,
                     "billing_skipped": billing_skipped,
                     "skip_reason": skip_reason,
-                    "subscriber": subscriber_with_credential_alias(subscriber, credential_alias),
-                    "subscriber_email": subscriber_email,
-                    "subscriber_id": subscriber_id,
+                    "subscriber": _media_subscriber(subscriber, subscriber_email, subscriber_id, credential_alias),
                     "subscription_id": subscription_id,
                     "organization_name": organization_name if organization_name is not NOT_GIVEN else organization_id,
                     "product_name": product_name if product_name is not NOT_GIVEN else product_id,
@@ -2559,9 +2566,11 @@ class AsyncAIResource(AsyncAPIResource):
 
           subscriber: The subscriber metadata
 
-          subscriber_email: The email address of the subscriber
+          subscriber_email: The email address of the subscriber, sent as subscriber.email unless
+              the subscriber already has an email
 
-          subscriber_id: Unique identifier for the subscriber
+          subscriber_id: Unique identifier for the subscriber, sent as subscriber.id unless the
+              subscriber already has an id
 
           subscription_id: Unique identifier of the subscription
 
@@ -2668,9 +2677,7 @@ class AsyncAIResource(AsyncAPIResource):
                     "error_code": error_code,
                     "billing_skipped": billing_skipped,
                     "skip_reason": skip_reason,
-                    "subscriber": subscriber_with_credential_alias(subscriber, credential_alias),
-                    "subscriber_email": subscriber_email,
-                    "subscriber_id": subscriber_id,
+                    "subscriber": _media_subscriber(subscriber, subscriber_email, subscriber_id, credential_alias),
                     "subscription_id": subscription_id,
                     "organization_name": organization_name if organization_name is not NOT_GIVEN else organization_id,
                     "product_name": product_name if product_name is not NOT_GIVEN else product_id,

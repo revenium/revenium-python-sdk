@@ -349,6 +349,19 @@ async def _():
             pass
 
 
+@call("openai.chat.streaming_response.async")
+async def _():
+    async with _async_openai().chat.completions.with_streaming_response.create(**_chat_kwargs()) as response:
+        await response.parse()
+
+
+@call("openai.chat.parse.streaming_response.async")
+async def _():
+    async with _async_openai().chat.completions.with_streaming_response.parse(
+            **_chat_kwargs(), response_format=_structured_output()) as response:
+        await response.parse()
+
+
 @call("openai.responses.raw.sync.stream")
 def _():
     raw = _openai().responses.with_raw_response.create(model=OPENAI_MODEL, input="hi", stream=True)
@@ -376,6 +389,12 @@ async def _():
             model=OPENAI_MODEL, input="hi", stream=True) as response:
         async for _event in await response.parse():
             pass
+
+
+@call("openai.responses.streaming_response.async")
+async def _():
+    async with _async_openai().responses.with_streaming_response.create(model=OPENAI_MODEL, input="hi") as response:
+        await response.parse()
 
 
 @call("openai.embeddings.create.sync")

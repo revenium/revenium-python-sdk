@@ -50,6 +50,7 @@ class FalCall:
     transaction_id: str
     metered: bool
     metering_client: Any = field(default_factory=current_client)
+    job_request_id: Optional[str] = None
 
     @classmethod
     def start(cls, application: str, arguments: Optional[Mapping[str, Any]] = None,
@@ -94,4 +95,5 @@ class FalCall:
                 usage_metadata=self.usage_metadata,
                 transaction_id=self.transaction_id,
                 is_streamed=is_streamed,
+                job_request_id=self.job_request_id,
             )

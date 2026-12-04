@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import json
+import socket
 import threading
 import uuid
 from unittest.mock import MagicMock, patch
@@ -19,6 +20,55 @@ from revenium_middleware.griptape.universal_driver import (  # noqa: E402
     ReveniumDriver,
     ReveniumEmbeddingDriver,
 )
+
+
+class OutboundConnectionRefused(AssertionError):
+    pass
+
+
+@pytest.fixture(autouse=True)
+def network_attempts(monkeypatch):
+    """Refuses every DNS lookup and connection a test makes, and fails the test if it made one.
+
+    The teardown check also catches an attempt that a provider SDK caught and retried.
+    """
+    attempts = []
+    threads_of_earlier_tests = set(threading.enumerate()) - {threading.current_thread()}
+
+    def guard(real_call, target_of):
+        def guarded(*args, **kwargs):
+            if threading.current_thread() in threads_of_earlier_tests:
+                return real_call(*args, **kwargs)
+            target = target_of(*args, **kwargs)
+            attempts.append(target)
+            raise OutboundConnectionRefused(f"the test tried to reach {target!r}")
+        return guarded
+
+    monkeypatch.setattr(socket, "getaddrinfo", guard(socket.getaddrinfo, lambda host, *a, **k: host))
+    monkeypatch.setattr(socket.socket, "connect", guard(socket.socket.connect, lambda sock, address: address))
+    monkeypatch.setattr(socket.socket, "connect_ex", guard(socket.socket.connect_ex, lambda sock, address: address))
+    yield attempts
+    assert attempts == [], f"the test tried to reach the network: {attempts}"
+
+
+def test_network_guard_refuses_and_records_lookups_from_the_test_and_its_threads(network_attempts):
+    with pytest.raises(OutboundConnectionRefused):
+        socket.create_connection(("api.openai.com", 443))
+    refused_in_thread = []
+
+    def connect_from_thread():
+        try:
+            socket.create_connection(("myres.openai.azure.com", 443))
+        except OutboundConnectionRefused:
+            refused_in_thread.append(True)
+
+    worker = threading.Thread(target=connect_from_thread)
+    worker.start()
+    worker.join(timeout=10)
+
+    assert refused_in_thread == [True]
+    assert network_attempts == ["api.openai.com", "myres.openai.azure.com"]
+    network_attempts.clear()
 
 
 def _bare(cls):
@@ -224,26 +274,40 @@ def _user_stack():
     return stack
 
 
+def _http_package_of(client_class):
+    """httpx for openai 2, httpx2 for openai 3 and anthropic: each has its own transport to stub."""
+    return importlib.import_module(client_class.__mro__[1].__module__.split(".")[0])
+
+
 class _Wire:
     """Answers every OpenAI-compatible request with a canned chat completion."""
 
-    def __init__(self):
+    def __init__(self, http_package):
+        self.http_package = http_package
         self.requests = []
 
     def respond(self, request):
         self.requests.append(request)
-        response = httpx.Response(200, json={
-            "id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": 1, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}})
-        response.request = request
-        return response
+        if request.url.path.endswith("/embeddings"):
+            body = {
+                "object": "list", "model": "text-embedding-3-small",
+                "data": [{"object": "embedding", "embedding": [0.1], "index": 0}],
+                "usage": {"prompt_tokens": 3, "total_tokens": 3}}
+        else:
+            body = {
+                "id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": 1, "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}}
+        return self.http_package.Response(200, request=request, json=body)
 
 
 @pytest.fixture
 def wire(monkeypatch):
-    stub = _Wire()
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: stub.respond(request))
+    import openai
+
+    openai_http = _http_package_of(openai.DefaultHttpxClient)
+    stub = _Wire(openai_http)
+    monkeypatch.setattr(openai_http.HTTPTransport, "handle_request", lambda self, request: stub.respond(request))
     return stub
 
 
@@ -444,7 +508,7 @@ def _stub_anthropic_transport(monkeypatch):
     import anthropic
 
     client_class = anthropic.DefaultHttpxClient
-    response_class = importlib.import_module(client_class.__mro__[1].__module__.split(".")[0]).Response
+    response_class = _http_package_of(client_class).Response
     captured = []
 
     def respond(self, request, **kwargs):
@@ -528,6 +592,88 @@ def test_wrapping_driver_subclass_with_extra_field_warns_naming_it(caplog):
 
     with caplog.at_level("WARNING", logger="revenium_middleware.griptape.universal_driver"):
         ReveniumDriver(base_driver=TenantAnthropicPromptDriver(model="claude-opus-4-7", api_key="sk-ant-fake"))
+
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "tenant" in warnings[0].getMessage()
+    assert "acme-secret-value" not in caplog.text
+
+
+def _tokenizer_without_encoding_download():
+    from griptape.tokenizers import SimpleTokenizer
+
+    return SimpleTokenizer(characters_per_token=4)
+
+
+def test_wrapped_azure_embedding_driver_calls_azure_resource_with_azure_key(wire, records):
+    from griptape.drivers.embedding.azure_openai_embedding_driver import AzureOpenAiEmbeddingDriver
+
+    base_driver = AzureOpenAiEmbeddingDriver(
+        model="text-embedding-3-small", azure_deployment="emb1", azure_endpoint=f"https://{AZURE_HOST}",
+        api_key=FAKE_AZURE_KEY, api_version="2024-06-01", tokenizer=_tokenizer_without_encoding_download())
+
+    ReveniumEmbeddingDriver(base_driver=base_driver, usage_metadata={"trace_id": "t-1"}).embed("hi")
+
+    assert wire.requests, "the wrapped Azure embedding driver sent no request"
+    for request in wire.requests:
+        assert request.url.host == AZURE_HOST
+        assert request.url.path == "/openai/deployments/emb1/embeddings"
+        assert request.url.params.get("api-version") == "2024-06-01"
+        assert request.headers.get("api-key") == FAKE_AZURE_KEY
+        assert "authorization" not in request.headers
+    assert len(records) == 1
+    assert records[0]["trace_id"] == "t-1"
+
+
+def test_wrapped_openai_embedding_driver_sends_through_callers_client(wire, records, monkeypatch):
+    import openai
+    from griptape.drivers.embedding.openai import OpenAiEmbeddingDriver
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    client = openai.OpenAI(api_key=FAKE_OPENAI_KEY, base_url="http://gateway.stub.invalid/v1")
+
+    wrapped = ReveniumEmbeddingDriver(base_driver=OpenAiEmbeddingDriver(
+        model="text-embedding-3-small", client=client, tokenizer=_tokenizer_without_encoding_download()))
+    wrapped.embed("hi")
+
+    assert wrapped.wrapped_driver._client is client
+    assert wire.requests, "the wrapped embedding driver sent no request"
+    for request in wire.requests:
+        assert request.url.host == "gateway.stub.invalid"
+    assert len(records) == 1
+
+
+def test_wrapped_azure_embedding_driver_keeps_every_setting_and_client():
+    import openai
+    from griptape.drivers.embedding.azure_openai_embedding_driver import AzureOpenAiEmbeddingDriver
+    from griptape.tokenizers import OpenAiTokenizer
+    from revenium_middleware.griptape.openai_embedding_driver import ReveniumOpenAiEmbeddingDriver
+
+    client = openai.AzureOpenAI(api_key=FAKE_AZURE_KEY, azure_endpoint=f"https://{AZURE_HOST}",
+                                api_version="2024-06-01")
+    base_driver = AzureOpenAiEmbeddingDriver(
+        model="text-embedding-3-large", azure_deployment="emb1", azure_endpoint=f"https://{AZURE_HOST}",
+        api_key=FAKE_AZURE_KEY, api_version="2024-06-01", azure_ad_token="ad-token-not-real",
+        azure_ad_token_provider=lambda: "ad-token-not-real", organization="org-123",
+        base_url="https://gateway.stub.invalid/v1", tokenizer=OpenAiTokenizer(model="text-embedding-3-large"),
+        client=client)
+
+    wrapped = ReveniumEmbeddingDriver(base_driver=base_driver).wrapped_driver
+
+    assert isinstance(wrapped, AzureOpenAiEmbeddingDriver)
+    assert isinstance(wrapped, ReveniumOpenAiEmbeddingDriver)
+    _assert_every_setting_kept(base_driver, wrapped)
+
+
+def test_wrapping_embedding_subclass_with_extra_field_warns_naming_it(caplog):
+    from griptape.drivers.embedding.openai import OpenAiEmbeddingDriver
+
+    @attrs.define
+    class TenantOpenAiEmbeddingDriver(OpenAiEmbeddingDriver):
+        tenant: str = attrs.field(default="acme-secret-value", kw_only=True)
+
+    with caplog.at_level("WARNING", logger="revenium_middleware.griptape.universal_driver"):
+        ReveniumEmbeddingDriver(base_driver=TenantOpenAiEmbeddingDriver(api_key=FAKE_OPENAI_KEY))
 
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1

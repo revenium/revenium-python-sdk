@@ -1204,3 +1204,48 @@ def test_a_returned_legacy_coroutine_stays_awaitable():
         return await handler()
 
     assert asyncio.run(drive()) == "value"
+
+
+@SELECTIVE
+@THIRD_PARTY
+def test_an_async_function_behind_a_sync_third_party_decorator_is_metered_and_tagged(
+    records, monkeypatch, selective, third_party
+):
+    monkeypatch.setenv("REVENIUM_SELECTIVE_METERING", selective)
+
+    @_meter_and_tag
+    @third_party
+    async def handler():
+        return await calls._async_openai().chat.completions.create(**calls._chat_kwargs())
+
+    asyncio.run(handler())
+
+    assert _meter_and_tag_records(records) == [("chat", "AcmeCorp")]
+
+
+async def _finished(value):
+    return value
+
+
+def test_a_returned_coroutine_that_was_already_started_or_closed_is_returned_unchanged():
+    closed = _finished("value")
+    closed.close()
+
+    @revenium_metadata(organizationName="O")
+    def returns_closed():
+        return closed
+
+    assert returns_closed() is closed
+
+    async def drive():
+        future = asyncio.get_running_loop().create_future()
+
+        @revenium_metadata(organizationName="O")
+        def returns_future():
+            return future
+
+        returned = returns_future()
+        future.set_result("done")
+        return returned is future, await returned
+
+    assert asyncio.run(drive()) == (True, "done")

@@ -104,13 +104,15 @@ def connection_error():
 
 class TestWorkerPool:
     def test_thread_count_stays_at_pool_size_whatever_the_backlog(self, make_pool, gate):
-        before = threading.active_count()
+        before = set(threading.enumerate())
         pool = make_pool(workers=2, queue_size=100)
 
         for _ in range(50):
             pool.submit(task_of(wait_on(gate)))
 
-        assert threading.active_count() - before == 2
+        started = set(threading.enumerate()) - before
+        assert sorted(t.name for t in started) == ["ReveniumMeteringWorker-1", "ReveniumMeteringWorker-2"]
+        assert pool.live_workers() == 2
         assert pool.pending() == 50
 
     def test_events_reuse_the_same_workers(self, make_pool):
@@ -135,7 +137,7 @@ class TestWorkerPool:
             time.sleep(0.01)
         pool.submit(task_of(wait_on(gate)))
         pool.submit(task_of(wait_on(gate)))
-        threads_before = threading.active_count()
+        threads_before = set(threading.enumerate())
 
         started = time.monotonic()
         with caplog.at_level(logging.WARNING, logger="revenium_middleware"):
@@ -145,7 +147,7 @@ class TestWorkerPool:
 
         assert time.monotonic() - started < 0.5
         assert overflowed == extra
-        assert threading.active_count() == threads_before
+        assert not set(threading.enumerate()) - threads_before
         assert sum("Metering queue full" in r.getMessage() for r in caplog.records) == 1
         for task in extra:
             task.discard()
@@ -334,11 +336,11 @@ class TestWorkerPool:
         pool = make_pool(workers=2, queue_size=4)
         fill_queue(pool, gate)
         pool.stop(timeout=0.1)
-        before = threading.active_count()
+        before = set(threading.enumerate())
 
         pool.submit(task_of(asyncio.sleep(0)))
 
-        assert threading.active_count() == before
+        assert not set(threading.enumerate()) - before
         gate.set()
 
 

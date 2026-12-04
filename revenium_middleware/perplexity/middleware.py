@@ -22,12 +22,15 @@ from revenium_middleware import (
     merge_metadata,
 )
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_ownership import OPENAI, call_owned_by_outer_wrapper, with_callback_metadata
 from revenium_middleware._core.enforcement import check_enforcement, check_unmetered_call
 from revenium_middleware._core.metering import current_client
 from revenium_middleware._core.parse_failures import metering_failed_parse
 from revenium_middleware._core.patch_registry import is_patched
+from revenium_middleware._core.client_address import client_base_url
+from revenium_middleware._core.perplexity_usage_metadata import perplexity_bound_client
 from revenium_middleware._core.responses_status import responses_stop_reason
 from revenium_middleware._core.fields import (
     extract_org_and_product,
@@ -300,6 +303,8 @@ def send_metering_data(
             result = submit_ai_event("completion", completion_args)
             logger.debug(f"Metering call result: {result}")
 
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             if not shutdown_event.is_set():
                 logger.warning(f"Error in metering call: {str(e)}")
@@ -311,11 +316,7 @@ def send_metering_data(
 
 def _perplexity_client(instance) -> Optional[Any]:
     """The OpenAI client behind ``instance`` when its base URL is Perplexity's, else None."""
-    client_instance = getattr(instance, '_client', None)
-    base_url = getattr(client_instance, 'base_url', None) if client_instance else None
-    if base_url and "perplexity" in str(base_url).lower():
-        return client_instance
-    return None
+    return perplexity_bound_client(instance)
 
 
 class _CompatibleCall:
@@ -325,7 +326,7 @@ class _CompatibleCall:
         api_metadata = take_usage_metadata(kwargs)
         self._api_metadata = api_metadata
         self.usage_metadata = merge_metadata(api_metadata)
-        self.provider = detect_provider(client=client_instance, base_url=client_instance.base_url)
+        self.provider = detect_provider()
         self.model = kwargs.get('model', 'unknown')
         self.is_streaming = kwargs.get('stream', False)
         self.request_time_dt = datetime.datetime.now(datetime.timezone.utc)
@@ -356,7 +357,7 @@ class _CompatibleCall:
 
 def _check_unmetered_caps(client_instance, kwargs, api_metadata) -> None:
     """A Perplexity call this wrapper does not meter is still refused by a breached cap."""
-    provider = detect_provider(client=client_instance, base_url=client_instance.base_url)
+    provider = detect_provider()
     check_unmetered_call(api_metadata, model=kwargs.get('model'), provider=get_provider_metadata(provider)["provider"],
                          callback_transport=OPENAI)
 
@@ -553,3 +554,8 @@ for _openai_wrap in (OPENAI_EMBEDDINGS_CREATE, OPENAI_ASYNC_EMBEDDINGS_CREATE):
     _attribute = _openai_wrap[len(OPENAI_EMBEDDINGS_MODULE) + 1:]
     wrap_registered(f"perplexity:{_openai_wrap}", OPENAI_EMBEDDINGS_MODULE, _attribute,
                     _unless_openai_integration_wraps(_openai_wrap, embeddings_strip_wrapper))
+
+from revenium_middleware._core.perplexity_usage_metadata import is_perplexity_base_url  # noqa: E402
+from .patching import wrap_client_requests  # noqa: E402
+
+wrap_client_requests("perplexity:", "openai", lambda api_client: is_perplexity_base_url(client_base_url(api_client)))

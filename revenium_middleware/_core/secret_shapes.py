@@ -12,6 +12,7 @@ import re
 from typing import Callable, NamedTuple
 
 __all__ = [
+    "MIN_CARD_DIGITS",
     "SECRET_LABEL_ENDINGS",
     "SECRET_SHAPES",
     "SIGNED_URL_PARAM",
@@ -67,10 +68,12 @@ def _prefixed(name: str, prefix: str, body: str) -> SecretShape:
 # number, not a card; an expiry, a CVV or a sentence period may follow one.
 _CARD_START = r"(?<![0-9A-Za-z](?<!\\[nrt]))(?<![0-9]\.)(?<![0-9]{4}[ -])()"
 _CARD_END = r"(?![0-9A-Za-z])(?!\.[0-9])(?![ -][0-9]{4})"
+MIN_CARD_DIGITS = 13
 _FOUR_CARD_GROUPS = r"[2-6][0-9]{3}(?P<sep>[ -])[0-9]{4}(?P=sep)[0-9]{4}(?P=sep)[0-9]{4}"
 _CARD_NUMBER = re.compile(
     _CARD_START
-    + r"(?:[2-6][0-9]{12,18}|" + _FOUR_CARD_GROUPS + r"|[2-6][0-9]{3}(?P<amex>[ -])[0-9]{6}(?P=amex)[0-9]{4,5})"
+    + rf"(?:[2-6][0-9]{{{MIN_CARD_DIGITS - 1},18}}|" + _FOUR_CARD_GROUPS
+    + r"|[2-6][0-9]{3}(?P<amex>[ -])[0-9]{6}(?P=amex)[0-9]{4,5})"
     + _CARD_END
 )
 _LONG_GROUPED_CARD_NUMBER = re.compile(_CARD_START + _FOUR_CARD_GROUPS + r"(?P=sep)[0-9]{1,3}" + _CARD_END)

@@ -17,6 +17,8 @@ from enum import Enum, auto
 from typing import Optional, Any
 from urllib.parse import urlparse
 
+from revenium_middleware._core.client_address import client_base_url
+
 logger = logging.getLogger("revenium_middleware.extension")
 
 
@@ -65,6 +67,7 @@ def detect_provider(client: Optional[Any] = None, base_url: Optional[str] = None
         Provider enum indicating detected provider
     """
     logger.debug("Detecting AI provider...")
+    client_url = client_base_url(client)
 
     # 1. Check client instance type first (most reliable)
     if client and hasattr(client, '__class__'):
@@ -79,9 +82,9 @@ def detect_provider(client: Optional[Any] = None, base_url: Optional[str] = None
         return Provider.AZURE_OPENAI
 
     # 3. Check for client base_url if not provided directly
-    if client and hasattr(client, 'base_url') and client.base_url:
-        if "azure" in str(client.base_url).lower():
-            logger.debug(f"Azure provider detected via client.base_url: {client.base_url}")
+    if client_url:
+        if "azure" in str(client_url).lower():
+            logger.debug(f"Azure provider detected via client.base_url: {client_url}")
             return Provider.AZURE_OPENAI
 
     # 4. Check for OLLAMA via base URL patterns
@@ -89,14 +92,13 @@ def detect_provider(client: Optional[Any] = None, base_url: Optional[str] = None
         logger.debug(f"OLLAMA provider detected via base_url: {base_url}")
         return Provider.OLLAMA
 
-    if client and hasattr(client, 'base_url') and client.base_url:
-        client_url = str(client.base_url).lower()
-        if "localhost:11434" in client_url or "ollama" in client_url:
-            logger.debug(f"OLLAMA provider detected via client.base_url: {client.base_url}")
+    if client_url:
+        lowered_client_url = str(client_url).lower()
+        if "localhost:11434" in lowered_client_url or "ollama" in lowered_client_url:
+            logger.debug(f"OLLAMA provider detected via client.base_url: {client_url}")
             return Provider.OLLAMA
 
-    client_base_url = getattr(client, 'base_url', None) if client else None
-    for url in (base_url, client_base_url):
+    for url in (base_url, client_url):
         host_provider = _provider_from_host(url) if url else None
         if host_provider:
             logger.debug(f"{host_provider.name} provider detected via base_url host: {url}")

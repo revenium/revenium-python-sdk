@@ -13,6 +13,7 @@ import importlib.util
 import itertools
 import re
 import uuid
+from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -64,6 +65,11 @@ def records():
         calls.wait_for_metering()
         return [entry.kwargs for entry in recording_client.ai.create_completion.call_args_list]
 
+    def recorded_images():
+        calls.wait_for_metering()
+        return [entry.kwargs for entry in recording_client.ai.create_image.call_args_list]
+
+    recorded.images = recorded_images
     with patch("revenium_middleware._core.metering.client", recording_client):
         yield recorded
 
@@ -506,6 +512,45 @@ def _sent_stop_reason(records, call, model):
     return sent[0]["stop_reason"]
 
 
+class UnansweredGeminiStandIn(StandIn):
+    """What langchain-google-genai 4.5.2's ``_response_to_result`` returns for a
+    response with no candidates: an empty message whose metadata carries
+    ``prompt_feedback.model_dump()``, which ``llm_output`` repeats when unstreamed."""
+
+    ls_provider: str = "google_genai"
+    model: str = "gemini-2.5-flash"
+    prompt_feedback: Optional[dict] = None
+
+    def _metadata(self):
+        metadata = {"model_provider": "google_genai"}
+        if self.prompt_feedback:
+            metadata["prompt_feedback"] = self.prompt_feedback
+        return metadata
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        message = AIMessage("", response_metadata=self._metadata(), usage_metadata=_usage(INPUT_TOKENS, 0))
+        llm_output = {"prompt_feedback": self.prompt_feedback} if self.prompt_feedback else None
+        return ChatResult(generations=[ChatGeneration(message=message, generation_info={})], llm_output=llm_output)
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        yield ChatGenerationChunk(message=AIMessageChunk(
+            content="", response_metadata=self._metadata(), usage_metadata=_usage(INPUT_TOKENS, 0)),
+            generation_info={})
+
+
+def _blocked_prompt_feedback(block_reason):
+    from google.genai import types
+    return types.GenerateContentResponsePromptFeedback(block_reason=block_reason).model_dump()
+
+
+def _sent_unanswered_stop_reason(records, call, prompt_feedback):
+    model = UnansweredGeminiStandIn(prompt_feedback=prompt_feedback, callbacks=[attributed_handler()])
+    assert call(model) == ""
+    sent = records()
+    assert len(sent) == 1, sent
+    return sent[0]["stop_reason"]
+
+
 TRUNCATED_SHAPES = [
     pytest.param(invoke, "anthropic", "claude-haiku-4-5", {"response_metadata": {"stop_reason": "max_tokens"}},
                  id="anthropic"),
@@ -544,6 +589,50 @@ class TestStopReasons:
     ])
     def test_a_normal_finish_is_still_recorded_as_end(self, records, shape):
         assert _sent_stop_reason(records, invoke, _stop_stand_in("cohere", **shape)) == "END"
+
+    @pytest.mark.parametrize("reason", ["BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL",
+                                        "MODEL_ARMOR"])
+    def test_a_blocked_gemini_answer_is_recorded_with_the_error_stop_reason(self, records, reason):
+        shape = {"generation_info": {"finish_reason": reason}}
+        assert _sent_stop_reason(records, invoke, _stop_stand_in("google_vertexai", "gemini-2.5-flash", **shape)) \
+            == "ERROR"
+
+    def test_a_blocked_gemini_stream_is_recorded_with_the_error_stop_reason(self, records):
+        shape = {"response_metadata": {"finish_reason": "MODEL_ARMOR"}}
+        assert _sent_stop_reason(records, stream, _stop_stand_in("google_vertexai", "gemini-2.5-flash", **shape)) \
+            == "ERROR"
+
+    @pytest.mark.parametrize("call", [invoke, stream])
+    @pytest.mark.parametrize("block_reason", ["SAFETY", "PROHIBITED_CONTENT", "MODEL_ARMOR"])
+    def test_a_blocked_gemini_prompt_is_recorded_with_the_error_stop_reason(self, records, call, block_reason):
+        assert _sent_unanswered_stop_reason(records, call, _blocked_prompt_feedback(block_reason)) == "ERROR"
+
+    @pytest.mark.parametrize("call", [invoke, stream])
+    @pytest.mark.parametrize("prompt_feedback", [
+        pytest.param(None, id="no-prompt-feedback"),
+        pytest.param({"block_reason": 0, "safety_ratings": []}, id="docstring-zero"),
+        pytest.param("BLOCKED_REASON_UNSPECIFIED", id="unspecified"),
+    ])
+    def test_an_empty_gemini_answer_without_a_block_reason_is_still_recorded_as_end(
+            self, records, call, prompt_feedback):
+        if isinstance(prompt_feedback, str):
+            prompt_feedback = _blocked_prompt_feedback(prompt_feedback)
+        assert _sent_unanswered_stop_reason(records, call, prompt_feedback) == "END"
+
+    def test_a_blocked_gemini_prompt_keeps_its_token_counts(self, records):
+        _sent_unanswered_stop_reason(records, invoke, _blocked_prompt_feedback("SAFETY"))
+        sent = records()[0]
+        assert (sent["input_token_count"], sent["output_token_count"], sent["total_token_count"]) == (
+            INPUT_TOKENS, 0, INPUT_TOKENS)
+
+    def test_the_langchain_table_agrees_with_the_google_map(self):
+        from revenium_middleware.google.common.types import GOOGLE_AI_STOP_REASONS
+        from revenium_middleware.openai.langchain import _model_call
+
+        disagreements = {reason: (value, _model_call._STOP_REASONS.get(reason.lower(), "END"))
+                         for reason, value in GOOGLE_AI_STOP_REASONS.items()
+                         if isinstance(reason, str) and _model_call._STOP_REASONS.get(reason.lower(), "END") != value}
+        assert not disagreements
 
     def test_a_tool_call_finish_matches_the_anthropic_wrap(self, records):
         shape = {"response_metadata": {"stop_reason": "tool_use"}}
@@ -1020,3 +1109,164 @@ class TestRequestMetadataOnCallbackRecords:
             failing.invoke("hi")
         assert_nothing_left_behind(failing)
         assert records() == []
+
+
+VERTEX_IMAGE_MODEL = "gemini-2.5-flash-image"
+VERTEX_PROMPT_TOKENS = 10
+VERTEX_TEXT_TOKENS = 293
+VERTEX_IMAGE_TOKENS = 1120
+VERTEX_OUTPUT_TOKENS = VERTEX_TEXT_TOKENS + VERTEX_IMAGE_TOKENS
+VERTEX_TEXT = "Here is your cat."
+IMAGE_BLOCK = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+THINKING_BLOCK = {"type": "thinking", "thinking": ""}
+TEXT_AND_IMAGE_SHARES = [("TEXT", VERTEX_TEXT_TOKENS), ("IMAGE", VERTEX_IMAGE_TOKENS)]
+
+
+def _vertex_usage_metadata(token_details):
+    return {
+        "prompt_token_count": VERTEX_PROMPT_TOKENS,
+        "candidates_token_count": VERTEX_OUTPUT_TOKENS,
+        "total_token_count": VERTEX_PROMPT_TOKENS + VERTEX_OUTPUT_TOKENS,
+        "candidates_tokens_details": [
+            {"modality": modality, "token_count": count} for modality, count in token_details
+        ],
+    }
+
+
+class VertexGeminiImageStandIn(StandIn):
+    """How langchain-google-vertexai 3.2.4's ChatVertexAI returns a Gemini image answer.
+
+    One ``image_url`` block per image (a thought image is an unmarked block
+    after a ``thinking`` block), output tokens with the image share included,
+    and the per-modality split only in ``generation_info["usage_metadata"]``.
+    A streamed chunk carries that ``usage_metadata`` empty. ``include_thoughts``
+    reaches ``invocation_params`` as ChatVertexAI's ``_get_invocation_params``
+    puts it there.
+    """
+
+    ls_provider: str = "google_vertexai"
+    model: str = VERTEX_IMAGE_MODEL
+    content: list = [VERTEX_TEXT, IMAGE_BLOCK]
+    token_details: List[Tuple[str, int]] = TEXT_AND_IMAGE_SHARES
+    include_thoughts: Optional[bool] = None
+
+    def _get_invocation_params(self, stop=None, **kwargs):
+        params = super()._get_invocation_params(stop=stop, **kwargs)
+        include_thoughts = kwargs.get("include_thoughts", self.include_thoughts)
+        if include_thoughts is not None:
+            params["include_thoughts"] = include_thoughts
+        return params
+
+    def _message_fields(self):
+        return {
+            "content": list(self.content),
+            "response_metadata": {"model_name": self.model},
+            "usage_metadata": {"input_tokens": VERTEX_PROMPT_TOKENS, "output_tokens": VERTEX_OUTPUT_TOKENS,
+                               "total_tokens": VERTEX_PROMPT_TOKENS + VERTEX_OUTPUT_TOKENS,
+                               "input_token_details": {"cache_read": 0}},
+        }
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        generation_info = {"usage_metadata": _vertex_usage_metadata(self.token_details), "finish_reason": "STOP"}
+        return ChatResult(generations=[
+            ChatGeneration(message=AIMessage(**self._message_fields()), generation_info=generation_info)])
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        yield ChatGenerationChunk(message=AIMessageChunk(**self._message_fields()),
+                                  generation_info={"usage_metadata": {}})
+
+
+def _vertex_image_stand_in(**fields):
+    return VertexGeminiImageStandIn(callbacks=[attributed_handler()], **fields)
+
+
+def _the_one_chat_record(records):
+    sent = records()
+    assert len(sent) == 1, sent
+    assert sent[0]["provider"] == "Google"
+    return sent[0]
+
+
+def _assert_recorded_as_chat_only(records):
+    assert _the_one_chat_record(records)["output_token_count"] == VERTEX_OUTPUT_TOKENS
+    assert records.images() == []
+
+
+def _the_one_image_record(records):
+    images = records.images()
+    assert len(images) == 1, images
+    return images[0]
+
+
+class TestVertexGeminiImages:
+    @pytest.mark.parametrize("call", [invoke, ainvoke])
+    def test_a_vertex_gemini_image_answer_sends_text_only_chat_and_one_image_record(self, records, call):
+        assert call(_vertex_image_stand_in()) == VERTEX_TEXT
+
+        chat = _the_one_chat_record(records)
+        assert chat["output_token_count"] == VERTEX_TEXT_TOKENS
+        assert chat["total_token_count"] == VERTEX_PROMPT_TOKENS + VERTEX_TEXT_TOKENS
+        assert chat["output_token_count"] + VERTEX_IMAGE_TOKENS == VERTEX_OUTPUT_TOKENS
+
+        image = _the_one_image_record(records)
+        assert image["actual_image_count"] == image["requested_image_count"] == 1
+        assert (image["provider"], image["model_source"]) == ("Google", "GOOGLE")
+        assert image["model"] == VERTEX_IMAGE_MODEL
+        assert image["middleware_source"] == "PYTHON"
+        assert image["transaction_id"] == chat["transaction_id"] + "-image"
+        assert_callback_attribution(image)
+        for field in ("subscriber", "organization_name", "trace_id", "request_time", "response_time"):
+            assert image[field] == chat[field], field
+
+    def test_thought_images_are_counted_once_per_answer_when_thoughts_were_requested(self, records):
+        model = _vertex_image_stand_in(include_thoughts=True, content=[VERTEX_TEXT, IMAGE_BLOCK, IMAGE_BLOCK])
+        invoke(model)
+
+        assert _the_one_chat_record(records)["output_token_count"] == VERTEX_TEXT_TOKENS
+        assert _the_one_image_record(records)["actual_image_count"] == 1
+
+    def test_a_thinking_block_alone_caps_the_answer_at_one_image(self, records):
+        invoke(_vertex_image_stand_in(content=[VERTEX_TEXT, THINKING_BLOCK, IMAGE_BLOCK, IMAGE_BLOCK]))
+
+        assert _the_one_chat_record(records)["output_token_count"] == VERTEX_TEXT_TOKENS
+        assert _the_one_image_record(records)["actual_image_count"] == 1
+
+    def test_the_image_record_names_the_subscriber_the_chat_record_names(self, records):
+        handler = UnifiedReveniumCallbackHandler(usage_metadata={"subscriber": {}, "subscriber_id": "customer-a"})
+        invoke(VertexGeminiImageStandIn(callbacks=[handler]))
+
+        chat = _the_one_chat_record(records)
+        assert chat["subscriber"]["id"] == "customer-a"
+        assert _the_one_image_record(records)["subscriber"] == chat["subscriber"]
+
+    def test_an_image_record_that_cannot_be_queued_leaves_the_chat_record_counted_as_sent(self, records):
+        returned = []
+        send_chat_record = UnifiedReveniumCallbackHandler._process_metering_call
+
+        def spy(handler, usage_data, run_info):
+            returned.append(send_chat_record(handler, usage_data, run_info))
+            return returned[-1]
+
+        with patch.object(unified_handler, "run_async_in_thread", side_effect=RuntimeError("pool shut down")), \
+                patch.object(UnifiedReveniumCallbackHandler, "_process_metering_call", spy):
+            invoke(_vertex_image_stand_in())
+
+        assert returned == [True]
+        assert _the_one_chat_record(records)["output_token_count"] == VERTEX_TEXT_TOKENS
+        assert records.images() == []
+
+    def test_an_answer_without_an_image_share_stays_one_chat_record(self, records):
+        invoke(_vertex_image_stand_in(token_details=[("TEXT", VERTEX_OUTPUT_TOKENS)]))
+        _assert_recorded_as_chat_only(records)
+
+    def test_an_image_share_without_an_image_block_stays_one_chat_record(self, records):
+        invoke(_vertex_image_stand_in(content=[VERTEX_TEXT]))
+        _assert_recorded_as_chat_only(records)
+
+    def test_the_same_answer_from_chat_google_generative_ai_stays_one_chat_record(self, records):
+        invoke(_vertex_image_stand_in(ls_provider="google_genai"))
+        _assert_recorded_as_chat_only(records)
+
+    def test_a_streamed_vertex_gemini_image_answer_stays_one_chat_record(self, records):
+        assert stream(_vertex_image_stand_in()) == VERTEX_TEXT
+        _assert_recorded_as_chat_only(records)

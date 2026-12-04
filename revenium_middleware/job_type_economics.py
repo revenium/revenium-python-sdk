@@ -31,8 +31,14 @@ from typing import (
 
 import httpx
 
-from ._core.config import get_profitstream_base_url, resolve_write_api_key
+from ._core.config import (
+    get_profitstream_base_url,
+    outcome_address_is_configured,
+    resolve_write_api_key,
+    revenium_address_from_usage_address,
+)
 from ._core.exceptions import OutcomeReportingError
+from ._core.metering import current_client
 from ._core.outcomes import (
     _NON_IDEMPOTENT_RETRY_STATUSES,
     _request_with_retry,
@@ -161,6 +167,16 @@ def _wire(value: WireValue) -> Dict[str, Any]:
     return dict(value)
 
 
+def _economics_address(profitstream_base_url: Optional[str]) -> str:
+    """Where economics calls go: an outcome address when one is set, else the address usage records go to."""
+    if profitstream_base_url or outcome_address_is_configured():
+        return get_profitstream_base_url(profitstream_base_url)
+    sdk_client = current_client()
+    if sdk_client is not None:
+        return revenium_address_from_usage_address(str(sdk_client.base_url))
+    return get_profitstream_base_url()
+
+
 def _request(
     method: str, path: str, body: Optional[Any] = None, *, team_id: Optional[str] = None,
     api_key: Optional[str] = None, profitstream_base_url: Optional[str] = None,
@@ -175,7 +191,7 @@ def _request(
             "rev_sk_ key required)."
         )
     key = validate_outcome_key(key)
-    base_url = get_profitstream_base_url(profitstream_base_url)
+    base_url = _economics_address(profitstream_base_url)
     owns_client = http_client is None
     client = http_client or httpx.Client(timeout=60.0)
     try:

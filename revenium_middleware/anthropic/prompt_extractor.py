@@ -14,6 +14,7 @@ from revenium_middleware._core.config import is_capture_prompts_enabled
 from revenium_middleware._core.prompt_extraction import (  # noqa: F401  re-exported
     extract_streaming_response_content,
     serialize_messages_within_limit,
+    system_parts_within_limit,
 )
 
 logger = logging.getLogger("revenium_middleware.extension")
@@ -42,12 +43,14 @@ def extract_prompts_from_request(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(system_prompt, list):
             # System can be an array of text blocks
             try:
-                system_prompt = json.dumps(system_prompt, ensure_ascii=False)
+                whole = json.dumps(system_prompt, ensure_ascii=False)
+                system_prompt, prompts_truncated = system_parts_within_limit(
+                    system_prompt, whole, Config.MAX_PROMPT_LENGTH)
             except (TypeError, ValueError) as e:
                 logger.warning(f"Failed to serialize system prompt to JSON: {e}")
                 system_prompt = str(system_prompt)
-        
-        if len(system_prompt) > Config.MAX_PROMPT_LENGTH:
+
+        if system_prompt and len(system_prompt) > Config.MAX_PROMPT_LENGTH:
             marker = "...[TRUNCATED]"
             marker_len = len(marker)
             truncate_at = Config.MAX_PROMPT_LENGTH - marker_len

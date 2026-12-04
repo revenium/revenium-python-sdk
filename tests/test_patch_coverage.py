@@ -134,12 +134,19 @@ def _async_class_twin(path):
     module, _, cls = module_and_class.rpartition(".")
     if not cls[:1].isupper() or cls.startswith("Async"):
         return None
+    if cls.startswith("Sync") and cls[len("Sync"):][:1].isupper():
+        cls = cls[len("Sync"):]
     return f"{module}.Async{cls}.{method}"
+
+
+LITELLM_METHODS_SHARED_BY_SYNC_AND_ASYNC = ("litellm.CustomStreamWrapper.handle_openai_text_completion_chunk",)
 
 
 def _litellm_twin(path):
     name = path.rpartition(".")[2]
-    return None if name.startswith("a") else f"litellm.a{name}"
+    if name.startswith("a") or path in LITELLM_METHODS_SHARED_BY_SYNC_AND_ASYNC:
+        return None
+    return f"{path.rpartition('.')[0]}.a{name}"
 
 
 def _suffix_async_twin(path):
@@ -342,6 +349,12 @@ class TestAllowLists:
             "vertexai defines an async twin now; drop the class from VERTEX_CLASSES_WITHOUT_ASYNC"
         )
 
+    def test_litellm_methods_shared_by_sync_and_async_are_still_wrapped_and_still_have_no_twin(self):
+        for path in filter(in_this_environment, LITELLM_METHODS_SHARED_BY_SYNC_AND_ASYNC):
+            owner, _, name = path.rpartition(".")
+            assert path in patch_registry._patched, f"{path} is no longer registered; drop its entry"
+            assert not resolves(f"{owner}.a{name}"), f"litellm defines an async {name} now; wrap it and drop the entry"
+
     def test_class_level_entries_still_suppress_an_uncovered_method(self):
         uncovered = uncovered_class_methods(registered_keys())
         assert [path for path in filter(in_this_environment, CLASS_LEVEL_ALLOWED) if path not in uncovered] == []
@@ -440,6 +453,47 @@ class TestNewWrapWithoutTwinFails:
     def test_registering_the_twin_clears_it(self, synthetic_provider_resource, register_synthetic):
         register_synthetic(synthetic_provider_resource, self.SYNC)
         register_synthetic(synthetic_provider_resource, self.TWIN)
+        assert self.TWIN not in missing_twins(registered_keys())
+        assert self.TWIN not in unresolved_twins(registered_keys())
+
+
+class TestSyncPrefixedClassTwin:
+    SYNC = f"{SYNTHETIC_MODULE}.SyncWidgets.create"
+    TWIN = f"{SYNTHETIC_MODULE}.AsyncWidgets.create"
+
+    @pytest.fixture
+    def sync_prefixed_provider(self):
+        module = types.ModuleType(SYNTHETIC_MODULE)
+
+        class SyncWidgets:
+            def create(self):
+                return "sync"
+
+        class AsyncWidgets:
+            async def create(self):
+                return "async"
+
+        module.SyncWidgets, module.AsyncWidgets = SyncWidgets, AsyncWidgets
+        return module
+
+    def test_a_sync_prefixed_class_pairs_with_the_async_class_of_the_same_name(self):
+        assert _async_class_twin("openai._base_client.SyncAPIClient.request") == \
+            "openai._base_client.AsyncAPIClient.request"
+
+    def test_a_class_whose_name_only_begins_with_sync_keeps_the_async_prefix_rule(self):
+        assert _async_class_twin("openai.resources.syncs.Syncing.create") == \
+            "openai.resources.syncs.AsyncSyncing.create"
+
+    def test_a_sync_prefixed_wrap_without_its_twin_is_reported(self, sync_prefixed_provider, register_synthetic):
+        register_synthetic(sync_prefixed_provider, self.SYNC)
+        assert missing_twins(registered_keys()).get(self.TWIN) == self.SYNC
+        with pytest.raises(AssertionError):
+            test_every_wrapped_sync_entry_point_has_its_async_twin_registered()
+
+    def test_registering_the_async_twin_of_a_sync_prefixed_class_clears_it(self, sync_prefixed_provider,
+                                                                           register_synthetic):
+        register_synthetic(sync_prefixed_provider, self.SYNC)
+        register_synthetic(sync_prefixed_provider, self.TWIN)
         assert self.TWIN not in missing_twins(registered_keys())
         assert self.TWIN not in unresolved_twins(registered_keys())
 

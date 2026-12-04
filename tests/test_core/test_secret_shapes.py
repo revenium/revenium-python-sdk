@@ -1,5 +1,6 @@
 """The error-text cleaner and the captured-prompt masker hide the same secret shapes."""
 
+import json
 import time
 
 import pytest
@@ -131,3 +132,81 @@ def test_shared_shapes_are_fast_on_long_text(text):
     elapsed = time.perf_counter() - started
 
     assert elapsed < 0.5, elapsed
+
+
+def test_card_number_stored_as_a_json_number_is_redacted():
+    """BACK-4577: the Go SDK masks a card number held in a JSON number; Python kept it."""
+    assert json.loads(sanitize_credentials('{"card": 4111111111111111, "qty": 2}')) == {
+        "card": PROMPT_REDACTED, "qty": 2}
+    assert json.loads(sanitize_credentials("[4111111111111111]")) == [PROMPT_REDACTED]
+    assert json.loads(sanitize_credentials('{"card": 4111111111111111.0}')) == {"card": PROMPT_REDACTED}
+
+
+@pytest.mark.parametrize("text", ['{"order": 4111111111111112}', '{"qty": 2, "price": 19.99}',
+                                  '{"ratio": 4111111111111111.5}'])
+def test_json_number_that_is_no_card_is_kept(text):
+    assert sanitize_credentials(text) == text
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Authorization: token 0123456789abcdef0123456789abcdef01234567", "Authorization: token ***REDACTED***"),
+    ("apikey abcdefghij1234567890extra", "apikey ***REDACTED***"),
+    ('api_key "sk1234567890abcdefghijklmnop"', 'api_key "***REDACTED***"'),
+    ("ACCESS_TOKEN_ abcdefghij1234567890extra", "ACCESS_TOKEN_ ***REDACTED***"),
+    ("my github credentials 'abcdefghij1234567890extra' here", "my github credentials '***REDACTED***' here"),
+    ("the session token sessionManagerRefreshHandlerV2", "the session token ***REDACTED***"),
+])
+def test_token_or_key_separated_only_by_a_space_or_quote_is_redacted(text, expected):
+    """BACK-4577: ported from Go's TestSanitizeCredentials_MasksATokenOrKeySeparatedOnlyBySpace.
+
+    An identifier of 20 or more characters after the word token is masked too,
+    as in Go; that false positive is accepted.
+    """
+    assert sanitize_credentials(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "password reset successful",
+    "the access token expired",
+    "secret ingredient is basil",
+    "password abcdefghij1234567890extra",
+    "the api key is short",
+    "tokenizer abcdefghij1234567890extra",
+    "FAL_KEY 0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+])
+def test_prose_or_a_label_that_needs_a_colon_is_kept(text):
+    """BACK-4577: password labels still need ':' or '=', and a short value after key or token is kept."""
+    assert sanitize_credentials(text) == text
+
+
+def test_json_array_of_small_numbers_masks_as_fast_as_without_the_card_check(monkeypatch):
+    """BACK-4577: the card check on JSON numbers must not slow a numeric prompt down."""
+    from revenium_middleware._core import prompt_extraction
+    from revenium_middleware._core.config import Config
+
+    numbers = []
+    while len(json.dumps(numbers)) < Config.MAX_PROMPT_LENGTH:
+        numbers.append(len(numbers) % 1000)
+    text = json.dumps(numbers)
+
+    def best_of_five():
+        timings = []
+        for _ in range(5):
+            started = time.perf_counter()
+            sanitize_credentials(text)
+            timings.append(time.perf_counter() - started)
+        return min(timings)
+
+    checked = best_of_five()
+    monkeypatch.setattr(prompt_extraction, "_could_be_a_card_number", lambda text: False)
+    unchecked = best_of_five()
+
+    assert checked < 2 * unchecked, (checked, unchecked)
+
+
+def test_spaced_label_pass_is_fast_on_repeated_secret_words():
+    text = "token " * (200_000 // len("token "))
+    started = time.perf_counter()
+    sanitize_credentials(text)
+
+    assert time.perf_counter() - started < 1.0

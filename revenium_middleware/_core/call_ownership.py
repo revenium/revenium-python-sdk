@@ -35,7 +35,9 @@ otherwise, during ``ainvoke``/``astream``, langchain-core runs a sync handler
 method on a copy of the caller's context (``run_in_executor(copy_context().run,
 ...)``) and nothing the callback writes reaches the transport. A publication
 is seen in the context it was made in and in tasks started from it, which is
-where the model call runs.
+where the model call runs. A text model's ``agenerate`` is the exception: it
+publishes in tasks of its own and makes the model call in the caller's task, so
+``offering_model_calls`` hands the run's publications to that call.
 
 A publication belongs to the one model call it was made for, and a stream's
 consumer loop runs in the same context as the stream, so a provider-wide
@@ -54,14 +56,17 @@ the call ends or fails. That covers a model call whose transport never takes
 it (a client the SDK does not meter, or one selective metering lets through).
 Closing marks the publication itself, so a call that ends in another task (an
 abandoned ``astream`` closed by the event loop's finalizer, or the child task
-``agenerate`` runs the transport in) still closes it in the context it
-started in.
+a chat model's ``agenerate`` runs the transport in) still closes it in the
+context it started in.
 
 The counters cover every call whose transport runs in that caller context:
-sync calls in a thread and ``stream``/``astream``. ``agenerate`` (behind
-``ainvoke``) runs the model call in a child task created by
-``asyncio.gather``, or in a copied context through ``run_in_executor``, so
-the counter moves only there. The claim therefore also marks the
+sync calls in a thread and ``stream``/``astream``. A chat model's
+``agenerate`` (behind ``ainvoke``) runs the model call in a child task
+created by ``asyncio.gather``, or in a copied context through
+``run_in_executor``, so the counter moves only there. A text model's
+``agenerate`` runs it in the caller's task but starts the run's callbacks,
+and so takes the run's claim mark, in child tasks, so its counters never
+meet either. The claim therefore also marks the
 publications the same provider's transport took for the call as claimed:
 the publication object is shared with the callback, as ``closed`` is, so
 the mark crosses tasks and copied contexts. Each provider's take is kept
@@ -184,7 +189,7 @@ class CallbackMetadata:
     """Attribution a LangChain callback published for one model call."""
 
     __slots__ = ("metadata", "providers", "call_id", "closed", "claimed", "reported_cost", "reported_usage",
-                 "usage_requested", "cost_bound", "served_by")
+                 "usage_requested", "cost_bound", "served_by", "served_model")
 
     def __init__(self, metadata: Mapping[str, Any], providers: Optional[AbstractSet[str]], call_id: Any):
         self.metadata = dict(metadata)
@@ -197,6 +202,7 @@ class CallbackMetadata:
         self.usage_requested = False
         self.cost_bound = False
         self.served_by: Optional[str] = None
+        self.served_model: Optional[str] = None
 
     def serves(self, provider: str) -> bool:
         return not self.closed and (self.providers is None or provider in self.providers)
@@ -266,7 +272,15 @@ def _latest_model_call(provider: str) -> Tuple[CallbackMetadata, ...]:
     return tuple(publication for publication in publications if publication.belongs_with(serving[-1]))
 
 
-def _metadata_of(model_call: Tuple[CallbackMetadata, ...]) -> Dict[str, Any]:
+def has_open_callback(provider: str) -> bool:
+    """Whether a LangChain callback published a model call that ``provider``'s
+    transport call now serves, which then records the call itself. Reads, never takes."""
+    return bool(_latest_model_call(provider))
+
+
+def metadata_of_model_call(model_call: Tuple[CallbackMetadata, ...]) -> Dict[str, Any]:
+    """The attribution a transport wrap takes for ``model_call``: the latest
+    publication's metadata that is not empty, else an empty dict."""
     return next((dict(publication.metadata) for publication in reversed(model_call) if publication.metadata), {})
 
 
@@ -283,6 +297,23 @@ def generating_for_run(run_id: Any) -> Iterator[None]:
         yield
     finally:
         _generating_run.reset(token)
+
+
+@contextmanager
+def offering_model_calls(publications: Iterable[CallbackMetadata]) -> Iterator[None]:
+    """Offers ``publications`` to the transport calls made inside this block,
+    beside the ones already published in this context, for a model call made
+    in a different task from the one its runs were published in. Closed ones
+    are left out; no flag on any publication changes, and the context's own
+    publications are back as they were when the block ends."""
+    offered = _open_publications()
+    offered += tuple(publication for publication in publications
+                     if not publication.closed and publication not in offered)
+    token = _published_in_context.set(offered)
+    try:
+        yield
+    finally:
+        _published_in_context.reset(token)
 
 
 def _model_call_being_made(provider: str,
@@ -325,11 +356,31 @@ def mark_model_call_served_by(provider: str, served_by: str) -> None:
         publication.served_by = served_by
 
 
+def mark_text_completion_served_model(provider: str, served_model: str, prompt_count: int) -> None:
+    """Note ``served_model`` as the model that answered on the latest
+    ``prompt_count`` open runs ``provider``'s transport serves that have none
+    noted yet. A LangChain batch opens a run per prompt, then answers them in
+    requests of ``batch_size`` prompts each, so each request takes the latest
+    runs no earlier request of the batch marked; an outer run still waiting
+    on its own call is older than a nested call's runs and is left alone.
+    Takes, binds and closes nothing."""
+    serving = [publication for publication in _open_publications() if publication.serves(provider)]
+    answered = []
+    for publication in reversed(serving):
+        if len(answered) == prompt_count:
+            break
+        if publication.served_model is None and not any(publication.belongs_with(run) for run in answered):
+            answered.append(publication)
+    for publication in serving:
+        if publication.served_model is None and any(publication.belongs_with(run) for run in answered):
+            publication.served_model = served_model
+
+
 def peek_callback_metadata(provider: str) -> Dict[str, Any]:
     """What ``take_callback_metadata`` would return, leaving the publication
     open and unrecorded, for a transport call that does not meter (and so
     must not consume the attribution) but still needs the caller's identity."""
-    return _metadata_of(_latest_model_call(provider))
+    return metadata_of_model_call(_latest_model_call(provider))
 
 
 def take_callback_metadata(provider: str) -> Dict[str, Any]:
@@ -346,7 +397,7 @@ def take_callback_metadata(provider: str) -> Dict[str, Any]:
         publication.closed = True
     _published_in_context.set(_open_publications())
     _record_taken(provider, model_call)
-    return _metadata_of(model_call)
+    return metadata_of_model_call(model_call)
 
 
 def with_callback_metadata(provider: str, call_metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:

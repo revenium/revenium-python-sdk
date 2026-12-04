@@ -7,8 +7,68 @@ SPDX-License-Identifier: MIT
 Tests for stop reason normalization.
 """
 
+import datetime
+
 import pytest
-from revenium_middleware.google.common.types import normalize_stop_reason, Provider
+from google.genai import types
+
+from revenium_middleware.google.common.types import normalize_stop_reason, OperationType, Provider
+from revenium_middleware.google.google_ai.middleware import extract_google_ai_usage_data
+
+NOW = datetime.datetime(2026, 11, 22, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+BLOCKED_REASON_NAMES = [
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "MALFORMED_FUNCTION_CALL",
+    "MODEL_ARMOR",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+    "UNEXPECTED_TOOL_CALL",
+    "LANGUAGE",
+    "NO_IMAGE",
+    "ESCALATION",
+    "PUP_LIMITED_DISABLED",
+    "MALFORMED_RESPONSE",
+    "MISSING_THOUGHT_SIGNATURE",
+]
+
+BLOCKED_FINISH_REASONS = [
+    member for member in (getattr(types.FinishReason, name, None) for name in BLOCKED_REASON_NAMES)
+    if member is not None
+]
+
+DECIDED_REASONS = [
+    ("STOP", "END"),
+    ("MAX_TOKENS", "TOKEN_LIMIT"),
+    ("SAFETY", "ERROR"),
+    ("RECITATION", "ERROR"),
+    ("BLOCKLIST", "ERROR"),
+    ("PROHIBITED_CONTENT", "ERROR"),
+    ("SPII", "ERROR"),
+    ("MALFORMED_FUNCTION_CALL", "ERROR"),
+    ("MODEL_ARMOR", "ERROR"),
+    ("LANGUAGE", "ERROR"),
+    ("IMAGE_SAFETY", "ERROR"),
+    ("IMAGE_PROHIBITED_CONTENT", "ERROR"),
+    ("IMAGE_RECITATION", "ERROR"),
+    ("UNEXPECTED_TOOL_CALL", "ERROR"),
+    ("NO_IMAGE", "ERROR"),
+    ("ESCALATION", "ERROR"),
+    ("PUP_LIMITED_DISABLED", "ERROR"),
+    ("MALFORMED_RESPONSE", "ERROR"),
+    ("MISSING_THOUGHT_SIGNATURE", "ERROR"),
+    ("TOO_MANY_TOOL_CALLS", "COMPLETION_LIMIT"),
+    ("CONTINUATION", "TOKEN_LIMIT"),
+    ("CANCELLED", "CANCELLED"),
+    ("CANCELED", "CANCELLED"),
+    ("IMAGE_OTHER", "END"),
+    ("OTHER", "END"),
+    ("FINISH_REASON_UNSPECIFIED", "END"),
+    (None, "END"),
+]
 
 
 class TestStopReasonNormalization:
@@ -103,33 +163,37 @@ class TestStopReasonNormalization:
 class TestStopReasonMapping:
     """Test stop reason mapping consistency."""
 
-    @pytest.mark.parametrize("google_reason,expected_revenium", [
-        ("STOP", "END"),
-        ("MAX_TOKENS", "TOKEN_LIMIT"),
-        ("SAFETY", "ERROR"),
-        ("RECITATION", "ERROR"),
-        ("OTHER", "END"),
-        (None, "END"),
-    ])
+    @pytest.mark.parametrize("google_reason,expected_revenium", DECIDED_REASONS)
     def test_google_ai_sdk_mappings(self, google_reason, expected_revenium):
         """Test all Google AI SDK mappings."""
         result = normalize_stop_reason(google_reason, Provider.GOOGLE_AI_SDK)
 
         assert result == expected_revenium
 
-    @pytest.mark.parametrize("vertex_reason,expected_revenium", [
-        ("STOP", "END"),
-        ("MAX_TOKENS", "TOKEN_LIMIT"),
-        ("SAFETY", "ERROR"),
-        ("RECITATION", "ERROR"),
-        ("FINISH_REASON_UNSPECIFIED", "END"),
-        (None, "END"),
-    ])
+    @pytest.mark.parametrize("vertex_reason,expected_revenium", DECIDED_REASONS)
     def test_vertex_ai_sdk_mappings(self, vertex_reason, expected_revenium):
         """Test all Vertex AI SDK mappings."""
         result = normalize_stop_reason(vertex_reason, Provider.VERTEX_AI_SDK)
 
         assert result == expected_revenium
+
+
+class TestBlockedGeminiAnswers:
+    def test_an_unknown_model_armor_string_is_recorded_as_error(self):
+        assert normalize_stop_reason("MODEL_ARMOR", Provider.GOOGLE_AI_SDK) == "ERROR"
+
+    @pytest.mark.parametrize("finish_reason", BLOCKED_FINISH_REASONS, ids=lambda reason: reason.name)
+    def test_a_blocked_answer_is_recorded_as_error(self, finish_reason):
+        response = types.GenerateContentResponse(
+            model_version="gemini-2.5-flash",
+            candidates=[types.Candidate(finish_reason=finish_reason)],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=12, candidates_token_count=0, total_token_count=12),
+        )
+
+        usage_data = extract_google_ai_usage_data(response, OperationType.CHAT, NOW, NOW)
+
+        assert usage_data.stop_reason == "ERROR"
 
 
 class TestReveniumStopReasons:
@@ -149,7 +213,8 @@ class TestReveniumStopReasons:
         }
 
         # All Google reasons should normalize to valid Revenium values
-        google_reasons = ["STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "OTHER", None]
+        google_reasons = ["STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+                          "MALFORMED_FUNCTION_CALL", "OTHER", None]
 
         for reason in google_reasons:
             normalized = normalize_stop_reason(reason, Provider.GOOGLE_AI_SDK)
@@ -165,7 +230,7 @@ class TestReveniumStopReasons:
 
     def test_error_reasons_grouped(self):
         """Test that error-related reasons normalize to ERROR."""
-        error_reasons = ["SAFETY", "RECITATION"]
+        error_reasons = ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL"]
 
         for reason in error_reasons:
             result = normalize_stop_reason(reason, Provider.GOOGLE_AI_SDK)

@@ -39,27 +39,59 @@ def _is_google_genai_error(exc: BaseException) -> bool:
     return _is_http_status(getattr(exc, "code", None)) and hasattr(exc, "response")
 
 
+def _top_package(module_name) -> str:
+    return (module_name or "").partition(".")[0]
+
+
+def _raised_by_class(exc: BaseException, top_module: str, class_name: str) -> bool:
+    return any(cls.__name__ == class_name and _top_package(cls.__module__) == top_module
+               for cls in type(exc).__mro__)
+
+
 def _is_ollama_response_error(exc: BaseException) -> bool:
     """A ``ResponseError`` broken off mid-stream carries ``status_code`` -1, so any integer counts."""
     status = getattr(exc, "status_code", None)
-    return isinstance(status, int) and any(
-        cls.__name__ == "ResponseError" and cls.__module__.partition(".")[0] == "ollama"
-        for cls in type(exc).__mro__)
+    return isinstance(status, int) and _raised_by_class(exc, "ollama", "ResponseError")
 
 
-def _is_http_status_error(exc: BaseException) -> bool:
-    return _is_status_code_error(exc) or _is_google_genai_error(exc) or _is_ollama_response_error(exc)
+def _is_aws_client_error(exc: BaseException) -> bool:
+    """botocore's ``ClientError``, by class alone: a Bedrock stream's ``EventStreamError`` carries no HTTP status."""
+    return _raised_by_class(exc, "botocore", "ClientError")
+
+
+def _innermost_frame_module(exc: BaseException) -> str:
+    trace = exc.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    return trace.tb_frame.f_globals.get("__name__", "") if trace is not None else ""
+
+
+def _is_langchain_mistral_error(exc: BaseException) -> bool:
+    """A langchain-mistralai error class, or an ``httpx.HTTPStatusError`` langchain-mistralai raised.
+
+    A customer's own ``raise_for_status()`` raises the same httpx class from
+    httpx's own code, so it keeps its message.
+    """
+    if any(_top_package(cls.__module__) == "langchain_mistralai" for cls in type(exc).__mro__):
+        return True
+    return (_raised_by_class(exc, "httpx", "HTTPStatusError")
+            and _top_package(_innermost_frame_module(exc)) == "langchain_mistralai")
+
+
+def _is_provider_request_error(exc: BaseException) -> bool:
+    return (_is_status_code_error(exc) or _is_google_genai_error(exc) or _is_ollama_response_error(exc)
+            or _is_aws_client_error(exc) or _is_langchain_mistral_error(exc))
 
 
 def _quotes_the_request(exc: BaseException, quotes_request: Optional[QuotesRequest]) -> bool:
-    return _is_http_status_error(exc) or (quotes_request is not None and quotes_request(exc))
+    return _is_provider_request_error(exc) or (quotes_request is not None and quotes_request(exc))
 
 
 def _chain_can_quote_the_request(exc: BaseException, quotes_request: Optional[QuotesRequest] = None) -> bool:
     """Whether ``exc``, or an exception it was raised from or while handling, can quote the request.
 
-    That is an OpenAI, Anthropic, LiteLLM, google-genai or Ollama error
-    carrying the provider's status, or one ``quotes_request`` names. A chain
+    That is an OpenAI, Anthropic, LiteLLM, google-genai, Ollama, AWS
+    (botocore) or langchain-mistralai error, or one ``quotes_request`` names. A chain
     too long to check whole counts as one, since an unchecked link could
     quote the prompt.
     """

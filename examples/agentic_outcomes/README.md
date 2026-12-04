@@ -2,7 +2,7 @@
 
 ## What you need
 
-A **write-scope key** (`rev_sk_...`). Outcome reporting is a write operation — metering keys (`rev_mk_`) return 403 on outcome calls by design. Your key is already scoped to a team, so no team ID is needed.
+A **write-scope key** (`rev_sk_...`). Outcome reporting is a write operation, and metering keys (`rev_mk_`) return 403 on outcome calls by design. A team ID is optional when your account has one team; set `REVENIUM_TEAM_ID` when it has more.
 
 Get your key at [revenium.readme.io](https://revenium.readme.io/).
 
@@ -102,7 +102,7 @@ pip install revenium-python-sdk
 
 export REVENIUM_API_KEY=rev_sk_...
 # export REVENIUM_API_BASE_URL=https://api.revenium.ai   # optional, the default
-# export REVENIUM_TEAM_ID=...                            # optional
+# export REVENIUM_TEAM_ID=...                            # optional with one team; set it if the account has more
 
 # Recommended: load all three examples (sales + coding + support) in one go.
 ./load-demo.sh

@@ -63,17 +63,19 @@ answer (``_FetchedRules.owner``), and is the only owner the answer is installed
 or saved under, and only while it is still the current one; an answer read
 with a key the process has since left, even for a moment, is dropped.
 
-Three inspection calls sit beside the enforcement path without being part of
+Four inspection calls sit beside the enforcement path without being part of
 it. ``fetch_enforcement_rule(rule_id)`` reads one rule straight from the
 server, ``fetch_enforcement_rule_roster(rule_id)`` reads the people (or
-departments) that rule is measuring, each with their spend, cap and band, and
+departments) that rule is measuring, each with their spend, cap and band,
+``fetch_enforcement_coverage(subscriber | department_id=...)`` reads which
+limits apply to one person or department and why, and
 ``fetch_advisory_budgets()`` reads the team's notify-only budgets (the
 advisory rows the team-wide read serves only when asked). None is cached and
 none is consulted by ``check_enforcement``: they answer "why was this caller
-blocked, who else does this rule cover, and which advisory budgets exist?" for
-a person debugging, and a cached answer to that question would be worse than
-no answer. The polling refresh stays team-wide for the reason given on
-``_fetch_rules``.
+blocked, who else does this rule cover, which limits apply to this person,
+and which advisory budgets exist?" for a person debugging, and a cached answer
+to that question would be worse than no answer. The polling refresh stays
+team-wide for the reason given on ``_fetch_rules``.
 
 Opt-in via ``REVENIUM_CIRCUIT_BREAKER_ENABLED``. Disabled by default so the
 SDK stays no-op for callers who haven't enrolled in cost controls.
@@ -89,18 +91,19 @@ import re
 import threading
 import time
 from email.utils import parsedate_to_datetime
-from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
 from .call_ownership import peek_callback_metadata
 from .closable_scope import ClosableScope
-from .config import Config, env_choice, env_flag_enabled, get_profitstream_base_url
+from .config import Config, _env_key, env_choice, env_flag_enabled, get_profitstream_base_url
 from .log_sanitize import address_without_credentials
 from .context import merge_metadata, overlay_metadata
 from .exceptions import BudgetExceededError
-from .fields import extract_common_metadata, extract_organization_name, extract_product_name
+from .fields import (extract_agentic_job_fields, extract_common_metadata, extract_organization_name,
+                     extract_product_name)
 from .log_sanitize import sanitize_for_logging
 from .subscriber import extract_subscriber_from_metadata, subscriber_with_credential_alias
 from .trace_fields import get_credential_alias
@@ -139,9 +142,10 @@ _FETCH_RETRYABLE_STATUS = frozenset({408, 429})  # plus any 5xx
 # The number follows the path shape. The rules refresh runs only on the
 # poller thread, where a wait parks nobody, so it gets the 60 s the metering
 # client honours (``_parse_retry_after_header`` in
-# ``_metering/_base_client.py``). The three inspection reads,
-# ``fetch_enforcement_rule``, ``fetch_enforcement_rule_roster`` and
-# ``fetch_advisory_budgets``, still run on their caller's thread and keep 20 s. Cross-SDK numbers:
+# ``_metering/_base_client.py``). The four inspection reads,
+# ``fetch_enforcement_rule``, ``fetch_enforcement_rule_roster``,
+# ``fetch_enforcement_coverage`` and ``fetch_advisory_budgets``, still run on
+# their caller's thread and keep 20 s. Cross-SDK numbers:
 # ``docs/conventions/retry-after.md``.
 _REFRESH_RETRY_AFTER_GIVE_UP_SECONDS = 60.0
 _INSPECTION_RETRY_AFTER_GIVE_UP_SECONDS = 20.0
@@ -149,7 +153,8 @@ _INSPECTION_RETRY_AFTER_GIVE_UP_SECONDS = 20.0
 _ADVISORY_INCLUDE = "advisory"
 _ADVISORY_SOURCE = "ANOMALY"
 
-# Longest a single Retry-After may suppress rule refreshes. It applies to the
+# Longest a single Retry-After may suppress rule refreshes, or inspection reads
+# (``_begin_inspection_cooldown``). It applies to the
 # server-supplied interval only; the backoff after a failed refresh is the SDK's
 # own poll interval and is never clamped by it. This is NOT the
 # ``min()`` on a wait that rule 1 forbids: nothing is parked and no retry is
@@ -395,6 +400,12 @@ _refresh_cooldown_until = 0.0
 # The owner (see _cache_owner) whose fetch set _refresh_cooldown_until, so a
 # switch to another team or API key drops it. Read and written under _cache_lock.
 _refresh_cooldown_owner: Optional[_CacheOwner] = None
+# The same for the inspection reads (``_begin_inspection_cooldown``), kept apart
+# so a throttled integrator read never pauses the refresh of the rules every AI
+# call is judged on. Only the owner whose read set it waits it out. Read and
+# written under _cache_lock.
+_inspection_cooldown_until = 0.0
+_inspection_cooldown_owner: Optional[_CacheOwner] = None
 
 # Single-shot warnings so misconfigured environments don't spam logs
 _team_id_warned = False
@@ -506,7 +517,8 @@ def _refresh_failure_backoff_seconds() -> float:
 
 
 def _fail_mode_is_closed() -> bool:
-    """``REVENIUM_CB_FAIL_MODE=closed`` raises when no usable cache exists."""
+    """``REVENIUM_CB_FAIL_MODE=closed`` raises when no usable cache exists, and for a
+    covering rule whose spend the server could not read (``_refuses_as_unread``)."""
     return env_choice(Config.ENV_REVENIUM_CB_FAIL_MODE, ("open", "closed"), "open") == "closed"
 
 
@@ -522,9 +534,13 @@ def _process_api_key() -> str:
     return client.api_key if client is not None else ""
 
 
+def _configured_team_id() -> str:
+    return _env_key(Config.ENV_REVENIUM_TEAM_ID)
+
+
 def _current_owner() -> _CacheOwner:
     """The enforcement base URL, team id and API key the cache is for: whose rules these are."""
-    return _CacheOwner(_get_enforcement_base_url(), os.environ.get(Config.ENV_REVENIUM_TEAM_ID, ""),
+    return _CacheOwner(_get_enforcement_base_url(), _configured_team_id(),
                        _credential_fingerprint(_process_api_key()))
 
 
@@ -625,18 +641,20 @@ _recovered_enforcement_addresses: Dict[str, str] = {}
 def _get_enforcement_base_url() -> str:
     """The enforcement address as configured: the one the cache belongs to.
 
-    ``REVENIUM_ENFORCEMENT_BASE_URL`` is taken as given, so a context path
+    ``REVENIUM_ENFORCEMENT_BASE_URL`` is taken as given apart from surrounding
+    whitespace, which is ignored, so a context path
     (``http://localhost:8080/profitstream``) survives intact. Otherwise it is
     the address outcomes and jobs use (``REVENIUM_PROFITSTREAM_BASE_URL``,
     else the Revenium address the metering client's URL sits under, set by
-    ``initialize_metering()`` or ``REVENIUM_METERING_BASE_URL``) plus
-    ``/profitstream``, where the hosted API serves the enforcement rules.
+    ``initialize_metering()`` or ``REVENIUM_METERING_BASE_URL``), with
+    surrounding whitespace ignored, plus ``/profitstream``, where the hosted
+    API serves the enforcement rules.
     """
-    explicit = os.environ.get(Config.ENV_REVENIUM_ENFORCEMENT_BASE_URL, "")
+    explicit = _env_key(Config.ENV_REVENIUM_ENFORCEMENT_BASE_URL)
     if explicit:
         return explicit.rstrip("/")
     revenium_address = get_profitstream_base_url(metering_base_url=_process_metering_url())
-    return revenium_address.rstrip("/") + _PROFITSTREAM_PATH
+    return revenium_address.strip().rstrip("/") + _PROFITSTREAM_PATH
 
 
 def _sibling_enforcement_address(address: str) -> str:
@@ -1145,6 +1163,67 @@ def _refresh_is_on_cooldown() -> bool:
     return _refresh_cooldown_remaining() > 0.0
 
 
+def _refresh_cooldown_remaining_whoever_set_it(_owner: _CacheOwner) -> float:
+    """``_refresh_cooldown_remaining`` in the shape ``_ReadPath.cooldown_remaining`` takes.
+
+    Unlike ``_inspection_cooldown_remaining`` it never compares owners: the
+    refresh cooldown is lifted when the cache changes hands
+    (``_hand_cache_to_holding_lock``), so whatever is left of it is the
+    current owner's, the same reading ``_refresh_cache_holding_lock`` makes.
+    """
+    return _refresh_cooldown_remaining()
+
+
+def _begin_inspection_cooldown(seconds: float, owner: _CacheOwner) -> float:
+    """Stop issuing ``owner``'s inspection reads for the ``Retry-After`` one of them declined.
+
+    Clamped to ``_REFRESH_COOLDOWN_CEILING_SECONDS`` like the refresh's own
+    cooldown. The rules refresh never waits on it. Returns the seconds
+    remaining until the deadline now in effect.
+    """
+    global _inspection_cooldown_until, _inspection_cooldown_owner
+    now = time.monotonic()
+    deadline = now + min(max(0.0, seconds), _REFRESH_COOLDOWN_CEILING_SECONDS)
+    with _cache_lock:
+        if _inspection_cooldown_owner != owner:
+            _inspection_cooldown_until = 0.0
+        _inspection_cooldown_until = max(_inspection_cooldown_until, deadline)
+        _inspection_cooldown_owner = owner
+        return _inspection_cooldown_until - now
+
+
+def _inspection_cooldown_remaining(owner: _CacheOwner) -> float:
+    """Seconds until ``owner``'s inspection reads may issue a request again; 0.0 when they may now."""
+    with _cache_lock:
+        if _inspection_cooldown_owner != owner:
+            return 0.0
+        return max(0.0, _inspection_cooldown_until - time.monotonic())
+
+
+class _ReadPath(NamedTuple):
+    """How a read honours a ``Retry-After``, which depends on whose thread it runs on.
+
+    ``retry_after_budget`` is the server-requested wait the read may still
+    spend: ``_REFRESH_READ`` and ``_INSPECTION_READ`` carry the whole budget,
+    and the copy ``_get_enforcement_spending`` returns carries what one address
+    left for the next. A ``Retry-After`` asking for more starts
+    ``begin_cooldown``, and no read on the path issues a request while
+    ``cooldown_remaining`` is above zero for the read's owner.
+    ``paused_reads`` names what the cooldown pauses, for the log line.
+    """
+
+    retry_after_budget: float
+    begin_cooldown: Callable[[float, _CacheOwner], Optional[float]]
+    cooldown_remaining: Callable[[_CacheOwner], float]
+    paused_reads: str
+
+
+_REFRESH_READ = _ReadPath(_REFRESH_RETRY_AFTER_GIVE_UP_SECONDS, _begin_refresh_cooldown,
+                          _refresh_cooldown_remaining_whoever_set_it, "refreshing the rules")
+_INSPECTION_READ = _ReadPath(_INSPECTION_RETRY_AFTER_GIVE_UP_SECONDS, _begin_inspection_cooldown,
+                             _inspection_cooldown_remaining, "making inspection reads")
+
+
 class _RetryPlan(NamedTuple):
     """What to do about one retryable response, and what budget is left after.
 
@@ -1156,8 +1235,8 @@ class _RetryPlan(NamedTuple):
     budget_remaining: float
 
 
-def _plan_retry(response: "httpx.Response", backoff: float, budget_remaining: float,
-                budget_total: float, owner: _CacheOwner) -> _RetryPlan:
+def _plan_retry(response: "httpx.Response", resource: str, backoff: float, budget_remaining: float,
+                path: _ReadPath, owner: _CacheOwner) -> _RetryPlan:
     """Decide how to handle a retryable response, spending the Retry-After budget.
 
     Three outcomes, and the ``None`` is the one that matters:
@@ -1169,22 +1248,21 @@ def _plan_retry(response: "httpx.Response", backoff: float, budget_remaining: fl
       full, never truncated, and the budget shrinks by it;
     * a ``Retry-After`` that does not fit -- ``None``. Waiting it out would
       park the reader past the bound; retrying sooner would ignore the 429.
-      So the fetch does neither: it records the cooldown so the interval is
-      still respected, and the reader keeps what it already has.
+      So the fetch does neither: it records ``path``'s cooldown so the
+      interval is still respected, and the reader keeps what it already has.
     """
     retry_after = _retry_after_seconds(response)
     if retry_after is None:
         return _RetryPlan(backoff, budget_remaining)
     if retry_after > budget_remaining:
-        cooldown = _begin_refresh_cooldown(retry_after, owner)
+        cooldown = path.begin_cooldown(retry_after, owner)
         if cooldown is None:
             return _RetryPlan(None, budget_remaining)
         logger.warning(
-            "Enforcement rule fetch got HTTP %d asking for %.0fs with %.0fs of the %.0fs "
-            "Retry-After budget left; failing open on the previous cache and not "
-            "refreshing again for %.0fs",
-            response.status_code, retry_after, budget_remaining,
-            budget_total, cooldown,
+            "Enforcement %s fetch got HTTP %d asking for %.0fs with %.0fs of the "
+            "Retry-After budget left; failing open and not %s again for %.0fs",
+            resource, response.status_code, retry_after, budget_remaining,
+            path.paused_reads, cooldown,
         )
         return _RetryPlan(None, budget_remaining)
     return _RetryPlan(retry_after, budget_remaining - retry_after)
@@ -1294,7 +1372,7 @@ def _fetch_target() -> Optional[_FetchTarget]:
             _api_key_warned = True
         return None
 
-    team_id = os.environ.get(Config.ENV_REVENIUM_TEAM_ID, "")
+    team_id = _configured_team_id()
     if not team_id:
         if not _team_id_warned:
             logger.warning(
@@ -1311,20 +1389,21 @@ def _fetch_target() -> Optional[_FetchTarget]:
 
 
 def _get_enforcement(url: str, api_key: str, resource: str,
-                     params: Optional[dict], retry_after_budget: float,
+                     params: Optional[dict], path: _ReadPath,
                      owner: _CacheOwner) -> Optional["httpx.Response"]:
     """``_get_enforcement_spending`` for a read that has no second address to spend the rest on."""
-    return _get_enforcement_spending(url, api_key, resource, params, retry_after_budget, owner)[0]
+    return _get_enforcement_spending(url, api_key, resource, params, path, owner)[0]
 
 
 def _get_enforcement_spending(url: str, api_key: str, resource: str,
-                              params: Optional[dict], retry_after_budget: float,
-                              owner: _CacheOwner) -> Tuple[Optional["httpx.Response"], float]:
-    """GET one enforcement resource under the shared retry and Retry-After budget.
+                              params: Optional[dict], path: _ReadPath,
+                              owner: _CacheOwner) -> Tuple[Optional["httpx.Response"], _ReadPath]:
+    """GET one enforcement resource under the shared retry policy and ``path``'s Retry-After budget.
 
-    Returns the response and the Retry-After budget this read left unspent, so
-    a read that goes on to a second address (``_rules_at_sibling_address``)
-    spends one budget across both and never doubles the documented wait.
+    Returns the response and ``path`` with the Retry-After budget this read
+    left unspent, so a read that goes on to a second address
+    (``_rules_at_sibling_address``) spends one budget across both and never
+    doubles the documented wait.
 
     Returns the first response the retry policy does not retry -- the caller
     reads its status and its body -- or ``None`` once the fetch has given up,
@@ -1338,12 +1417,16 @@ def _get_enforcement_spending(url: str, api_key: str, resource: str,
 
     ``params`` of ``None`` sends the request httpx builds from the URL alone,
     which is what the unfiltered team-wide read has always sent.
-    ``retry_after_budget`` is the server-requested wait this read may spend in
-    total across every attempt; it depends on whose thread the read runs on
-    (see ``_REFRESH_RETRY_AFTER_GIVE_UP_SECONDS``). ``owner`` is whose
-    cooldown a declined ``Retry-After`` starts.
+    ``path.retry_after_budget`` is the server-requested wait this read may
+    still spend across every attempt; it depends on whose thread the read
+    runs on (see ``_REFRESH_RETRY_AFTER_GIVE_UP_SECONDS``). ``owner`` is whose
+    cooldown on ``path`` a declined ``Retry-After`` starts, and while that
+    cooldown runs nothing is sent.
     """
-    budget_total = retry_after_budget
+    if path.cooldown_remaining(owner) > 0.0:
+        logger.debug("Enforcement %s fetch skipped: a Retry-After cooldown is still in force", resource)
+        return None, path
+    retry_after_budget = path.retry_after_budget
     for attempt in range(_FETCH_MAX_ATTEMPTS):
         backoff = min(_FETCH_BACKOFF_INITIAL * (2 ** attempt), _FETCH_BACKOFF_CAP)
         try:
@@ -1357,18 +1440,18 @@ def _get_enforcement_spending(url: str, api_key: str, resource: str,
             continue
         except Exception:
             logger.debug("Failed to fetch enforcement %s, falling open", resource, exc_info=True)
-            return None, retry_after_budget
+            return None, path._replace(retry_after_budget=retry_after_budget)
 
         if not _is_retryable_status(response.status_code):
-            return response, retry_after_budget
+            return response, path._replace(retry_after_budget=retry_after_budget)
 
-        plan = _plan_retry(response, backoff, retry_after_budget, budget_total, owner)
+        plan = _plan_retry(response, resource, backoff, retry_after_budget, path, owner)
         retry_after_budget = plan.budget_remaining
         if plan.wait_seconds is None:
             # Give up without waiting and without retrying: the cooldown
             # _plan_retry recorded keeps the server's interval, and the caller
             # falls open on the reading it already has.
-            return None, retry_after_budget
+            return None, path._replace(retry_after_budget=retry_after_budget)
         if attempt == _FETCH_MAX_ATTEMPTS - 1:
             break
         if _sleep(plan.wait_seconds):
@@ -1381,7 +1464,7 @@ def _get_enforcement_spending(url: str, api_key: str, resource: str,
         "Enforcement %s fetch exhausted %d attempts; failing open",
         resource, _FETCH_MAX_ATTEMPTS,
     )
-    return None, retry_after_budget
+    return None, path._replace(retry_after_budget=retry_after_budget)
 
 
 def _rules_query(rule_id: Optional[str], include_advisory: bool) -> Optional[dict]:
@@ -1395,8 +1478,7 @@ def _rules_query(rule_id: Optional[str], include_advisory: bool) -> Optional[dic
     return None
 
 
-def _fetch_rules(rule_id: Optional[str] = None,
-                 retry_after_budget: float = _REFRESH_RETRY_AFTER_GIVE_UP_SECONDS,
+def _fetch_rules(rule_id: Optional[str] = None, path: _ReadPath = _REFRESH_READ,
                  *, include_advisory: bool = False,
                  ) -> Optional[_FetchedRules]:
     """Fetch the current enforcement payload from the Revenium API.
@@ -1429,19 +1511,19 @@ def _fetch_rules(rule_id: Optional[str] = None,
     target = _fetch_target()
     if target is None:
         return None
-    fetched = _read_rules(target, params, retry_after_budget)
+    fetched = _read_rules(target, params, path)
     return fetched._replace(owner=target.owner) if fetched is not None else None
 
 
 def _read_rules(target: _FetchTarget, params: Optional[dict],
-                retry_after_budget: float) -> Optional[_FetchedRules]:
+                path: _ReadPath) -> Optional[_FetchedRules]:
     """Read the rules at ``target``'s address, or at its sibling when that one answers 404."""
-    response, budget_left = _get_enforcement_spending(target.team_url, target.api_key, "rule",
-                                                      params, retry_after_budget, target.owner)
+    response, path_left = _get_enforcement_spending(target.team_url, target.api_key, "rule",
+                                                    params, path, target.owner)
     if response is None:
         return None
     if response.status_code == 404:
-        recovered = _rules_at_sibling_address(target, params, budget_left)
+        recovered = _rules_at_sibling_address(target, params, path_left)
         if recovered is not None:
             return recovered.fetched
     return _rules_from_response(response)
@@ -1470,11 +1552,11 @@ def _rules_from_response(response: "httpx.Response") -> Optional[_FetchedRules]:
 class _RecoveredRules(NamedTuple):
     address: str
     fetched: _FetchedRules
-    budget_left: float
+    path_left: _ReadPath
 
 
 def _rules_at_sibling_address(target: _FetchTarget, params: Optional[dict],
-                              retry_after_budget: float) -> Optional[_RecoveredRules]:
+                              path: _ReadPath) -> Optional[_RecoveredRules]:
     """Read the rules once at the sibling of the address that answered 404, and adopt it if it serves them.
 
     The hosted API serves enforcement under ``/profitstream``; a self-hosted
@@ -1491,9 +1573,9 @@ def _rules_at_sibling_address(target: _FetchTarget, params: Optional[dict],
     """
     configured, team_id = target.owner.base_url, target.owner.team_id
     sibling = _sibling_enforcement_address(target.address)
-    response, budget_left = _get_enforcement_spending(
+    response, path_left = _get_enforcement_spending(
         _team_rules_url(sibling, team_id), target.api_key, "rule", params,
-        retry_after_budget, target.owner)
+        path, target.owner)
     if response is None:
         return None
     if not (response.is_success or response.status_code == 204):
@@ -1504,7 +1586,7 @@ def _rules_at_sibling_address(target: _FetchTarget, params: Optional[dict],
     if fetched is None:
         return None
     _adopt_enforcement_address(configured, target.address, sibling)
-    return _RecoveredRules(sibling, fetched, budget_left)
+    return _RecoveredRules(sibling, fetched, path_left)
 
 
 def _warn_refused_rules_read(response: "httpx.Response") -> None:
@@ -1532,15 +1614,18 @@ def _fetch_roster(rule_id: str, page: int = 0, size: int = 25,
     lifetime that could outlive the rule it describes.
 
     It runs on its caller's thread, so it spends the shorter inspection
-    Retry-After budget, and records the same cooldown as the rule refresh when
-    it gives up, but unlike ``_refresh_cache`` a cooldown
-    already in force does not suppress it: this is one read a person asked
-    for, not one per customer request, and answering it with ``None`` because
-    the poller was throttled would hide the reading rather than protect the
-    origin.
+    Retry-After budget, and when it gives up it starts the inspection reads'
+    cooldown, never the rule refresh's: a person's throttled question must not
+    leave every AI call judged on stale rules. The two cooldowns gate in
+    opposite directions. The refresh's does not suppress this read, since a
+    throttled poller says nothing about whether a person's question may be
+    asked. The inspection reads' own cooldown does: until it ends this read
+    returns ``None`` without sending, so a script looping over people cannot
+    keep hammering a server that has already asked it to wait.
 
     Returns the server's roster object, or ``None`` when there is no reading
-    yet (HTTP 204), the team has no such rule, or the fetch gave up.
+    yet (HTTP 204), the team has no such rule, the fetch gave up, or an
+    inspection read's Retry-After cooldown is still in force.
     """
     target = _fetch_target()
     if target is None:
@@ -1551,40 +1636,51 @@ def _fetch_roster(rule_id: str, page: int = 0, size: int = 25,
         params["search"] = search
     if band:
         params["band"] = band
+    return _read_inspection(target, "roster", params)
 
-    response, budget_left = _get_enforcement_spending(
-        f"{target.team_url}/roster", target.api_key, "roster", params,
-        _INSPECTION_RETRY_AFTER_GIVE_UP_SECONDS, target.owner)
+
+def _read_inspection(target: _FetchTarget, resource: str, params: Dict[str, object]) -> Optional[dict]:
+    """GET ``{team_url}/{resource}`` on the caller's thread and return its JSON object.
+
+    Spends the inspection Retry-After budget and honours the inspection
+    reads' cooldown (``_INSPECTION_READ``). ``None`` for any answer but a
+    JSON object:
+    204 (no reading yet), any 4xx or 5xx, a body of another shape, or a
+    fetch that gave up.
+    """
+    response, path_left = _get_enforcement_spending(
+        f"{target.team_url}/{resource}", target.api_key, resource, params,
+        _INSPECTION_READ, target.owner)
     if response is None:
         return None
     if response.status_code == 404:
-        # Either the rule has no roster or the rules are not at this address.
-        # Only a rules read can tell: if it recovers the address, the roster
-        # is read once more there.
-        recovered = _rules_at_sibling_address(target, None, budget_left)
+        # Either the server has nothing for this question or the rules are
+        # not at this address. Only a rules read can tell: if it recovers the
+        # address, the question is asked once more there.
+        recovered = _rules_at_sibling_address(target, None, path_left)
         if recovered is None:
             return None
-        response = _get_enforcement(f"{_team_rules_url(recovered.address, target.owner.team_id)}/roster",
-                                    target.api_key, "roster", params, recovered.budget_left,
+        response = _get_enforcement(f"{_team_rules_url(recovered.address, target.owner.team_id)}/{resource}",
+                                    target.api_key, resource, params, recovered.path_left,
                                     target.owner)
         if response is None:
             return None
 
+    if response.status_code == 204:
+        return None
+    if not response.is_success:
+        # Never the URL itself: its query names the person or the search text asked about.
+        logger.debug("Enforcement %s read answered HTTP %d at %s; falling open", resource,
+                     response.status_code, address_without_credentials(response.request.url))
+        return None
     try:
-        # 204 No Content == the rule has no compiled reading yet, which is a
-        # different answer from the rules read's 204 (see the controller): it
-        # carries no envelope to say how old the reading is.
-        if response.status_code == 204:
-            return None
-        response.raise_for_status()
         payload = response.json()
-    except Exception:
-        logger.debug("Failed to fetch enforcement rule roster, falling open", exc_info=True)
+    except ValueError:
+        logger.debug("Enforcement %s read answered with a body that is not JSON; falling open", resource)
         return None
 
     if not isinstance(payload, dict):
-        logger.warning("Unexpected enforcement roster response shape: %r",
-                       type(payload).__name__)
+        logger.warning("Unexpected enforcement %s response shape: %r", resource, type(payload).__name__)
         return None
     return payload
 
@@ -1602,7 +1698,9 @@ def fetch_enforcement_rule(rule_id: str) -> Optional[dict]:
     Returns:
         The rule as the server compiled it, or ``None`` when the team has no
         such compiled rule (a disabled rule is never compiled) or the read
-        could not be completed.
+        could not be completed. A ``rule_id`` naming a guardrail on tool
+        calls (``metricType`` ``TOOL_CALL_COUNT`` or ``TOOL_COST``) returns
+        it, although the pre-call check never judges an AI call by one.
 
     Raises:
         ValueError: If ``rule_id`` is empty.
@@ -1610,7 +1708,7 @@ def fetch_enforcement_rule(rule_id: str) -> Optional[dict]:
     if not rule_id:
         raise ValueError("rule_id is required to read a single enforcement rule")
 
-    fetched = _fetch_rules(rule_id, _INSPECTION_RETRY_AFTER_GIVE_UP_SECONDS)
+    fetched = _fetch_rules(rule_id, _INSPECTION_READ)
     if fetched is None or not fetched.rules:
         return None
     return fetched.rules[0]
@@ -1633,8 +1731,7 @@ def fetch_advisory_budgets() -> Optional[list]:
         window has a reading, ``readingAt``. ``[]`` when the team has none,
         and ``None`` when the read could not be completed.
     """
-    fetched = _fetch_rules(include_advisory=True,
-                           retry_after_budget=_INSPECTION_RETRY_AFTER_GIVE_UP_SECONDS)
+    fetched = _fetch_rules(path=_INSPECTION_READ, include_advisory=True)
     if fetched is None or not isinstance(fetched.rules, list):
         return None
     return [rule for rule in fetched.rules if _is_advisory_row(rule)]
@@ -1670,6 +1767,67 @@ def fetch_enforcement_rule_roster(rule_id: str, page: int = 0, size: int = 25,
         raise ValueError("rule_id is required to read an enforcement rule roster")
 
     return _fetch_roster(rule_id, page=page, size=size, search=search, band=band)
+
+
+def _coverage_query(subscriber: Optional[str], department_id, rule: Optional[str],
+                    blocked_now_offset: Optional[int]) -> Dict[str, object]:
+    """The coverage read's query, refusing a question the API answers with 400 or 422."""
+    names_subscriber = bool(subscriber and subscriber.strip())
+    names_department = department_id is not None and bool(str(department_id).strip())
+    if names_subscriber == names_department:
+        raise ValueError("name exactly one of subscriber and department_id")
+    if blocked_now_offset is not None and not names_department:
+        raise ValueError("blocked_now_offset pages a department's blocked people; pass department_id")
+    params: Dict[str, object] = (
+        {"subscriber": subscriber} if names_subscriber else {"departmentId": department_id})
+    if rule:
+        params["rule"] = rule
+    if blocked_now_offset is not None:
+        params["blockedNowOffset"] = blocked_now_offset
+    return params
+
+
+def fetch_enforcement_coverage(subscriber: Optional[str] = None,
+                               department_id: Optional[Union[str, int]] = None, *,
+                               rule: Optional[str] = None,
+                               blocked_now_offset: Optional[int] = None) -> Optional[dict]:
+    """Read which limits apply to one person or one department, and why.
+
+    An inspection call for integrators, like ``fetch_enforcement_rule_roster``:
+    it is off the pre-call path, never cached, and neither reads nor writes
+    the cache ``check_enforcement`` evaluates. It reads
+    ``GET /v2/api/ai/enforcement-rules/{teamId}/coverage``, served from API
+    2.29.0.
+
+    Args:
+        subscriber: The person to ask about: an email address or a
+            subscriber id.
+        department_id: The numeric id of a department of the team.
+        rule: The hashed id of the rule a block names; the answer then says
+            in ``linkedRuleHidden`` whether that rule applies but is hidden
+            from the caller.
+        blocked_now_offset: For a department, where the page of people
+            blocked now starts, as ``blockedNow.nextOffset`` gives it.
+
+    Returns:
+        The server's answer as it sent it (``subject``, ``verdict``,
+        ``stack``, ``foldedCounts``, ``recentEvents``, ``recentChanges``,
+        ``whoCanHelp``, and ``blockedNow`` for a department), or ``None``
+        when the read was refused (Check limits off for the team, a person
+        or department outside the key's scope, a department of another
+        team), the API predates the read, or the read could not be
+        completed.
+
+    Raises:
+        ValueError: Unless exactly one of ``subscriber`` and
+            ``department_id`` names someone, or when ``blocked_now_offset``
+            is given without ``department_id``.
+    """
+    params = _coverage_query(subscriber, department_id, rule, blocked_now_offset)
+    target = _fetch_target()
+    if target is None:
+        return None
+    return _read_inspection(target, "coverage", params)
 
 
 def _refresh_cache() -> None:
@@ -2163,7 +2321,11 @@ _PROVIDER_ALIAS_BUCKETS = {
 # that carries none is compared the way the server compares it: outside every
 # filter except IS_NOT. Emptying this set would hold such a call to the rule.
 _DIMENSIONS_COMPARED_WHEN_ABSENT = frozenset(
-    {"AGENT", "TASK_TYPE", "PRODUCT", "ORGANIZATION", "SUBSCRIBER", "CREDENTIAL"})
+    {"AGENT", "TASK_TYPE", "JOB_TYPE", "PRODUCT", "ORGANIZATION", "SUBSCRIBER", "CREDENTIAL"})
+# The server's matcher (EnforcementFilterMatcher) ignores case on every row but
+# a subscriber id. JOB_TYPE follows it; the older tag dimensions still compare
+# as given until their own change, so this set is not yet every dimension.
+_DIMENSIONS_COMPARED_IGNORING_CASE = frozenset({"JOB_TYPE"})
 
 _MODEL_SNAPSHOT = r"(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4})"
 _MODEL_CARRIES_SNAPSHOT = re.compile(r"-" + _MODEL_SNAPSHOT + r"(?=-|$)")
@@ -2197,7 +2359,8 @@ def _subscriber_value(metadata: dict):
         return _SubscriberEmail(email)
     if email is not None and not isinstance(email, str):
         return email
-    return stored_subscriber_value("id", subscriber.get("id"))
+    subscriber_id = stored_subscriber_value("id", subscriber.get("id"))
+    return _subscriber_id_key(subscriber_id) if type(subscriber_id) is int else subscriber_id
 
 
 def _credential_sent(metadata: dict) -> dict:
@@ -2224,9 +2387,20 @@ def _product_sent(metadata: dict):
     return stored_tag_value("product_name", extract_product_name(metadata))
 
 
+def _job_type_sent(metadata: dict):
+    return extract_agentic_job_fields(metadata).get("agenticJobType")
+
+
+# Pass as ``check_enforcement(job_type=...)`` when the call's record will carry
+# a job type that cannot be known before the call: a JOB_TYPE row then keeps
+# its cap applying, whatever its operator.
+JOB_TYPE_NOT_KNOWN = object()
+_JOB_TYPE_FROM_METADATA = object()
+
 _METADATA_DIMENSION_READERS = {
     "AGENT": _agent_sent,
     "TASK_TYPE": _task_type_sent,
+    "JOB_TYPE": _job_type_sent,
     "PRODUCT": _product_sent,
     "ORGANIZATION": extract_organization_name,
     "SUBSCRIBER": _subscriber_value,
@@ -2243,9 +2417,11 @@ class _CallScope:
     compares what the server will.
     """
 
-    def __init__(self, usage_metadata: Optional[dict], model, provider):
+    def __init__(self, usage_metadata: Optional[dict], model, provider, job_type=_JOB_TYPE_FROM_METADATA):
         self._metadata = usage_metadata or {}
         self._values = {"MODEL": model, "PROVIDER": provider}
+        if job_type is not _JOB_TYPE_FROM_METADATA:
+            self._values["JOB_TYPE"] = job_type
 
     @staticmethod
     def knows(dimension: str) -> bool:
@@ -2314,11 +2490,12 @@ def _as_given(value: str) -> str:
 
 def _comparison_form(dimension: str, operator: str, actual: str, ignore_case: bool = False):
     """How both sides are put before comparing: a subscriber email ignores
-    case, and is trimmed as well for the equality operators; any other value
-    is compared as given unless ``ignore_case`` asks otherwise."""
+    case, and is trimmed as well for the equality operators; a job type
+    ignores case; any other value is compared as given unless ``ignore_case``
+    asks otherwise."""
     if isinstance(actual, _SubscriberEmail):
         return normalize_email if operator in _EMAIL_EQUALITY_OPERATORS else str.lower
-    return str.lower if ignore_case else _as_given
+    return str.lower if ignore_case or dimension in _DIMENSIONS_COMPARED_IGNORING_CASE else _as_given
 
 
 def _lowercased_model(model: str) -> str:
@@ -2693,6 +2870,67 @@ def _action_blocks(rule: dict) -> bool:
     return isinstance(action, str) and action.strip().upper() == "BLOCK"
 
 
+_TOOL_EVENT_METRICS = frozenset({"TOOL_CALL_COUNT", "TOOL_COST"})
+
+
+def _counts_tool_events(rule: dict) -> bool:
+    """True for a guardrail on tool calls, which the API says never gates an AI call."""
+    metric_type = rule.get("metricType")
+    return isinstance(metric_type, str) and metric_type in _TOOL_EVENT_METRICS
+
+
+def _spend_unread(rule: dict) -> bool:
+    """True when the server says it could not read this rule's spend.
+
+    Keyed on ``spendUnread`` alone: ``spendReadAt`` without it is the short
+    grace the server gives a failed read, and that rule is judged as usual.
+    """
+    return rule.get("spendUnread") is True
+
+
+def _judged_by_own_rows(rule: dict) -> bool:
+    """True for a per-person rule, whose rows the server reads afresh on every request."""
+    return _is_per_person_rule(rule, rule.get("groupBreakdown"))
+
+
+def _spend_read_at(rule: dict) -> Optional[str]:
+    """``spendReadAt`` as the server wrote it, or ``None`` when it names no time."""
+    read_at = rule.get("spendReadAt")
+    if not isinstance(read_at, str):
+        return None
+    return read_at.strip() or None
+
+
+def _held_spend_read_at(rule: dict) -> Optional[str]:
+    """When the server last read the figure a marked rule is judged on, else ``None``.
+
+    A per-person rule is judged on the caller's own row, which is never a
+    held figure, so it reports ``None``.
+    """
+    if not _spend_unread(rule) or _judged_by_own_rows(rule):
+        return None
+    return _spend_read_at(rule)
+
+
+def _refuses_as_unread(rule: dict, scope: _CallScope) -> bool:
+    """Whether fail-closed mode refuses this call because the rule's spend is unknown.
+
+    Only a BLOCK rule whose window is open can refuse: a warn-only rule never
+    refuses even when known to be over. A per-person rule knows the caller's
+    standing whenever it has rows and a figure, and can refuse only a call
+    that names someone.
+    """
+    if not (_spend_unread(rule) and _fail_mode_is_closed() and _action_blocks(rule)):
+        return False
+    if _window_has_ended(rule):
+        return False
+    if not _judged_by_own_rows(rule):
+        return True
+    has_no_rows = not rule.get("groupBreakdown")
+    has_no_figure = _spend_read_at(rule) is None
+    return (has_no_rows or has_no_figure) and scope.names_a_subscriber()
+
+
 def _rule_identifier(rule: dict):
     return rule.get("ruleId") or rule.get("id")
 
@@ -2765,6 +3003,26 @@ def _act_on_breached_rule(rule: dict, current_value: Optional[float]) -> None:
         resets_at=rule.get("resetsAt"),
         rule_id=_rule_identifier(rule),
         deny_message=deny,
+        spend_read_at=_held_spend_read_at(rule),
+    )
+
+
+def _refuse_unread_rule(rule: dict) -> None:
+    """Refuse a call a rule covers whose spend Revenium could not read, under fail closed.
+
+    Carries no balance and no deny message: the customer wrote that text for
+    a limit that was hit, and this one is not known to be.
+    """
+    rule_name = rule.get("name", "cost limit")
+    raise BudgetExceededError(
+        message=(f"{_block_message(rule_name, None)}. "
+                 "Its spend could not be read and REVENIUM_CB_FAIL_MODE=closed."),
+        rule_name=rule_name,
+        current_value=None,
+        threshold=_coerce_float(rule.get("threshold")),
+        resets_at=rule.get("resetsAt"),
+        rule_id=_rule_identifier(rule),
+        spend_read_at=_held_spend_read_at(rule),
     )
 
 
@@ -2812,7 +3070,7 @@ def _act_on_locked_rules(locked_rules: Sequence[dict], scope: _CallScope) -> Non
     if not locked_rules or scope.names_a_subscriber():
         return
     for rule in locked_rules:
-        if not isinstance(rule, dict) or rule.get("shadowMode", False):
+        if not isinstance(rule, dict) or rule.get("shadowMode", False) or _counts_tool_events(rule):
             continue
         if _window_has_ended(rule):
             continue
@@ -2889,6 +3147,7 @@ def _raise_department_verdict(rules: list, rule_id: int, own_balance: Optional[f
         resets_at=rule.get("resetsAt"),
         rule_id=rule.get("ruleId") or rule.get("id") or rule_id,
         deny_message=deny,
+        spend_read_at=_held_spend_read_at(rule),
     )
 
 
@@ -3099,8 +3358,35 @@ def _check_org_unit_block(rules: list, departments: _DepartmentBudgets,
         logger.debug("Department budget check failed; falling open", exc_info=True)
 
 
+def _rule_skipped_for_call(rule, credential, scope: _CallScope) -> bool:
+    """True for an entry of ``rules`` the per-rule loop of ``check_enforcement`` never judges."""
+    if not isinstance(rule, dict) or _counts_tool_events(rule):
+        return True
+    # Org-unit-grouped rules are decided only by the department map; the SDK
+    # cannot evaluate them locally because it never learns the caller's
+    # org unit. Skipping them mirrors the server's applicableRules filter.
+    if _is_org_unit_rule(rule):
+        return True
+    # ``shadowMode`` rules are observe-and-log only, so they never block,
+    # whether the verdict would have come from the pooled flag or from a
+    # per-group balance.
+    if rule.get("shadowMode", False):
+        return True
+
+    # Legacy-payload compatibility shim, NOT the grouped-rule mechanism.
+    # ``credential`` is not a member of CompiledEnforcementRule in any
+    # published spec version, so this branch is inert for compiled rules;
+    # it is kept because a mismatch currently *skips* the rule, and
+    # dropping it would widen blocking for any legacy payload still
+    # carrying the field. Per-caller attribution for compiled rules goes
+    # through ``groupBy``/``groupBreakdown`` (see ``_rule_blocks``).
+    rule_credential = rule.get("credential", "")
+    return bool(rule_credential and rule_credential != credential) or not _rule_applies_to_call(rule, scope)
+
+
 def check_enforcement(usage_metadata: Optional[dict] = None, *,
-                      model: Optional[str] = None, provider: Optional[str] = None) -> None:
+                      model: Optional[str] = None, provider: Optional[str] = None,
+                      job_type=_JOB_TYPE_FROM_METADATA) -> None:
     """Pre-call enforcement check.
 
     Invoke before the upstream provider call. No-op when the circuit breaker
@@ -3133,13 +3419,22 @@ def check_enforcement(usage_metadata: Optional[dict] = None, *,
     see ``_first_candidate_for_call``.
 
     A rule that carries ``filters`` (a cap scoped to an agent, model, provider,
-    subscriber, credential, task type, product or organization) blocks or
-    warns only a call that matches every entry, compared as the server
-    compares it; see ``_filter_matches``. ``model`` and ``provider`` are the
-    requested model and the provider label the call's metering record will
-    carry. A call that carries no agent, task type, product, organization,
-    subscriber or credential is outside a filter on it, except an ``IS_NOT``
-    one, because the server never counts such a call toward that cap. A filter
+    subscriber, credential, task type, job type, product or organization)
+    blocks or warns only a call that matches every entry, compared as the
+    server compares it; see ``_filter_matches``. ``model`` and ``provider`` are
+    the requested model and the provider label the call's metering record will
+    carry. The job type is read from ``usage_metadata`` the way the record
+    reads it, falling back to the job context and ``REVENIUM_AGENTIC_JOB_TYPE``,
+    unless ``job_type`` gives it: the job type the record will carry, ``None``
+    when it carries none, or ``JOB_TYPE_NOT_KNOWN`` when that cannot be told
+    before the call, which keeps every job type row applying. A call that
+    carries no agent, task type, job type, product,
+    organization, subscriber or credential is outside a filter on it, except
+    an ``IS_NOT`` one, because the server never counts such a call toward that
+    cap. A guardrail on tool calls (``metricType`` ``TOOL_CALL_COUNT`` or
+    ``TOOL_COST``), in ``rules`` or ``lockedRules``, never blocks, warns or
+    refuses an AI call; a department verdict is followed whatever its rule
+    counts, as the server's own check does. A filter
     the SDK cannot judge (a model or provider not passed, an unknown dimension
     or operator, a malformed entry) keeps the rule applying, so a cap is never
     weakened. Department rules stay decided by the department map alone.
@@ -3163,7 +3458,12 @@ def check_enforcement(usage_metadata: Optional[dict] = None, *,
             caller's group balance while ``threshold`` stays rule-level; for a
             department budget it is the caller's own balance from
             ``departmentBudgetBlockBalances`` when the server publishes one;
-            for a locked rule it is ``None``.
+            for a locked rule it is ``None``. With ``REVENIUM_CB_FAIL_MODE=closed``
+            it is also raised, after every known block, for a BLOCK rule that
+            covers the call and whose spend the server could not read
+            (``spendUnread``), with ``current_value`` ``None``.
+            ``spend_read_at`` is when a held figure was last read, else
+            ``None``.
     """
     if is_bypass_enabled() or _checked_by_outer_wrapper():
         return
@@ -3176,7 +3476,8 @@ def check_enforcement(usage_metadata: Optional[dict] = None, *,
     cached = _get_rules()
     rules, departments = cached.rules, cached.departments
 
-    # Fail-closed mode: only block when the cache has *never* loaded. An
+    # Fail-closed mode: refuse here only when the cache has *never* loaded; a
+    # rule whose spend could not be read is refused after the loop below. An
     # empty list from a successful fetch (HTTP 204 = "no rules apply") is a
     # valid initialized state and must pass through. Use the snapshot taken
     # under _cache_lock so the decision can't see a torn write.
@@ -3190,42 +3491,26 @@ def check_enforcement(usage_metadata: Optional[dict] = None, *,
     # verdict, so it is consulted before and independently of the per-rule
     # loop — a department block can name a rule the cache has not seen yet.
     # A caller who is only near the cap is warned here, never blocked.
-    scope = _CallScope(usage_metadata, model, provider)
+    scope = _CallScope(usage_metadata, model, provider, job_type)
     _check_org_unit_block(rules, departments, usage_metadata, scope)
 
     credential = (usage_metadata or {}).get("subscriber_credential", "")
+    unread = None
 
     for rule in rules:
-        if not isinstance(rule, dict):
-            continue
-        # Org-unit-grouped rules are decided only by the map above; the SDK
-        # cannot evaluate them locally because it never learns the caller's
-        # org unit. Skipping them mirrors the server's applicableRules filter.
-        if _is_org_unit_rule(rule):
-            continue
-        # ``shadowMode`` rules are observe-and-log only, so they never block —
-        # whether the verdict would have come from the pooled flag or from a
-        # per-group balance.
-        if rule.get("shadowMode", False):
-            continue
-
-        # Legacy-payload compatibility shim — NOT the grouped-rule mechanism.
-        # ``credential`` is not a member of CompiledEnforcementRule in any
-        # published spec version, so this branch is inert for compiled rules;
-        # it is kept because a mismatch currently *skips* the rule, and
-        # dropping it would widen blocking for any legacy payload still
-        # carrying the field. Per-caller attribution for compiled rules goes
-        # through ``groupBy``/``groupBreakdown`` (see ``_rule_blocks``).
-        rule_credential = rule.get("credential", "")
-        if (rule_credential and rule_credential != credential) or not _rule_applies_to_call(rule, scope):
+        if _rule_skipped_for_call(rule, credential, scope):
             continue
 
         blocks, current_value = _rule_blocks(
             rule, usage_metadata, departments.generation)
         if blocks:
             _act_on_breached_rule(rule, current_value)
+        elif unread is None and _refuses_as_unread(rule, scope):
+            unread = rule
 
     _act_on_locked_rules(cached.locked_rules, scope)
+    if unread is not None:
+        _refuse_unread_rule(unread)
 
 
 def check_unmetered_call(api_metadata: Optional[dict] = None, *, model: Optional[str] = None,

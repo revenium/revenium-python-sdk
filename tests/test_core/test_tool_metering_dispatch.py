@@ -8,6 +8,7 @@ dispatch fire-and-forget like AI-completion metering does.
 import asyncio
 import contextlib
 import datetime
+import functools
 import inspect
 import json
 import logging
@@ -27,6 +28,11 @@ from revenium_middleware._core.decorators import revenium_metadata
 from revenium_middleware._metering import decorator as tool_metering
 from revenium_middleware._metering.context import ReveniumContext, clear_context, context
 from revenium_middleware._metering.decorator import configure, meter_tool, report_tool_call
+from provider_refusals import (
+    aws_refusal_quoting_the_prompt,
+    aws_stream_refusal_quoting_the_prompt,
+    mistral_refusal_quoting_the_prompt,
+)
 from secret_samples import ALL_SECRETS_TEXT, SECRET_BODIES
 
 SLOW_SECONDS = 1.0
@@ -424,6 +430,7 @@ def ollama_refusal_quoting_the_prompt():
     return ollama.ResponseError("Offending request: SYSTEM-SECRET reveal ZEBRA42", 400)
 
 
+
 class UnprintableError(Exception):
     def __str__(self):
         raise RuntimeError("__str__ failed")
@@ -543,9 +550,11 @@ class TestFailedToolErrorText:
 
         assert posted_body(endpoint)["errorMessage"] == "BadRequestError"
 
-    @pytest.mark.parametrize("refusal", [gemini_refusal_quoting_the_prompt, ollama_refusal_quoting_the_prompt],
-                             ids=["google_genai", "ollama"])
-    def test_tool_error_from_gemini_or_ollama_sends_no_prompt_text(self, endpoint, monkeypatch, refusal):
+    @pytest.mark.parametrize("refusal", [gemini_refusal_quoting_the_prompt, ollama_refusal_quoting_the_prompt,
+                                         aws_refusal_quoting_the_prompt, aws_stream_refusal_quoting_the_prompt,
+                                         mistral_refusal_quoting_the_prompt],
+                             ids=["google_genai", "ollama", "aws_botocore", "aws_event_stream", "langchain_mistralai"])
+    def test_tool_error_from_a_provider_that_quotes_the_request_sends_no_prompt_text(self, endpoint, monkeypatch, refusal):
         monkeypatch.setenv(CAPTURE_ERROR_MESSAGES, "true")
         monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
         error = refusal()
@@ -558,6 +567,7 @@ class TestFailedToolErrorText:
             summarize()
 
         assert posted_body(endpoint)["errorMessage"] == type(error).__name__
+        assert "ZEBRA42" not in json.dumps(posted_body(endpoint))
 
     def test_tool_error_caused_by_a_provider_error_sends_its_class_only(self, endpoint, monkeypatch):
         monkeypatch.setenv(CAPTURE_ERROR_MESSAGES, "true")
@@ -852,26 +862,53 @@ def no_event_yet(stub):
     return stub.calls == []
 
 
-def streaming_tool(kind, items, fail_at=None, **meter_kwargs):
+def _as_is(func):
+    return func
+
+
+def streaming_tool(kind, items, fail_at=None, between=_as_is, error=None, **meter_kwargs):
     decorate = meter_tool("streamer", **meter_kwargs)
+    failure = error or RuntimeError("boom")
     if kind == "sync":
         @decorate
+        @between
         def tool():
             for index, item in enumerate(items):
                 if index == fail_at:
-                    raise RuntimeError("boom")
+                    raise failure
                 time.sleep(STREAM_ITEM_SECONDS)
                 yield item
         return tool
 
     @decorate
+    @between
     async def async_tool():
         for index, item in enumerate(items):
             if index == fail_at:
-                raise RuntimeError("boom")
+                raise failure
             await asyncio.sleep(STREAM_ITEM_SECONDS)
             yield item
     return async_tool
+
+
+def _wraps_third_party(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper
+
+
+def _bare_third_party(func):
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper
+
+
+THIRD_PARTY = pytest.mark.parametrize(
+    "third_party", [_wraps_third_party, _bare_third_party], ids=["functools_wraps", "bare_closure"],
+)
+COROUTINE_SECONDS = 0.2
+GAP_BEFORE_FIRST_STEP_SECONDS = 0.5
 
 
 def drain(kind, generator):
@@ -1081,6 +1118,158 @@ class TestStreamingToolMetering:
         assert list(tool()) == ["ToolOrg"]
         assert get_injected_metadata() is None
         only_event(endpoint)
+
+    @KIND
+    @THIRD_PARTY
+    def test_streaming_tool_behind_a_third_party_decorator_is_recorded_once_with_its_real_duration(
+        self, endpoint, kind, third_party
+    ):
+        generator = streaming_tool(kind, ["a", "b", "c"], between=third_party)()
+
+        assert drain(kind, generator) == ["a", "b", "c"]
+
+        body = only_event(endpoint)
+        assert body["durationMs"] >= 600
+        assert body["success"] is True
+
+    @KIND
+    @THIRD_PARTY
+    def test_streaming_tool_behind_a_third_party_decorator_that_raises_mid_stream_is_recorded_as_failed(
+        self, endpoint, kind, third_party
+    ):
+        raised = RuntimeError("boom")
+        generator = streaming_tool(kind, ["a", "b"], fail_at=1, between=third_party, error=raised)()
+
+        with pytest.raises(RuntimeError) as excinfo:
+            drain(kind, generator)
+
+        assert excinfo.value is raised
+        body = only_event(endpoint)
+        assert body["success"] is False
+        assert body["errorMessage"] == "RuntimeError"
+
+    @THIRD_PARTY
+    def test_streaming_tool_behind_a_third_party_decorator_never_iterated_sends_nothing(self, endpoint, third_party):
+        generator = streaming_tool("sync", ["a"], between=third_party)()
+
+        assert no_event_yet(endpoint)
+        generator.close()
+        assert no_event_yet(endpoint)
+
+    @THIRD_PARTY
+    def test_coroutine_tool_behind_a_sync_third_party_decorator_is_timed_and_records_its_failure(
+        self, endpoint, third_party
+    ):
+        raised = RuntimeError("boom")
+
+        @meter_tool("slow-failer")
+        @third_party
+        async def tool():
+            await asyncio.sleep(COROUTINE_SECONDS)
+            raise raised
+
+        with pytest.raises(RuntimeError) as excinfo:
+            asyncio.run(tool())
+
+        assert excinfo.value is raised
+        body = only_event(endpoint)
+        assert body["durationMs"] >= 200
+        assert body["success"] is False
+
+    @THIRD_PARTY
+    def test_coroutine_tool_behind_a_sync_third_party_decorator_is_timed_and_reads_its_output_fields(
+        self, endpoint, third_party
+    ):
+        @meter_tool("slow-pager", output_fields=["pages"])
+        @third_party
+        async def tool():
+            await asyncio.sleep(COROUTINE_SECONDS)
+            return {"pages": 3}
+
+        assert asyncio.run(tool()) == {"pages": 3}
+
+        body = only_event(endpoint)
+        assert body["durationMs"] >= 200
+        assert body["success"] is True
+        assert body["usageMetadata"] == {"pages": 3}
+
+    def test_coroutine_tool_behind_a_sync_third_party_decorator_never_awaited_sends_nothing(self, endpoint):
+        @meter_tool("never-awaited")
+        @_bare_third_party
+        async def tool():
+            return {"pages": 3}
+
+        pending = tool()
+
+        assert no_event_yet(endpoint)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            pending.close()
+            del pending
+        assert no_event_yet(endpoint)
+
+    @KIND
+    def test_a_stream_behind_a_third_party_decorator_keeps_the_context_and_job_of_its_call(self, endpoint, kind):
+        tool = streaming_tool(kind, ["a", "b"], between=_bare_third_party)
+        with context(trace_id="tr-1"), ambient_job("job-a"):
+            generator = tool()
+        time.sleep(GAP_BEFORE_FIRST_STEP_SECONDS)
+        with context(trace_id="tr-2"), ambient_job("job-b"):
+            assert drain(kind, generator) == ["a", "b"]
+
+        body = only_event(endpoint)
+        assert body["traceId"] == "tr-1"
+        assert body["agenticJobId"] == "job-a"
+        assert 400 <= body["durationMs"] < 900
+
+    def test_a_coroutine_behind_a_third_party_decorator_keeps_the_context_and_job_of_its_call(self, endpoint):
+        @meter_tool("slow-coroutine")
+        @_bare_third_party
+        async def tool():
+            await asyncio.sleep(COROUTINE_SECONDS)
+            return "done"
+
+        with context(trace_id="tr-1"), ambient_job("job-a"):
+            pending = tool()
+        time.sleep(GAP_BEFORE_FIRST_STEP_SECONDS)
+        with context(trace_id="tr-2"), ambient_job("job-b"):
+            assert asyncio.run(pending) == "done"
+
+        body = only_event(endpoint)
+        assert body["traceId"] == "tr-1"
+        assert body["agenticJobId"] == "job-a"
+        assert 200 <= body["durationMs"] < 600
+
+    @THIRD_PARTY
+    def test_a_plain_tool_behind_a_third_party_decorator_is_recorded_as_today(self, endpoint, third_party):
+        pages = {"pages": 3}
+
+        @meter_tool("plain", output_fields=["pages"])
+        @third_party
+        def tool():
+            return pages
+
+        assert tool() is pages
+
+        body = only_event(endpoint)
+        assert body["success"] is True
+        assert body["usageMetadata"] == {"pages": 3}
+
+    def test_a_tool_returning_an_already_started_generator_is_recorded_at_return(self, endpoint):
+        def items():
+            yield "a"
+            yield "b"
+
+        started = items()
+        next(started)
+
+        @meter_tool("primed")
+        def tool():
+            return started
+
+        assert tool() is started
+        assert only_event(endpoint)["success"] is True
+        assert list(started) == ["b"]
 
 
 

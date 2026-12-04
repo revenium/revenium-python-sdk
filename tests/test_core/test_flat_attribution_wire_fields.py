@@ -6,14 +6,15 @@ still populated on live traffic (``_core/fields.py``,
 ``_core/trace_fields.py`` and ``_core/subscriber.py`` all resolve them from
 ``usage_metadata``), so a future spec sync must not drop them silently.
 
-The resource layer treats the five names in two different ways, so the guard
-has two layers:
+The resource layer treats the five names in three different ways, so the guard
+has three layers:
 
-* ``subscriber_email`` / ``subscriber_id`` on the media endpoints are placed
-  on the request body verbatim, so they are asserted end to end through a
-  real ``ReveniumMetering`` client with only the HTTP layer mocked -- a kwarg
-  the typed methods stop accepting fails here rather than raising a swallowed
-  ``TypeError`` in production.
+* ``subscriber_email`` / ``subscriber_id`` on the media endpoints are accepted
+  but never sent under their own names: the metering API declares only the
+  nested ``subscriber``, so the resource layer sends them as
+  ``subscriber.email`` / ``subscriber.id`` (BACK-6831). The wire shape is
+  asserted in ``tests/test_metering_flat_subscriber_fold.py``; this module
+  keeps their params-transform guard.
 * ``credential_alias`` is accepted on every endpoint but never sent under its
   own name: the backend drops ``credentialAlias``, so the resource layer sends
   it as ``subscriber.credential.name``. The end-to-end tests assert that shape.
@@ -155,7 +156,7 @@ class TestCompletionFlatAttributionReachesTheBody:
 
 
 class TestMediaFlatAttributionReachesTheBody:
-    """POST /v2/ai/{audio,video,images} must keep carrying the flat fields."""
+    """POST /v2/ai/{audio,video,images} must keep carrying the flat attribution."""
 
     @pytest.mark.parametrize("endpoint", MEDIA_ENDPOINTS)
     def test_credential_alias_reaches_the_body_as_the_credential_name(self, endpoint):
@@ -174,31 +175,6 @@ class TestMediaFlatAttributionReachesTheBody:
         assert body["productName"] == "chatbot"
 
     @pytest.mark.parametrize("endpoint", MEDIA_ENDPOINTS)
-    def test_flat_subscriber_email_reaches_the_body(self, endpoint):
-        body = _media_body(endpoint, **FLAT_SUBSCRIBER)
-        assert body["subscriberEmail"] == "user@example.com"
-
-    @pytest.mark.parametrize("endpoint", MEDIA_ENDPOINTS)
-    def test_flat_subscriber_id_reaches_the_body(self, endpoint):
-        body = _media_body(endpoint, **FLAT_SUBSCRIBER)
-        assert body["subscriberId"] == "sub-42"
-
-    @pytest.mark.parametrize("endpoint", MEDIA_ENDPOINTS)
-    def test_flat_subscriber_coexists_with_the_nested_object(self, endpoint):
-        """The nested subscriber object does not displace the flat fields."""
-        body = _media_body(
-            endpoint,
-            subscriber={"id": "nested-1", "email": "nested@example.com"},
-            **FLAT_SUBSCRIBER,
-        )
-        assert body["subscriber"] == {
-            "id": "nested-1",
-            "email": "nested@example.com",
-        }
-        assert body["subscriberId"] == "sub-42"
-        assert body["subscriberEmail"] == "user@example.com"
-
-    @pytest.mark.parametrize("endpoint", MEDIA_ENDPOINTS)
     def test_unset_flat_subscriber_omitted_from_the_body(self, endpoint):
         body = _media_body(endpoint)
         assert "subscriberEmail" not in body
@@ -208,9 +184,9 @@ class TestMediaFlatAttributionReachesTheBody:
 class TestParamsTypesStillDeclareTheFlatWireNames:
     """The params TypedDicts own the snake_case-to-wire-name mapping.
 
-    organizationId and productId never leave the resource layer under those
-    names today, so this is the boundary that proves the declarations (and
-    their aliases) survived a spec sync.
+    organizationId, productId, subscriberEmail and subscriberId never leave the
+    resource layer under those names, so this is the boundary that proves the
+    declarations (and their aliases) survived a spec sync.
     """
 
     @pytest.mark.parametrize("endpoint", ALL_ENDPOINTS)
@@ -259,14 +235,6 @@ class TestAsyncClientKeepsWireParity:
         assert body["subscriber"] == {"credential": {"name": "prod-key-alias"}}
         assert body["organizationName"] == "AcmeCorp"
         assert body["productName"] == "chatbot"
-
-    @pytest.mark.parametrize("endpoint", MEDIA_ENDPOINTS)
-    def test_flat_subscriber_reaches_the_async_body(self, endpoint):
-        body = _capture_body_async(
-            endpoint, **{**MEDIA_REQUIRED[endpoint], **FLAT_SUBSCRIBER}
-        )
-        assert body["subscriberEmail"] == "user@example.com"
-        assert body["subscriberId"] == "sub-42"
 
 
 def _required(endpoint):

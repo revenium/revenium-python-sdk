@@ -281,7 +281,7 @@ def _meter_job_once(handle, result, untracked: FalCall, fetch_tags) -> None:
         call = dataclasses.replace(call, usage_metadata=overlay_metadata(fetch_tags, _set_tags(call.usage_metadata)))
     job_id = job_transaction_id(handle.request_id)
     with idempotency_key(job_id):
-        dataclasses.replace(call, transaction_id=job_id).meter(result)
+        dataclasses.replace(call, transaction_id=job_id, job_request_id=handle.request_id).meter(result)
 
 
 CLASS_WRAPPERS = (

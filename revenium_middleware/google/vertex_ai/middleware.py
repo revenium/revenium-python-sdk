@@ -18,7 +18,7 @@ import importlib
 import logging
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, List, Tuple
 
 import wrapt
@@ -38,7 +38,8 @@ from ..common import (
     ProviderMetadata,
     UsageData,
     TokenCounts,
-    normalize_stop_reason,
+    answer_stop_reason,
+    vertex_finish_reason_name,
     Provider,
     create_metering_call,
     create_image_metering_call,
@@ -151,17 +152,10 @@ def extract_vertex_ai_usage_data(
                 logger.debug(
                     f" Raw vertex_finish_reason: {vertex_finish_reason} (type: {type(vertex_finish_reason)})"
                 )
+                vertex_finish_reason = vertex_finish_reason_name(vertex_finish_reason)
 
-                # Convert enum to string if needed
-                if hasattr(vertex_finish_reason, "name"):
-                    vertex_finish_reason = vertex_finish_reason.name
-                    logger.debug(f" Converted enum to string: {vertex_finish_reason}")
-                elif not isinstance(vertex_finish_reason, str):
-                    vertex_finish_reason = str(vertex_finish_reason)
-                    logger.debug(f" Converted to string: {vertex_finish_reason}")
-
-        stop_reason = normalize_stop_reason(
-            vertex_finish_reason, Provider.VERTEX_AI_SDK
+        stop_reason = answer_stop_reason(
+            vertex_finish_reason, safe_getattr(response, "prompt_feedback"), Provider.VERTEX_AI_SDK
         )
         logger.debug(f" Final stop_reason after normalization: {stop_reason}")
         logger.debug(
@@ -351,18 +345,27 @@ class _Round:
     model_name: Optional[str]
 
 
-_collected_rounds: contextvars.ContextVar[Optional[List[_Round]]] = contextvars.ContextVar(
-    "revenium_vertex_collected_rounds", default=None
+# Only a non-streamed turn opens one: a streamed generate_content made inside an open turn
+# is recorded as its own request, so a streamed turn that opened one would be counted twice.
+@dataclass(frozen=True)
+class _OpenTurn:
+    call: "_GenerationCall"
+    rounds: List[_Round]
+    context: CallContext = field(default_factory=CallContext)
+
+
+_open_turn: contextvars.ContextVar[Optional[_OpenTurn]] = contextvars.ContextVar(
+    "revenium_vertex_open_turn", default=None
 )
 
 
 @contextlib.contextmanager
-def _rounds_collected_into(rounds: List[_Round]):
-    token = _collected_rounds.set(rounds)
+def _turn_opened(call: "_GenerationCall", rounds: List[_Round]):
+    token = _open_turn.set(_OpenTurn(call, rounds))
     try:
         yield
     finally:
-        _collected_rounds.reset(token)
+        _open_turn.reset(token)
 
 
 def _contents_snapshot(args: Tuple, kwargs: Dict[str, Any]) -> Any:
@@ -379,24 +382,24 @@ def _record_round(rounds: List[_Round], instance: Any, request_time: datetime.da
 
 
 def _generate_content_round_tap(wrapped, instance, args, kwargs):
-    rounds = _collected_rounds.get()
-    if rounds is None:
+    turn = _open_turn.get()
+    if turn is None:
         return wrapped(*args, **kwargs)
     request_time, contents = _now(), _contents_snapshot(args, kwargs)
     response = wrapped(*args, **kwargs)
-    _record_round(rounds, instance, request_time, contents, response)
+    _record_round(turn.rounds, instance, request_time, contents, response)
     return response
 
 
 def _async_generate_content_round_tap(wrapped, instance, args, kwargs):
-    rounds = _collected_rounds.get()
-    if rounds is None:
+    turn = _open_turn.get()
+    if turn is None:
         return wrapped(*args, **kwargs)
 
     async def call():
         request_time, contents = _now(), _contents_snapshot(args, kwargs)
         response = await wrapped(*args, **kwargs)
-        _record_round(rounds, instance, request_time, contents, response)
+        _record_round(turn.rounds, instance, request_time, contents, response)
         return response
     return call()
 
@@ -482,6 +485,7 @@ class _GenerationCall:
         self.request_args = args
         self.request_time = _now()
         self.metering_client = current_client()
+        self.recording_context: Optional[CallContext] = None
 
     @contextlib.contextmanager
     def requests_metered(self):
@@ -493,13 +497,20 @@ class _GenerationCall:
             return
         outcome = _Outcome()
         try:
-            with _metering_this_call(), _rounds_collected_into(outcome.rounds):
+            with _metering_this_call(), _turn_opened(self, outcome.rounds):
                 yield outcome
         except BaseException as error:
             outcome.response = _response_rejected_by(error)
             raise
         finally:
             self._meter_requests(outcome)
+
+    def attributed_to(self, turn: _OpenTurn) -> "_GenerationCall":
+        """This call, recorded under the metadata, metering client and job of the turn it runs inside."""
+        self.usage_metadata = turn.call.usage_metadata
+        self.metering_client = turn.call.metering_client
+        self.recording_context = turn.context
+        return self
 
     def metered(self, response: Any) -> Any:
         if self.is_streaming:
@@ -520,6 +531,7 @@ class _GenerationCall:
             "model_name_fallback": self.model_name,
             "request_kwargs": self.request_kwargs,
             "request_args": self.request_args,
+            "call_context": self.recording_context,
         }
 
     def _usage_metadata_for(self, contents: Any) -> Dict[str, Any]:
@@ -625,11 +637,32 @@ def _check_unmetered_call(build_call, instance, args, kwargs):
     _check_if_described(_unmetered_call_to_check(build_call, instance, args, kwargs))
 
 
-def _sync_metered(build_call):
+def _nested_stream_call(build_call, instance, args, kwargs) -> Optional[_GenerationCall]:
+    """A streamed call a tool makes inside an open turn, attributed to that turn. The taps never see
+    it, since it goes through the private streaming method, so its stream wrapper records it."""
+    turn = _open_turn.get()
+    if turn is None or not kwargs.get("stream"):
+        return None
+    return build_call(instance, args, kwargs).attributed_to(turn)
+
+
+def _no_nested_stream(build_call, instance, args, kwargs) -> None:
+    return None
+
+
+async def _await_and_meter_nested(call, wrapped, args, kwargs):
+    return call.metered_async(await wrapped(*args, **kwargs))
+
+
+def _sync_metered(build_call, nested_stream_call=_no_nested_stream):
     """A wrapt wrapper that meters a sync Vertex AI method through the call object ``build_call`` returns.
-    A call nested inside one already metered (and checked) passes straight through."""
+    A call nested inside one already metered (and checked) passes straight through, unless
+    ``nested_stream_call`` describes it, which is recorded under the turn without a second cap check."""
     def wrapper(wrapped, instance, args, kwargs):
         if _inside_metered_call.get():
+            nested = nested_stream_call(build_call, instance, args, kwargs)
+            if nested is not None:
+                return nested.metered(wrapped(*args, **kwargs))
             return _call_unmetered(wrapped, args, kwargs)
         if _selectively_unmetered():
             _check_unmetered_call(build_call, instance, args, kwargs)
@@ -638,10 +671,13 @@ def _sync_metered(build_call):
     return wrapper
 
 
-def _async_metered(build_call):
+def _async_metered(build_call, nested_stream_call=_no_nested_stream):
     """The same for a method whose result is awaited, checked when it is awaited."""
     def wrapper(wrapped, instance, args, kwargs):
         if _inside_metered_call.get():
+            nested = nested_stream_call(build_call, instance, args, kwargs)
+            if nested is not None:
+                return _await_and_meter_nested(nested, wrapped, args, kwargs)
             return _call_unmetered(wrapped, args, kwargs)
         if _selectively_unmetered():
             unmetered = _unmetered_call_to_check(build_call, instance, args, kwargs)
@@ -650,8 +686,10 @@ def _async_metered(build_call):
     return wrapper
 
 
-generate_content_wrapper_impl = _sync_metered(_generate_content_call)
-generate_content_async_wrapper_impl = _async_metered(_generate_content_call)
+# Only the model's own streams: a streamed send_message nested in a tool passes through, so that,
+# should vertexai route it through a wrapped generate_content, its one request stays one record.
+generate_content_wrapper_impl = _sync_metered(_generate_content_call, _nested_stream_call)
+generate_content_async_wrapper_impl = _async_metered(_generate_content_call, _nested_stream_call)
 send_message_wrapper_impl = _sync_metered(_send_message_call)
 send_message_async_wrapper_impl = _async_metered(_send_message_call)
 
@@ -782,10 +820,10 @@ class VertexAIStreamWrapper:
     """Passes a Vertex AI stream through and meters it once, when it ends or is closed."""
 
     def __init__(self, stream, request_time_dt, usage_metadata, model_name_fallback=None,
-                 request_kwargs=None, request_args=None):
+                 request_kwargs=None, request_args=None, call_context: Optional[CallContext] = None):
         self.stream = stream
         self._metering_client = current_client()
-        self._call_context = CallContext()
+        self._call_context = call_context or CallContext()
         self._request_time_dt = request_time_dt
         self._metering_metadata = usage_metadata
         self._request_kwargs = request_kwargs
@@ -794,6 +832,7 @@ class VertexAIStreamWrapper:
         self.accumulated_text = []  # For prompt capture
         self.model = model_name_fallback
         self.finish_reason = None
+        self.prompt_feedback = None
         self.usage_metadata = None
         self.first_chunk_time = None
         self._last_chunk = None
@@ -923,6 +962,10 @@ class VertexAIStreamWrapper:
             if finish_reason:
                 self.finish_reason = finish_reason
 
+        prompt_feedback = safe_getattr(chunk, "prompt_feedback")
+        if prompt_feedback:
+            self.prompt_feedback = prompt_feedback
+
         # Check for usage metadata in the chunk (final chunk typically has this)
         usage_metadata = safe_getattr(chunk, "usage_metadata")
         if usage_metadata:
@@ -1004,10 +1047,11 @@ class VertexAIStreamWrapper:
 
             # Create a synthetic response object for usage extraction
             class SyntheticResponse:
-                def __init__(self, model_name, usage_metadata, candidates):
+                def __init__(self, model_name, usage_metadata, candidates, prompt_feedback):
                     self.model_name = model_name
                     self.usage_metadata = usage_metadata
                     self.candidates = candidates
+                    self.prompt_feedback = prompt_feedback
 
             # Create synthetic response from collected data
             synthetic_response = SyntheticResponse(
@@ -1022,6 +1066,7 @@ class VertexAIStreamWrapper:
                     if self.finish_reason
                     else []
                 ),
+                prompt_feedback=self.prompt_feedback,
             )
 
             # Create metering call for streaming response

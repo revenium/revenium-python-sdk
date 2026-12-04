@@ -4,6 +4,7 @@ Tests for prompt capture functionality.
 
 import asyncio
 import copy
+import functools
 import json
 import openai
 import pytest
@@ -334,10 +335,17 @@ def _sent_record(mock_revenium_client):
     return mock_revenium_client.ai.create_completion.call_args.kwargs
 
 
-def _fake_openai():
+def _fake_openai(**options):
     from .test_openai_sdk_entry_points import FakeOpenAI
 
-    return FakeOpenAI()
+    return FakeOpenAI(**options)
+
+
+def _parse_async_streaming_response(open_response, chunked_json):
+    async def call():
+        async with open_response(_fake_openai(chunked_json=chunked_json).async_client()) as response:
+            await response.parse()
+    asyncio.run(call())
 
 
 def _background_client(fake):
@@ -403,6 +411,11 @@ def responses_async_raw_stream(request):
     _drain_async(raw_stream)
 
 
+def responses_async_streaming_response_parse(request, chunked_json=False):
+    _parse_async_streaming_response(
+        lambda client: client.responses.with_streaming_response.create(**request), chunked_json)
+
+
 def responses_background(request):
     from .test_background_responses import BackgroundJobFake
 
@@ -435,6 +448,9 @@ RESPONSES_CALLS = [
     pytest.param(responses_async_stream_helper, id="async-stream-helper"),
     pytest.param(responses_sync_raw_stream, id="sync-raw-stream"),
     pytest.param(responses_async_raw_stream, id="async-raw-stream"),
+    pytest.param(responses_async_streaming_response_parse, id="async-with_streaming_response-parse"),
+    pytest.param(functools.partial(responses_async_streaming_response_parse, chunked_json=True),
+                 id="async-with_streaming_response-parse-body-read-lazily"),
     pytest.param(responses_background, id="background"),
     pytest.param(responses_background_resumed_stream, id="background-resumed-stream"),
 ]
@@ -469,6 +485,55 @@ def test_responses_list_input_is_captured_as_given(capture_on, mock_revenium_cli
     assert json.loads(sent.get("input_messages") or "null") == [user_item]
 
 
+def _stdlib_json_default(_encoder, value):
+    raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
+
+
+@pytest.fixture
+def stdlib_json_encoder(monkeypatch):
+    """The stdlib ``JSONEncoder.default`` a customer has, whatever the suite imported.
+
+    Importing griptape's serializable mixin replaces ``json.JSONEncoder.default``
+    process-wide with one that serializes pydantic models, so without this the
+    shapes below would pass in the full suite and fail only when run alone.
+    """
+    monkeypatch.setattr(json.JSONEncoder, "default", _stdlib_json_default)
+
+
+UNREADABLE_RESPONSES_WARNING = "could not read this Responses request"
+
+
+@pytest.mark.usefixtures("stdlib_json_encoder")
+def test_typed_content_in_a_developer_item_is_the_system_prompt(capture_on, mock_revenium_client, caplog):
+    """BACK-4482: a developer item whose content holds openai's typed parts is still the system prompt."""
+    from openai.types.responses import ResponseInputText
+
+    developer_item = {"role": "developer", "content": [ResponseInputText(type="input_text", text="Be brief.")]}
+
+    responses_sync_create({"model": "o4-mini", "input": [developer_item, {"role": "user", "content": "Hi"}]})
+
+    sent = _sent_record(mock_revenium_client)
+    assert json.loads(sent.get("system_prompt") or "null") == [{"type": "input_text", "text": "Be brief."}]
+    assert json.loads(sent.get("input_messages") or "null") == [{"role": "user", "content": "Hi"}]
+    assert UNREADABLE_RESPONSES_WARNING not in caplog.text
+
+
+@pytest.mark.usefixtures("stdlib_json_encoder")
+def test_typed_content_in_a_user_item_is_captured_in_the_input(capture_on, mock_revenium_client, caplog):
+    """BACK-4482: a user item whose content holds openai's typed parts is kept in input_messages."""
+    from openai.types.responses import ResponseInputText
+
+    user_item = {"role": "user", "content": [ResponseInputText(type="input_text", text="Hi")]}
+
+    responses_sync_create({"model": "o4-mini", "instructions": "Be brief.", "input": [user_item]})
+
+    sent = _sent_record(mock_revenium_client)
+    assert sent.get("system_prompt") == "Be brief."
+    assert json.loads(sent.get("input_messages") or "null") == [
+        {"role": "user", "content": [{"type": "input_text", "text": "Hi"}]}]
+    assert UNREADABLE_RESPONSES_WARNING not in caplog.text
+
+
 def test_responses_call_with_tools_keeps_its_operation_subtype(capture_on, mock_revenium_client):
     """BACK-4381: capturing a Responses call with tools leaves its operation subtype as it was."""
     responses_sync_create({**RESPONSES_CAPTURE_REQUEST, "tools": [{"type": "web_search"}]})
@@ -494,10 +559,26 @@ def chat_sync_streaming_response_parse(request):
         response.parse()
 
 
+def chat_async_streaming_response_parse(request, chunked_json=False):
+    _parse_async_streaming_response(
+        lambda client: client.chat.completions.with_streaming_response.create(**request), chunked_json)
+
+
+def chat_async_streaming_response_parse_method(request, chunked_json=False):
+    _parse_async_streaming_response(
+        lambda client: client.chat.completions.with_streaming_response.parse(**request), chunked_json)
+
+
 @pytest.mark.parametrize("call", [
     pytest.param(chat_sync_raw_parse, id="sync-with_raw_response-parse"),
     pytest.param(chat_async_raw_parse, id="async-with_raw_response-parse"),
     pytest.param(chat_sync_streaming_response_parse, id="sync-with_streaming_response-parse"),
+    pytest.param(chat_async_streaming_response_parse, id="async-with_streaming_response-create"),
+    pytest.param(functools.partial(chat_async_streaming_response_parse, chunked_json=True),
+                 id="async-with_streaming_response-create-body-read-lazily"),
+    pytest.param(chat_async_streaming_response_parse_method, id="async-with_streaming_response-parse-method"),
+    pytest.param(functools.partial(chat_async_streaming_response_parse_method, chunked_json=True),
+                 id="async-with_streaming_response-parse-method-body-read-lazily"),
 ])
 def test_raw_response_chat_captures_the_reply(call, capture_on, mock_revenium_client):
     """BACK-4381: a raw-response chat call, the form LangChain uses, sends its reply as a plain call does."""
@@ -668,6 +749,18 @@ def _extract_messages(*messages):
     return extract_prompts_from_request({'messages': list(messages)})
 
 
+def _text_parts(*texts):
+    return [{'type': 'text', 'text': text} for text in texts]
+
+
+def _extract_with_chat_system_message(parts):
+    return _extract_messages({'role': 'system', 'content': parts}, _user('Hi'))
+
+
+def _extract_with_responses_developer_item(parts):
+    return extract_prompts_from_request({'input': [{'role': 'developer', 'content': parts}, _user('Hi')]})
+
+
 @pytest.mark.usefixtures('limit_50000')
 class TestMessageListLimit:
     """input_messages is whole when it fits and valid JSON within the limit when it does not."""
@@ -754,3 +847,34 @@ class TestMessageListLimit:
         messages = json.loads(stored)
         assert key not in stored
         assert '***REDACTED***' in messages[0]['content']
+
+    @pytest.mark.parametrize('extract', [_extract_with_chat_system_message, _extract_with_responses_developer_item],
+                             ids=['chat-system-message', 'responses-developer-item'])
+    def test_a_long_list_system_prompt_is_valid_json_within_the_limit(self, extract):
+        """BACK-4483: a list system prompt over the limit is cut inside its texts and still parses."""
+        result = extract(_text_parts('A' * 30_000, 'B' * 30_000))
+
+        stored = json.loads(result['systemPrompt'])
+        assert len(result['systemPrompt']) <= LIMIT
+        assert len(stored) == 2
+        assert any(part['text'].endswith(TRUNCATION_MARKER) for part in stored)
+        assert result['promptsTruncated'] is True
+
+    @pytest.mark.parametrize('extract', [_extract_with_chat_system_message, _extract_with_responses_developer_item],
+                             ids=['chat-system-message', 'responses-developer-item'])
+    def test_a_list_system_prompt_that_fits_is_stored_as_before(self, extract):
+        parts = _text_parts('Be brief.', 'Réponds en français.')
+
+        result = extract(parts)
+
+        assert result['systemPrompt'] == json.dumps(parts)
+        assert result['promptsTruncated'] is False
+
+    def test_a_list_system_prompt_only_its_escaped_form_overflows_is_stored_unescaped(self):
+        """BACK-4483: escaped, the parts are over the limit; unescaped they fit and are kept whole."""
+        parts = _text_parts('é' * 30_000)
+
+        result = _extract_with_chat_system_message(parts)
+
+        assert result['systemPrompt'] == json.dumps(parts, ensure_ascii=False)
+        assert result['promptsTruncated'] is False

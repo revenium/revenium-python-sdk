@@ -367,9 +367,9 @@ class TestTheRosterReadRidesTheSameRules:
     A bare ``httpx.get`` here would reintroduce exactly what FRONT-1682 fixed:
     an unguarded request against an origin that has already said how long to
     wait. The roster read therefore shares ``_get_enforcement`` with the rule
-    fetch, so the give-up logic, the cooldown and the fail-open are one
-    implementation rather than two that can drift. Its budget is the
-    inspection one, because it runs on its caller's thread.
+    fetch, so the give-up logic and the fail-open are one implementation
+    rather than two that can drift. Its budget and its cooldown are the
+    inspection ones, because it runs on its caller's thread.
     """
 
     def test_a_retry_after_inside_the_bound_is_waited_out_in_full(self, fetch_env):
@@ -393,17 +393,6 @@ class TestTheRosterReadRidesTheSameRules:
         assert sleeps == []
         assert stub.calls == 1
 
-    def test_giving_up_starts_the_cooldown_the_rule_refresh_honours(self, fetch_env):
-        """One throttled origin, one cooldown: the roster cannot spend it twice."""
-        monkeypatch, _ = fetch_env
-        stub = stub_get(monkeypatch, [throttled(120)] * 10)
-
-        enforcement.fetch_enforcement_rule_roster("mN3xpQz")
-        enforcement._refresh_cache()
-
-        assert enforcement._refresh_is_on_cooldown() is True
-        assert stub.calls == 1
-
     def test_the_budget_is_spent_across_the_whole_roster_read(self, fetch_env):
         """A server repeating an in-bound interval cannot park a reader per attempt."""
         monkeypatch, sleeps = fetch_env
@@ -419,3 +408,89 @@ class TestTheRosterReadRidesTheSameRules:
 
         assert enforcement.fetch_enforcement_rule_roster("mN3xpQz") is None
         assert stub.calls == enforcement._FETCH_MAX_ATTEMPTS
+
+
+INSPECTION_READS = {
+    "rule": lambda: enforcement.fetch_enforcement_rule("mN3xpQz"),
+    "roster": lambda: enforcement.fetch_enforcement_rule_roster("mN3xpQz"),
+    "coverage": lambda: enforcement.fetch_enforcement_coverage("tomas@acme.com"),
+    "advisory": lambda: enforcement.fetch_advisory_budgets(),
+}
+INSPECTED = {"rules": [{"ruleId": 3}]}
+
+
+@pytest.mark.parametrize("read", list(INSPECTION_READS.values()), ids=list(INSPECTION_READS))
+class TestAThrottledInspectionReadPausesInspectionReadsOnly:
+    """An integrator's throttled read must not leave AI calls judged on stale rules (BACK-6908).
+
+    Each inspection read that declines a Retry-After starts a cooldown of its
+    own: later inspection reads wait it out, so a script looping over people
+    cannot hammer a throttling server, while the rules refresh keeps its own
+    schedule. Were the refresh paused instead, a cap raised meanwhile would
+    keep refusing calls and a cap newly breached would not refuse them, for up
+    to ``_REFRESH_COOLDOWN_CEILING_SECONDS``.
+    """
+
+    @pytest.fixture()
+    def clocked(self, fetch_env):
+        monkeypatch, sleeps = fetch_env
+        clock = FakeClock()
+        monkeypatch.setattr(enforcement, "time", clock)
+        monkeypatch.setattr(enforcement, "_cached_rules", [{"ruleId": 1, "breached": False}])
+        monkeypatch.setattr(enforcement, "_cache_initialized", True)
+        monkeypatch.setattr(enforcement, "_cache_timestamp", stale_cache_timestamp())
+        return monkeypatch, sleeps, clock
+
+    def test_the_rules_refresh_still_reads_the_rules(self, clocked, read):
+        monkeypatch, sleeps, _ = clocked
+        stub = stub_get(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
+
+        assert read() is None
+        enforcement._refresh_cache()
+
+        assert sleeps == []
+        assert stub.calls == 2
+        assert enforcement._refresh_is_on_cooldown() is False
+        assert enforcement._get_rules().rules == INSPECTED["rules"]
+
+    def test_the_next_inspection_read_inside_the_interval_sends_nothing(self, clocked, read):
+        monkeypatch, _, clock = clocked
+        stub = stub_get(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
+        read()
+
+        clock.advance(119)
+        assert read() is None
+        assert stub.calls == 1
+
+        clock.advance(2)
+        read()
+        assert stub.calls == 2
+
+    def test_an_absurd_retry_after_pauses_inspection_reads_for_the_ceiling_only(self, clocked, read):
+        monkeypatch, _, clock = clocked
+        stub = stub_get(monkeypatch, [throttled(999999), make_response(200, json_body=INSPECTED)])
+        read()
+
+        clock.advance(enforcement._REFRESH_COOLDOWN_CEILING_SECONDS + 1)
+        read()
+
+        assert stub.calls == 2
+
+    def test_a_rules_refresh_cooldown_does_not_pause_an_inspection_read(self, clocked, read):
+        monkeypatch, _, clock = clocked
+        monkeypatch.setattr(enforcement, "_refresh_cooldown_until", clock.monotonic() + 300)
+        stub = stub_get(monkeypatch, [make_response(200, json_body=INSPECTED)])
+
+        read()
+
+        assert stub.calls == 1
+
+    def test_another_team_is_not_paused_by_this_teams_interval(self, clocked, read):
+        monkeypatch, _, _ = clocked
+        stub = stub_get(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
+        read()
+
+        monkeypatch.setenv("REVENIUM_TEAM_ID", "team-2")
+        read()
+
+        assert stub.calls == 2

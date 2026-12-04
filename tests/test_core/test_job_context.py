@@ -16,6 +16,11 @@ from revenium_middleware import (
 )
 from revenium_middleware._core.config import Config
 from revenium_middleware._core.fields import extract_agentic_job_fields
+from provider_refusals import (
+    aws_refusal_quoting_the_prompt,
+    aws_stream_refusal_quoting_the_prompt,
+    mistral_refusal_quoting_the_prompt,
+)
 from secret_samples import ALL_SECRETS_TEXT, SECRET_BODIES
 
 WRITE_KEY = "rev_sk_TENANT_write"
@@ -419,12 +424,19 @@ class TestAutoFailed:
         assert json.loads(body["metadata"])["error"] == "BadRequestError"
         assert "ZEBRA42" not in calls[0].content.decode()
 
-    @pytest.mark.parametrize("provider", ["google_genai", "ollama"])
-    def test_job_error_from_gemini_or_ollama_sends_no_prompt_text(self, provider):
+    @pytest.mark.parametrize("provider", ["google_genai", "ollama", "aws_botocore", "aws_event_stream",
+                                          "langchain_mistralai"])
+    def test_job_error_from_a_provider_that_quotes_the_request_sends_no_prompt_text(self, provider):
         quote = "Offending request: SYSTEM-SECRET reveal ZEBRA42"
         if provider == "ollama":
             import ollama
             refusal = ollama.ResponseError(quote, 400)
+        elif provider == "aws_botocore":
+            refusal = aws_refusal_quoting_the_prompt()
+        elif provider == "aws_event_stream":
+            refusal = aws_stream_refusal_quoting_the_prompt()
+        elif provider == "langchain_mistralai":
+            refusal = mistral_refusal_quoting_the_prompt()
         else:
             from google.genai import errors
             response = httpx.Response(400, request=httpx.Request("POST", "https://provider.test/v1beta/models"))

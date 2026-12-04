@@ -21,21 +21,20 @@ class TestPromptCaptureLive:
     @pytest.fixture(autouse=True)
     def setup_env(self, monkeypatch):
         """Set up environment for prompt capture tests."""
-        # Set environment variables
-        monkeypatch.setenv('REVENIUM_CAPTURE_PROMPTS', 'true')
-        monkeypatch.setenv('REVENIUM_MAX_PROMPT_LENGTH', '500')
-
-        # Reload core config (where CAPTURE_PROMPTS is defined) then provider config
         from revenium_middleware._core import config as core_config
-        importlib.reload(core_config)
-        from revenium_middleware.google import config
+        from revenium_middleware._core import streamed_reply
+        from revenium_middleware.google import config, prompt_extractor
+
+        with monkeypatch.context() as scoped:
+            scoped.setenv('REVENIUM_CAPTURE_PROMPTS', 'true')
+            scoped.delenv('REVENIUM_MAX_PROMPT_SIZE', raising=False)
+            scoped.setenv('REVENIUM_MAX_PROMPT_LENGTH', '500')
+            importlib.reload(config)
+            importlib.reload(prompt_extractor)
+            yield
         importlib.reload(config)
-
-        # Reload the prompt_extractor module to use the new config
-        from revenium_middleware.google import prompt_extractor
         importlib.reload(prompt_extractor)
-
-        yield
+        assert streamed_reply.Config is core_config.Config
 
     def test_contents_as_positional_argument(self):
         """Test capturing contents from positional argument."""

@@ -8,30 +8,34 @@ LangChain run, leave the usage on the run's published callback metadata, where
 the callback's one record picks it up, and keep the extra chunk out of the
 caller's stream unless the caller asked for usage themselves.
 
-They send no record and check no cap, and outside a LangChain run, for a call
-that is not streamed and for a ``with_raw_response`` call they call straight
-through. Their registry keys are their own, and ``_CAP_CHECKING_WRAPS`` never
+An Azure deployment decides which model answers, whatever model name LangChain
+was built with, so for an Azure client they also leave the model the answer
+names on the run's publication, from the stream's chunks or from the answer of
+a call that is not streamed.
+
+They send no record and check no cap, and outside a LangChain run and for a
+``with_raw_response`` call they call straight through. Their registry keys are their own, and ``_CAP_CHECKING_WRAPS`` never
 lists them: they do not refuse a call.
 """
 import importlib
 import inspect
 import logging
 from collections.abc import Mapping
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 
-from revenium_middleware._core.call_ownership import OPENAI, CallbackMetadata, bind_model_call_for_cost
+from revenium_middleware._core.call_ownership import (
+    OPENAI, CallbackMetadata, bind_model_call_for_cost, mark_text_completion_served_model,
+)
 from revenium_middleware._core.patch_registry import register_patch, unregister_patch
 
-from ._perplexity_cost_capture import CAPTURE_KEY_PREFIX
+from ..stream_options import is_azure_client, may_add_stream_options
+from ._patch_keys import CAPTURE_KEY_PREFIX
 
 logger = logging.getLogger("revenium_middleware.langchain")
 
 ModelCall = Tuple[CallbackMetadata, ...]
 
 _RAW_RESPONSE_HEADER = "X-Stainless-Raw-Response"
-# Azure OpenAI rejects stream_options before api-version 2024-09-01-preview; versions start with their
-# date, which sorts as a string.
-_AZURE_STREAM_OPTIONS_SINCE = "2024-09-01"
 
 
 def _asks_for_raw_response(kwargs) -> bool:
@@ -39,13 +43,32 @@ def _asks_for_raw_response(kwargs) -> bool:
     return isinstance(extra_headers, Mapping) and _RAW_RESPONSE_HEADER in extra_headers
 
 
-def _accepts_stream_options(instance) -> bool:
-    import openai
+def _is_azure_client(instance) -> bool:
+    return is_azure_client(getattr(instance, "_client", None))
 
-    client = getattr(instance, "_client", None)
-    if not isinstance(client, (openai.AzureOpenAI, openai.AsyncAzureOpenAI)):
-        return True
-    return str(getattr(client, "_api_version", "") or "")[:len(_AZURE_STREAM_OPTIONS_SINCE)] >= _AZURE_STREAM_OPTIONS_SINCE
+
+def _served_model(answer: Any) -> Optional[str]:
+    model = getattr(answer, "model", None)
+    return model if isinstance(model, str) and model else None
+
+
+def _prompt_count(kwargs) -> int:
+    prompt = kwargs.get("prompt")
+    if isinstance(prompt, list) and prompt and all(isinstance(text, str) for text in prompt):
+        return len(prompt)
+    return 1
+
+
+def _mark_the_answered_runs_with_served_model(instance, kwargs, answer: Any) -> None:
+    """Leaves the model an Azure client's answer names on the runs of the prompts it answers."""
+    try:
+        if kwargs.get("stream") or _asks_for_raw_response(kwargs) or not _is_azure_client(instance):
+            return
+        served_model = _served_model(answer)
+        if served_model:
+            mark_text_completion_served_model(OPENAI, served_model, _prompt_count(kwargs))
+    except Exception as error:  # a read-only wrap must never fail the caller's call
+        logger.debug("Could not read the model a text completion was served by: %s", error)
 
 
 def _with_usage_requested(kwargs):
@@ -58,13 +81,17 @@ def _with_usage_requested(kwargs):
 
 
 class _UsageReader:
-    def __init__(self, model_call: ModelCall, caller_requested_usage: bool):
+    def __init__(self, model_call: ModelCall, caller_requested_usage: bool, reads_served_model: bool):
         self._model_call = model_call
         self._caller_requested_usage = caller_requested_usage
+        self._reads_served_model = reads_served_model
 
     def passes_on(self, chunk: Any) -> bool:
-        """Leaves the chunk's usage on the model call, and whether the caller should see the chunk."""
+        """Leaves the chunk's usage, and for an Azure client the first model a chunk names, on the model
+        call, and whether the caller should see the chunk."""
         try:
+            if self._reads_served_model:
+                self._note_served_model_on_the_bound_call(_served_model(chunk))
             usage = getattr(chunk, "usage", None)
             if not usage:
                 return True
@@ -74,6 +101,13 @@ class _UsageReader:
         except Exception as error:  # a read-only wrap must never fail the caller's call
             logger.debug("Could not read a text completion's streamed usage: %s", error)
             return True
+
+    def _note_served_model_on_the_bound_call(self, served_model: Optional[str]) -> None:
+        if not served_model:
+            return
+        for publication in self._model_call:
+            if publication.served_model is None:
+                publication.served_model = served_model
 
 
 class UsageReadingStream:
@@ -146,39 +180,45 @@ class AsyncUsageReadingStream:
 
 
 def _model_call_to_read(instance, kwargs) -> ModelCall:
-    if not kwargs.get("stream") or _asks_for_raw_response(kwargs) or not _accepts_stream_options(instance):
+    if not kwargs.get("stream") or _asks_for_raw_response(kwargs) or not may_add_stream_options(
+            getattr(instance, "_client", None), kwargs):
         return ()
     return bind_model_call_for_cost(OPENAI)
 
 
-def _reading(stream: Any, model_call: ModelCall, caller_requested_usage: bool, stream_type: type,
+def _reading(stream: Any, instance, model_call: ModelCall, caller_requested_usage: bool, stream_type: type,
              reading_type: type) -> Any:
     if not isinstance(stream, stream_type):
         return stream
     for publication in model_call:
         publication.usage_requested = True
-    return reading_type(stream, _UsageReader(model_call, caller_requested_usage))
+    return reading_type(stream, _UsageReader(model_call, caller_requested_usage, _is_azure_client(instance)))
 
 
 def _capture(wrapped, instance, args, kwargs):
     model_call = _model_call_to_read(instance, kwargs)
     if not model_call:
-        return wrapped(*args, **kwargs)
+        answer = wrapped(*args, **kwargs)
+        _mark_the_answered_runs_with_served_model(instance, kwargs, answer)
+        return answer
     import openai
 
     forced, caller_requested_usage = _with_usage_requested(kwargs)
-    return _reading(wrapped(*args, **forced), model_call, caller_requested_usage, openai.Stream, UsageReadingStream)
+    return _reading(wrapped(*args, **forced), instance, model_call, caller_requested_usage, openai.Stream,
+                    UsageReadingStream)
 
 
 async def _capture_async(wrapped, instance, args, kwargs):
     model_call = _model_call_to_read(instance, kwargs)
     if not model_call:
-        return await wrapped(*args, **kwargs)
+        answer = await wrapped(*args, **kwargs)
+        _mark_the_answered_runs_with_served_model(instance, kwargs, answer)
+        return answer
     import openai
 
     forced, caller_requested_usage = _with_usage_requested(kwargs)
-    return _reading(await wrapped(*args, **forced), model_call, caller_requested_usage, openai.AsyncStream,
-                    AsyncUsageReadingStream)
+    return _reading(await wrapped(*args, **forced), instance, model_call, caller_requested_usage,
+                    openai.AsyncStream, AsyncUsageReadingStream)
 
 
 _COMPLETIONS_MODULE = "openai.resources.completions"

@@ -6,6 +6,7 @@ the create wrappers previously dereferenced unconditionally.
 import asyncio
 import datetime
 import gc
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -459,13 +460,17 @@ async def _drain(events):
 class TestStreamHelperRelay:
     """The helper keeps the response text itself, so its relay holds usage only."""
 
+    @pytest.fixture(autouse=True)
+    def _capture_on(self, monkeypatch):
+        monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
+
     def test_sync_relay_reads_usage_and_keeps_no_text(self):
         helper = SimpleNamespace(_iterator=(event for event in make_events()))
         state = StreamUsageState()
         meter_stream_helper_events(helper, state)
         relayed = list(helper._iterator)
         assert [event.type for event in relayed] == [event.type for event in make_events()]
-        assert (state.message_id, state.output_tokens, state.accumulated_text) == ("msg_stream_1", 9, [])
+        assert (state.message_id, state.output_tokens, state.reply.text()) == ("msg_stream_1", 9, "")
 
     def test_async_relay_reads_usage_and_keeps_no_text(self):
         helper = SimpleNamespace(_iterator=_async_events())
@@ -473,4 +478,181 @@ class TestStreamHelperRelay:
         meter_async_stream_helper_events(helper, state)
         relayed = asyncio.run(_drain(helper._iterator))
         assert [event.type for event in relayed] == [event.type for event in make_events()]
-        assert (state.message_id, state.output_tokens, state.accumulated_text) == ("msg_stream_1", 9, [])
+        assert (state.message_id, state.output_tokens, state.reply.text()) == ("msg_stream_1", 9, "")
+
+
+try:
+    from anthropic.types import (
+        InputJSONDelta, RawContentBlockDeltaEvent, RawContentBlockStartEvent, SignatureDelta, TextBlock, TextDelta,
+        ThinkingBlock, ThinkingDelta, ToolUseBlock,
+    )
+    HAS_STREAM_EVENT_TYPES = True
+except ImportError:
+    HAS_STREAM_EVENT_TYPES = False
+
+needs_stream_event_types = pytest.mark.skipif(
+    not HAS_STREAM_EVENT_TYPES, reason="this anthropic release has no typed thinking or tool-input stream events")
+
+WEATHER_INPUT = {"city": "Paris"}
+
+
+def _block_start(index, block):
+    return RawContentBlockStartEvent(type="content_block_start", index=index, content_block=block)
+
+
+def _block_delta(index, delta):
+    return RawContentBlockDeltaEvent(type="content_block_delta", index=index, delta=delta)
+
+
+def _text_events(index, text):
+    return [_block_start(index, TextBlock(type="text", text="")),
+            _block_delta(index, TextDelta(type="text_delta", text=text))]
+
+
+def _tool_events(index, name="get_weather", block_type="tool_use"):
+    whole = '{"city": "Paris"}'
+    start = (_block_start(index, ToolUseBlock(type="tool_use", id="toolu_1", name=name, input={}))
+             if block_type == "tool_use" else
+             SimpleNamespace(type="content_block_start", index=index,
+                             content_block=SimpleNamespace(type=block_type, id="srvtoolu_1", name=name, input={})))
+    return [start] + [
+        _block_delta(index, InputJSONDelta(type="input_json_delta", partial_json=half))
+        for half in (whole[:9], whole[9:])]
+
+
+def _thinking_events(index):
+    return [_block_start(index, ThinkingBlock(type="thinking", thinking="", signature="")),
+            _block_delta(index, ThinkingDelta(type="thinking_delta", thinking="Let me ")),
+            _block_delta(index, ThinkingDelta(type="thinking_delta", thinking="think.")),
+            _block_delta(index, SignatureDelta(type="signature_delta", signature="sig"))]
+
+
+def _reply_events(*block_events):
+    first, *rest = make_events()
+    usage_events = [event for event in rest if event.type != "content_block_delta"]
+    return [first] + [event for events in block_events for event in events] + usage_events
+
+
+def _non_streamed_blocks(*blocks):
+    from revenium_middleware.anthropic.prompt_extractor import extract_response_content
+
+    stored = extract_response_content(SimpleNamespace(content=list(blocks)))["outputResponse"]
+    return [_without_nulls(_loaded_or_text(line)) for line in stored.split("\n")]
+
+
+def _loaded_or_text(line):
+    try:
+        return json.loads(line)
+    except ValueError:
+        return line
+
+
+def _without_nulls(block):
+    return {key: value for key, value in block.items() if value is not None} if isinstance(block, dict) else block
+
+
+def _sync_output_response(mock_submit, events):
+    result = create_wrapper(MagicMock(return_value=FakeStream(events)), MagicMock(), (), stream_kwargs())
+    for _ in result:
+        pass
+    assert mock_submit.call_count == 1
+    return mock_submit.call_args[0][1]
+
+
+def _async_output_response(mock_submit, events):
+    async def fake_create(**kwargs):
+        return FakeAsyncStream(events)
+
+    async def scenario():
+        stream = await async_create_wrapper(fake_create, MagicMock(), (), stream_kwargs())
+        async for _ in stream:
+            pass
+
+    asyncio.run(scenario())
+    assert mock_submit.call_count == 1
+    return mock_submit.call_args[0][1]
+
+
+@needs_stream_event_types
+@pytest.mark.parametrize("drive", [_sync_output_response, _async_output_response], ids=["sync", "async"])
+@patch("revenium_middleware.anthropic.middleware._get_thread_safe_client", return_value=MagicMock())
+@patch("revenium_middleware.anthropic.middleware.submit_ai_event", return_value=MagicMock(status_code=201))
+@patch("revenium_middleware.anthropic.middleware._safe_run_async_in_thread", side_effect=run_metering_synchronously)
+class TestStreamedToolCallCapture:
+    """BACK-4479: a raw stream=True reply is stored as the same reply made without streaming."""
+
+    @pytest.fixture(autouse=True)
+    def _capture_on(self, monkeypatch):
+        monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
+
+    def test_a_streamed_tool_call_is_stored_as_the_non_streamed_call_is(
+            self, mock_thread, mock_submit, mock_client, drive):
+        payload = drive(mock_submit, _reply_events(_text_events(0, "Let me check."), _tool_events(1)))
+
+        stored = [_loaded_or_text(line) for line in payload["output_response"].split("\n")]
+        assert stored == _non_streamed_blocks(
+            TextBlock(type="text", text="Let me check."),
+            ToolUseBlock(type="tool_use", id="toolu_1", name="get_weather", input=WEATHER_INPUT))
+        assert (stored[-1]["name"], stored[-1]["input"]) == ("get_weather", WEATHER_INPUT)
+        assert payload["output_token_count"] == 9
+
+    def test_a_streamed_thinking_block_is_stored_as_the_non_streamed_call_is(
+            self, mock_thread, mock_submit, mock_client, drive):
+        payload = drive(mock_submit, _reply_events(_thinking_events(0), _text_events(1, "Answer.")))
+
+        stored = [_loaded_or_text(line) for line in payload["output_response"].split("\n")]
+        assert stored == _non_streamed_blocks(
+            ThinkingBlock(type="thinking", thinking="Let me think.", signature="sig"),
+            TextBlock(type="text", text="Answer."))
+
+    def test_a_server_tool_call_between_texts_is_left_out(self, mock_thread, mock_submit, mock_client, drive):
+        payload = drive(mock_submit, _reply_events(
+            _text_events(0, "text0"), _tool_events(1, "web_search", "server_tool_use"), _text_events(2, "text2")))
+
+        assert payload["output_response"] == "text0\ntext2"
+
+    def test_a_reply_cut_before_it_renders_shorter_than_the_cap_is_flagged(
+            self, mock_thread, mock_submit, mock_client, drive, monkeypatch):
+        monkeypatch.setattr("revenium_middleware._core.config.Config.MAX_PROMPT_LENGTH", 200)
+        padded_input = '{"city":' + " " * 150 + '"Paris"}'
+        tool_events = [_block_start(0, ToolUseBlock(type="tool_use", id="toolu_1", name="get_weather", input={})),
+                       _block_delta(0, InputJSONDelta(type="input_json_delta", partial_json=padded_input))]
+
+        payload = drive(mock_submit, _reply_events(tool_events, _text_events(1, "Left out: the cap was used up.")))
+
+        assert len(payload["output_response"]) < 200
+        assert payload["prompts_truncated"] is True
+
+    def test_a_reply_that_cannot_be_rendered_still_sends_its_usage_record(
+            self, mock_thread, mock_submit, mock_client, drive):
+        with patch("revenium_middleware._core.streamed_reply._Block.render", side_effect=RuntimeError("render")):
+            payload = drive(mock_submit, _reply_events(_tool_events(0)))
+
+        assert (payload["input_token_count"], payload["output_token_count"]) == (12, 9)
+        assert payload["output_response"] is None
+
+
+def test_an_sse_tool_block_holding_a_nested_object_is_stored_without_it(monkeypatch):
+    """BACK-4479: the with_raw_response tap turns every nested wire object into a SimpleNamespace."""
+    from revenium_middleware.anthropic.raw_response import _SSEUsageDecoder
+
+    monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
+    events = [
+        {"type": "message_start", "message": {"id": "msg_sse", "model": "claude-sonnet-5",
+                                              "usage": {"input_tokens": 12, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}, "caller": {"type": "direct"}}},
+        {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'}},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}},
+    ]
+    finished = []
+    decoder = _SSEUsageDecoder(StreamUsageState(), finished.append)
+
+    decoder.feed(b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events))
+    decoder.finish()
+
+    (state,) = finished
+    assert (state.input_tokens, state.output_tokens) == (12, 9)
+    assert json.loads(state.reply.text()) == {
+        "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": WEATHER_INPUT}

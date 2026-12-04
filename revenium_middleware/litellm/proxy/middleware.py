@@ -18,6 +18,7 @@ import logging
 import os
 import uuid
 import warnings
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from litellm.integrations.custom_logger import CustomLogger
 from revenium_middleware import client, get_client, run_async_in_thread
@@ -31,6 +32,8 @@ from revenium_middleware._core.cache_tokens import (  # noqa: F401  re-exported 
     extract_cache_tokens,
     get_usage_field,
     prompt_tokens_fold_cache,
+    serving_provider,
+    total_priced_tokens,
     without_openai_cache_writes,
 )
 from revenium_middleware._core.config import (
@@ -39,7 +42,15 @@ from revenium_middleware._core.config import (
     organization_pin_setting_unrecognised,
 )
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
+from revenium_middleware._core.perplexity_cost import served_perplexity_cost_fields
+from revenium_middleware._core.usage_iterations import (
+    IterationUsage,
+    executor_cache_creation_ttl_counts,
+    passes_billed_apart,
+    submit_iteration_records,
+)
 from revenium_middleware._core.trace_fields import (
     ENV_REVENIUM_RETRY_NUMBER,
     get_agent_version,
@@ -56,8 +67,15 @@ from revenium_middleware._core.trace_fields import (
 )
 
 from .._failed_calls import proxy_failure_record_fields
+from .._gemini_images import (
+    gateway_image_record,
+    gemini_image_output,
+    response_image_count,
+    submit_image_record,
+    without_image_tokens,
+)
 from ._health_check import is_litellm_health_check, note_health_check_skipped
-from ._metering_owner import guardrail_owns_metering
+from ._metering_owner import LITELLM_PROVIDER, guardrail_owns_metering
 
 logger = logging.getLogger("revenium_middleware.extension")
 
@@ -407,6 +425,65 @@ def _extract_product_name(headers):
     return product_name
 
 
+def call_fields_from_headers(headers):
+    """The trace id, task type, subscription id, agent and transaction name a proxied call's headers name.
+
+    The trace id falls back to Claude Code's session id, which Claude Code also
+    stamps on its own telemetry rows as their trace id, so one session reads as
+    one trace on both. A blank header counts as absent.
+    """
+    def named(header):
+        return present_or_none(headers.get(header))
+
+    return {
+        "trace_id": named("x-revenium-trace-id") or named("x-claude-code-session-id"),
+        "task_type": named("x-revenium-task-type"),
+        "subscription_id": named("x-revenium-subscription-id"),
+        "agent": named("x-revenium-agent"),
+        "transaction_name": named(_TRACE_FIELD_HEADERS["transaction_name"]),
+    }
+
+
+def request_attribution(container):
+    """The caller's attribution and call fields of a proxied request, as usage metadata.
+
+    Covers the subscriber, organization, product, trace id, task type,
+    subscription id, agent, transaction name and agentic job. The subscriber,
+    organization and product follow the callback's attribution rules: the
+    pinned key team beats the organization header, a header beats the request
+    metadata, and a blank value counts as absent. A blank call-field header
+    counts as absent here too, where the callback's own events still keep it
+    as sent. A key is present only when it has a value, so a request with no
+    headers and no key metadata gives an empty dict.
+
+    Args:
+        container: The request's keyword arguments (or a callback's
+            ``litellm_params``), carrying ``proxy_server_request`` and ``metadata``.
+    """
+    headers = extract_request_headers(container)
+    metadata = container.get("metadata", {}) if hasattr(container, "get") else {}
+    metadata = metadata if hasattr(metadata, "get") else {}
+    key_alias = metadata.get("user_api_key_alias", "")
+    subscriber = {
+        "id": header_then_metadata(headers, metadata, SUBSCRIBER_ID_HEADER),
+        "email": (
+            header_then_metadata(headers, metadata, SUBSCRIBER_EMAIL_HEADER)
+            or metadata.get("user_api_key_user_email", "")
+        ),
+        "credential": {"name": key_alias, "value": key_alias} if key_alias else "",
+    }
+    attribution = {
+        "subscriber": {key: value for key, value in subscriber.items() if value},
+        "organization_name": (
+            pinned_key_team(key_team_alias(container)) or _extract_organization_name(headers, metadata)
+        ),
+        "product_name": _extract_product_name(headers),
+        **call_fields_from_headers(headers),
+        **_extract_agentic_job_from_headers(headers),
+    }
+    return {key: value for key, value in attribution.items() if value}
+
+
 # Each trace field a gateway caller can set per call, and the header it rides
 # in. The names are the ones the Griptape driver derives from the snake_case
 # metadata keys, so its tags land here unchanged.
@@ -498,6 +575,107 @@ def _extract_agentic_job_from_headers(headers):
     return result
 
 
+class MainRecordUsage(NamedTuple):
+    """A gateway usage's cache counts with every separately billed pass taken out, and those passes.
+
+    ``prompt_tokens`` and ``completion_tokens`` are the counts the caller
+    handed in, with the passes' tokens taken out when the reported totals
+    held them, and as handed in otherwise.
+    """
+
+    prompt_tokens: Any
+    completion_tokens: Any
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    cache_creation_ttl_counts: Dict[str, int]
+    billed_passes: Optional[List[Any]] = None
+    netted: bool = False
+
+    def total_tokens(self, input_tokens, reported_total):
+        """The reported total, or, once passes were taken out of it, the main record's own priced total."""
+        if not self.netted:
+            return reported_total
+        return total_priced_tokens(input_tokens, self.completion_tokens, self.cache_read_tokens,
+                                   self.cache_creation_tokens)
+
+
+def main_record_usage(usage, gross_prompt_tokens, completion_tokens):
+    """Split an advisor or compaction pass out of a gateway call's usage.
+
+    Anthropic bills each such pass at its own model, outside the executor's
+    tokens. ``usage.iterations`` lists them, and LiteLLM's conversion folds
+    them into its totals. The passes come back to be sent as records of their
+    own; totals of a shape ``passes_billed_apart`` does not recognise come back
+    as reported, with no passes, so a pass is never billed twice.
+    """
+    cache_read_tokens, cache_creation_tokens = extract_cache_tokens(usage)
+    reported_ttl_counts = extract_cache_creation_ttl_counts(usage)
+    passes, billed = passes_billed_apart(gross_prompt_tokens, completion_tokens, usage)
+    if billed == IterationUsage():
+        return MainRecordUsage(gross_prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens,
+                               reported_ttl_counts, passes)
+    return MainRecordUsage(
+        max(gross_prompt_tokens - billed.gross_prompt_tokens, 0),
+        max(completion_tokens - billed.output_tokens, 0),
+        max(cache_read_tokens - billed.cache_read_tokens, 0),
+        max(cache_creation_tokens - billed.cache_creation_tokens, 0),
+        executor_cache_creation_ttl_counts(usage) or reported_ttl_counts,
+        passes,
+        netted=True,
+    )
+
+
+def pass_request(request):
+    """The request fields a pass record reads: the advisor tool names the advisor's model.
+
+    Never the whole request: its ``model`` is the operator's alias for a
+    deployment, which no price matches.
+    """
+    tools = request.get("tools") if hasattr(request, "get") else None
+    return {"tools": tools} if tools else None
+
+
+def call_streamed(request: object, hidden_params: object) -> bool:
+    """Whether a completed or failed call streamed, for the callback and the guardrail's post-call hooks.
+
+    Args:
+        request: The request body or event kwargs. Only a ``stream`` of exactly
+            ``True`` counts. Anything that is not a mapping is ignored.
+        hidden_params: LiteLLM's hidden parameters for the call. A truthy
+            ``stream`` in its ``optional_params`` counts. Anything that is not a
+            mapping is ignored.
+
+    Returns:
+        True when either source says the call streamed, otherwise False.
+    """
+    if hasattr(request, "get") and request.get("stream") is True:
+        return True
+    optional_params = hidden_params.get("optional_params") if hasattr(hidden_params, "get") else None
+    return bool(optional_params.get("stream", False)) if hasattr(optional_params, "get") else False
+
+
+def stream_requested(request: object) -> bool:
+    """Whether a request asked for a stream, for deciding which hook meters the call.
+
+    This answers the routing question and counts any truthy ``stream``, as
+    LiteLLM routes ``/v1/messages`` and Responses calls. ``call_streamed``
+    answers the different recording question, whether the call streamed, and
+    counts only ``True`` because LiteLLM's chat handlers stream on nothing else.
+
+    Args:
+        request: The request body or event kwargs. Anything that is not a
+            mapping is ignored.
+
+    Returns:
+        True when the request's ``stream`` is truthy, otherwise False.
+    """
+    return bool(request.get("stream")) if hasattr(request, "get") else False
+
+
+def _is_streamed(kwargs, metadata):
+    return call_streamed(kwargs, metadata.get("hidden_params") if hasattr(metadata, "get") else None)
+
+
 class MiddlewareHandler(CustomLogger):
     """Deprecated metering callback. See the module docstring."""
 
@@ -558,18 +736,26 @@ class MiddlewareHandler(CustomLogger):
         # others through a tolerant accessor is what caused the two
         # preceding review rounds to each find another zeroed field).
         usage = response_obj["usage"]
-        cache_read_tokens, cache_creation_tokens = extract_cache_tokens(usage)
+        main_usage = main_record_usage(
+            usage, get_usage_field(usage, "prompt_tokens", 0), get_usage_field(usage, "completion_tokens", 0)
+        )
+        cache_read_tokens, cache_creation_tokens = main_usage.cache_read_tokens, main_usage.cache_creation_tokens
         # An unconverted Anthropic body stays unpriced here on purpose: the
         # guardrail owns that route.
         upstream_sources = (getattr(response_obj, "_hidden_params", None), kwargs, litellm_params)
         input_tokens = billable_input_tokens(
-            without_openai_cache_writes(get_usage_field(usage, "prompt_tokens", 0), usage),
+            without_openai_cache_writes(main_usage.prompt_tokens, usage),
             cache_read_tokens,
             cache_creation_inside_litellm_prompt(cache_creation_tokens, *upstream_sources),
             prompt_tokens_fold_cache(*upstream_sources),
         )
-        completion_tokens = get_usage_field(usage, "completion_tokens", 0)
-        total_tokens = get_usage_field(usage, "total_tokens", 0)
+        completion_tokens = main_usage.completion_tokens
+        total_tokens = main_usage.total_tokens(input_tokens, get_usage_field(usage, "total_tokens", 0))
+        image_output = gemini_image_output(
+            serving_provider(*upstream_sources), response_image_count(response_obj, kwargs), usage)
+        if image_output is not None:
+            completion_tokens = without_image_tokens(completion_tokens, image_output)
+            total_tokens = without_image_tokens(total_tokens, image_output)
 
         # Create subscriber object from metadata and headers
         subscriber = {}
@@ -603,7 +789,7 @@ class MiddlewareHandler(CustomLogger):
 
         completion_args = {
             "cache_creation_token_count": cache_creation_tokens,
-            **extract_cache_creation_ttl_counts(usage),
+            **main_usage.cache_creation_ttl_counts,
             "cache_read_token_count": cache_read_tokens,
             "input_token_cost": None,
             "output_token_cost": None,
@@ -612,8 +798,8 @@ class MiddlewareHandler(CustomLogger):
             "cost_type": "AI",
             "model": model,
             "input_token_count": input_tokens,
-            "provider": "LITELLM",
-            "model_source": "LITELLM",
+            "provider": LITELLM_PROVIDER,
+            "model_source": LITELLM_PROVIDER,
             "reasoning_token_count": 0,
             "request_time": format_utc_timestamp(start_time),
             "response_time": format_utc_timestamp(end_time),
@@ -646,12 +832,13 @@ class MiddlewareHandler(CustomLogger):
             **({"effort": headers["x-revenium-effort"]}
                if "x-revenium-effort" in headers else {}),
             "response_quality_score": headers.get("x-revenium-response-quality-score"),
-            "is_streamed": metadata.get('hidden_params', {}).get('optional_params', {}).get('stream', False),
+            "is_streamed": _is_streamed(kwargs, metadata),
             "operation_type": "CHAT",
             "mediation_latency": metadata.get('hidden_params', {}).get('litellm_overhead_time_ms', 0),
             **trace_fields_from_headers(headers),
             "middleware_source": "PROXY",
         }
+        completion_args.update(served_perplexity_cost_fields(response_obj, usage, litellm_params, kwargs))
 
         logger.debug("Calling client.ai.create_completion with args: %s", sanitize_for_logging(completion_args))
 
@@ -659,8 +846,16 @@ class MiddlewareHandler(CustomLogger):
             try:
                 result = submit_ai_event("completion", {**completion_args, "extra_body": extra_body})
                 logger.debug("Proxy metering call result: %s", result)
+            except RedirectedRecordDropped:
+                pass
             except Exception as e:
                 logger.error("Proxy metering call failed: %s", e)
+            finally:
+                submit_iteration_records(submit_ai_event, {**completion_args, "extra_body": extra_body},
+                                         main_usage.billed_passes, pass_request(kwargs), None)
+                if image_output is not None:
+                    submit_image_record(submit_ai_event, completion_args, lambda: gateway_image_record(
+                        completion_args, extra_body, image_output))
 
         run_async_in_thread(metering_call())
 
@@ -757,8 +952,8 @@ class MiddlewareHandler(CustomLogger):
             "cost_type": "AI",
             "model": model,
             "input_token_count": input_tokens,
-            "provider": "LITELLM",
-            "model_source": "LITELLM",
+            "provider": LITELLM_PROVIDER,
+            "model_source": LITELLM_PROVIDER,
             "reasoning_token_count": 0,
             "request_time": format_utc_timestamp(start_time),
             "response_time": format_utc_timestamp(end_time),
@@ -805,7 +1000,7 @@ class MiddlewareHandler(CustomLogger):
             **({"effort": headers["x-revenium-effort"]}
                if "x-revenium-effort" in headers else {}),
             "response_quality_score": headers.get("x-revenium-response-quality-score"),
-            "is_streamed": metadata.get('hidden_params', {}).get('optional_params', {}).get('stream', False),
+            "is_streamed": _is_streamed(kwargs, metadata),
             "operation_type": "CHAT",
             **trace_fields_from_headers(headers),
             "middleware_source": "PROXY",
@@ -820,6 +1015,8 @@ class MiddlewareHandler(CustomLogger):
             try:
                 result = submit_ai_event("completion", {**completion_args, "extra_body": extra_body})
                 logger.debug("Result from create_completion (failure): %s", result)
+            except RedirectedRecordDropped:
+                pass
             except Exception as e:
                 logger.error("Error logging failure event: %s", e)
 

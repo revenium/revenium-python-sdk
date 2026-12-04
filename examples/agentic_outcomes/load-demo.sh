@@ -8,6 +8,7 @@
 #
 # Required env:  REVENIUM_API_KEY
 # Optional env:  REVENIUM_TEAM_ID   REVENIUM_API_BASE_URL   COUNT=<n>
+#                (set REVENIUM_TEAM_ID when the account has more than one team)
 set -uo pipefail
 export PYTHONUNBUFFERED=1
 

@@ -7,6 +7,7 @@ Revenium usage metering by leveraging the SDK's OpenAI middleware.
 import logging
 from typing import Dict, Any, Optional
 
+from griptape.drivers.embedding.azure_openai_embedding_driver import AzureOpenAiEmbeddingDriver
 from griptape.drivers.embedding.openai import OpenAiEmbeddingDriver
 
 from ._metadata import strip_revenium_auth_keys
@@ -120,4 +121,18 @@ class ReveniumOpenAiEmbeddingDriver(OpenAiEmbeddingDriver):
     
     def __repr__(self) -> str:
         """String representation showing Revenium enhancement."""
-        return f"ReveniumOpenAiEmbeddingDriver(model={self.model}, revenium_enabled={REVENIUM_AVAILABLE})" 
+        return f"ReveniumOpenAiEmbeddingDriver(model={self.model}, revenium_enabled={REVENIUM_AVAILABLE})"
+
+
+class ReveniumAzureOpenAiEmbeddingDriver(ReveniumOpenAiEmbeddingDriver, AzureOpenAiEmbeddingDriver):
+    """
+    Azure OpenAI embedding driver with automatic Revenium usage metering.
+
+    Griptape's Azure driver builds the AzureOpenAI client from its endpoint,
+    deployment, API version and AD token; the Revenium OpenAI embedding driver
+    adds the usage metadata. Created by ReveniumEmbeddingDriver when it wraps an
+    AzureOpenAiEmbeddingDriver.
+    """
+
+    def __repr__(self) -> str:
+        return f"ReveniumAzureOpenAiEmbeddingDriver(model={self.model}, revenium_enabled={REVENIUM_AVAILABLE})"

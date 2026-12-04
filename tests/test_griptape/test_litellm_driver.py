@@ -157,8 +157,9 @@ def _patch_requests_post(monkeypatch):
 
 
 def test_proxy_call_omits_authorization_without_key(monkeypatch):
-    """Without a proxy API key, no Authorization header (not 'Bearer None')."""
+    """Without a proxy API key, no Authorization header (not 'Bearer None'), even with an OpenAI key set."""
     monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
     captured = _patch_requests_post(monkeypatch)
 
     driver = _make_driver(
@@ -476,21 +477,24 @@ def test_proxy_call_survives_unsendable_tag_values(monkeypatch, caplog, proxy_st
 
 
 @pytest.mark.parametrize("metadata,header,expected", UNSENDABLE_TAGS + [
-    pytest.param({"organization_name": "Café"}, "x-revenium-organization-name", None, id="non-ascii"),
+    pytest.param({"organization_name": "Café"}, "x-revenium-organization-name", "Café", id="latin-1"),
 ])
-def test_streaming_proxy_headers_are_sendable_by_httpx(monkeypatch, metadata, header, expected):
-    """The litellm.completion path hands its headers to httpx, which only sends ASCII."""
-    httpx = pytest.importorskip("httpx")
-    driver = _make_driver(
-        monkeypatch, model="gpt-4o-mini", proxy_url="http://proxy.invalid/chat/completions",
-        usage_metadata=metadata,
-    )
+def test_streamed_gateway_call_survives_unsendable_tag_values(monkeypatch, caplog, gateway, no_litellm_call,
+                                                               metadata, header, expected):
+    """A streamed gateway call sends the same header text as an unstreamed one: latin-1 values arrive,
+    a value with a line break or control character is dropped with a warning naming its key."""
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, usage_metadata=metadata)
 
-    params = driver._build_litellm_params(None)
-    request = httpx.Request("POST", "http://proxy.invalid/chat/completions", headers=params["extra_headers"])
+    with caplog.at_level(logging.WARNING, logger=DRIVER_LOGGER):
+        list(driver.try_stream(_user_stack()))
 
-    assert request.headers.get(header) == expected
-    assert "x-injected" not in request.headers
+    received = gateway.requests[-1]["headers"]
+    assert "x-injected" not in received
+    assert received.get(header) == expected
+    if expected is None:
+        (key,) = metadata
+        assert key in caplog.text
+        assert metadata[key] not in caplog.text
 
 
 UNSENDABLE_TAG_NAMES = [
@@ -537,19 +541,18 @@ def test_proxy_call_survives_unsendable_tag_names(monkeypatch, caplog, proxy_stu
 
 
 @pytest.mark.parametrize("key", UNSENDABLE_TAG_NAMES)
-def test_streaming_proxy_headers_skip_unsendable_tag_names(monkeypatch, key):
-    """The litellm.completion path builds its headers the same way, so httpx can send them."""
-    httpx = pytest.importorskip("httpx")
+def test_streamed_gateway_call_skips_unsendable_tag_names(monkeypatch, gateway, no_litellm_call, key):
+    """A streamed gateway call skips a tag name no header can carry and still sends the other tags."""
     driver = _make_driver(
-        monkeypatch, model="gpt-4o-mini", proxy_url="http://proxy.invalid/chat/completions",
+        monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url,
         usage_metadata={key: "Acme", "trace_id": "t-1"},
     )
 
-    params = driver._build_litellm_params(None)
-    request = httpx.Request("POST", "http://proxy.invalid/chat/completions", headers=params["extra_headers"])
+    list(driver.try_stream(_user_stack()))
 
-    assert request.headers.get("x-revenium-trace-id") == "t-1"
-    assert _all_sendable(request.headers.keys())
+    received = gateway.requests[-1]["headers"]
+    assert received["x-revenium-trace-id"] == "t-1"
+    assert _all_sendable(received.keys())
 
 
 def test_an_unsendable_tag_name_is_warned_about_once(monkeypatch, caplog, proxy_stub):
@@ -637,26 +640,612 @@ def test_proxy_call_posts_to_chat_completions_for_any_gateway_address(monkeypatc
     assert captured["url"] == posted
 
 
-@pytest.mark.parametrize("configured,api_base", [
-    ("https://proxy.internal", "https://proxy.internal"),
-    ("https://proxy.internal/", "https://proxy.internal"),
-    ("https://proxy.internal/v1/", "https://proxy.internal/v1"),
-    ("https://proxy.internal/chat/completions", "https://proxy.internal"),
-    ("https://proxy.internal/chat/completions/", "https://proxy.internal"),
-    ("https://proxy.internal/chat/completions?tenant=a", "https://proxy.internal?tenant=a"),
+@pytest.fixture
+def gemini_upstream():
+    pytest.importorskip("litellm")
+    from test_litellm import fake_gemini_upstream
+
+    server = fake_gemini_upstream.start_upstream()
+    yield fake_gemini_upstream, fake_gemini_upstream.api_base(server)
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def metering_submissions(monkeypatch):
+    """Every record the LiteLLM client wrapper sends, as (operation, payload)."""
+    import asyncio
+    import contextvars
+    import threading
+
+    from revenium_middleware.litellm.client import middleware as client_middleware
+
+    recorded = []
+
+    def run_in_caller_context(coro):
+        context = contextvars.copy_context()
+        thread = threading.Thread(target=context.run, args=(asyncio.run, coro))
+        thread.start()
+        thread.join()
+        return thread
+
+    monkeypatch.delenv("LITELLM_PROXY_URL", raising=False)
+    monkeypatch.setattr(client_middleware, "run_async_in_thread", run_in_caller_context)
+    monkeypatch.setattr(client_middleware, "submit_ai_event",
+                        lambda operation, payload, **_: recorded.append((operation, payload)))
+    return recorded
+
+
+def _assert_gemini_image_split(submissions, answers):
+    assert [operation for operation, _ in submissions] == ["completion", "image"], submissions
+    (_, chat), (_, image) = submissions
+    assert chat["output_token_count"] == answers.TEXT_TOKENS
+    assert image["actual_image_count"] == 1
+    assert image["provider"] == "Google"
+    assert image["model"] == answers.IMAGE_MODEL
+    assert image["trace_id"] == chat["trace_id"] == "griptape-gemini-image"
+
+
+def _gemini_driver_kwargs(answers, api_base):
+    return {"model": f"gemini/{answers.IMAGE_MODEL}", "api_base": api_base, "api_key": "gemini-fake",
+            "usage_metadata": {"trace_id": "griptape-gemini-image"}}
+
+
+def test_a_gemini_image_through_the_griptape_litellm_driver_is_split(gemini_upstream, metering_submissions):
+    from revenium_middleware.griptape.litellm_driver import ReveniumLiteLLMDriver
+
+    answers, api_base = gemini_upstream
+    ReveniumLiteLLMDriver(**_gemini_driver_kwargs(answers, api_base)).try_run(_user_stack())
+
+    _assert_gemini_image_split(metering_submissions, answers)
+
+
+def test_a_gemini_image_through_the_griptape_universal_driver_is_split(gemini_upstream, metering_submissions):
+    from revenium_middleware.griptape.universal_driver import ReveniumDriver
+
+    answers, api_base = gemini_upstream
+    ReveniumDriver(**_gemini_driver_kwargs(answers, api_base)).try_run(_user_stack())
+
+    _assert_gemini_image_split(metering_submissions, answers)
+
+
+@pytest.mark.parametrize("configured,posted", [
+    ("https://proxy.internal", "https://proxy.internal/chat/completions"),
+    ("https://proxy.internal/", "https://proxy.internal/chat/completions"),
+    ("https://proxy.internal/v1", "https://proxy.internal/v1/chat/completions"),
+    ("https://proxy.internal/v1?tenant=a", "https://proxy.internal/v1/chat/completions?tenant=a"),
+    ("https://proxy.internal/chat/completions", "https://proxy.internal/chat/completions"),
+    ("https://proxy.internal/chat/completions?tenant=a", "https://proxy.internal/chat/completions?tenant=a"),
+    ("https://proxy.internal/chat/completions/", "https://proxy.internal/chat/completions"),
 ])
-def test_streaming_call_sends_litellm_the_gateway_base_for_any_gateway_address(monkeypatch, configured, api_base):
-    import revenium_middleware.griptape.litellm_driver as driver_module
-
-    sent = {}
-
-    def fake_completion(**kwargs):
-        sent.update(kwargs)
-        return iter(())
-
-    monkeypatch.setattr(driver_module.litellm, "completion", fake_completion)
+def test_streamed_gateway_call_posts_to_chat_completions_for_any_gateway_address(monkeypatch, no_litellm_call,
+                                                                                configured, posted):
+    captured = _patch_streamed_post(monkeypatch)
     driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=configured)
 
     list(driver.try_stream(_user_stack()))
 
-    assert sent["api_base"] == api_base
+    assert captured["url"] == posted
+    assert captured["stream"] is True
+
+
+STREAMED_REPLY = ["Hello ", "world"]
+
+
+def _sse_chunk(model, delta=None, usage=None, finish_reason=None):
+    choices = [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+    chunk = {"id": "chatcmpl-stub", "object": "chat.completion.chunk", "created": 0, "model": model,
+             "choices": choices}
+    if usage is not None:
+        chunk["usage"] = usage
+    return chunk
+
+
+class _GatewayStub:
+    """A localhost gateway: JSON for an unstreamed request, server-sent events with no charset for a
+    streamed one. It records each request's path, headers and JSON body."""
+
+    def __init__(self):
+        import http.server
+        import json
+        import threading
+
+        self.requests = []
+        self.chunks = list(STREAMED_REPLY)
+        self.usage = None
+        self.usage_only_when_asked = False
+        self.error = None
+        self.ends_with_done = True
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body = json.loads(raw or b"{}")
+                stub.requests.append({
+                    "path": self.path,
+                    "headers": {key.lower(): value for key, value in self.headers.items()},
+                    "body": body,
+                })
+                if body.get("stream"):
+                    self._send_events(body)
+                else:
+                    self._send_json()
+
+            def _send_events(self, request_body):
+                model = request_body.get("model", "")
+                options = request_body.get("stream_options")
+                asked_for_usage = isinstance(options, dict) and options.get("include_usage") is True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = [_sse_chunk(model, {"role": "assistant", "content": ""})]
+                events += [_sse_chunk(model, {"content": text}) for text in stub.chunks]
+                events.append(_sse_chunk(model, {}, finish_reason="stop"))
+                if stub.usage is not None and (asked_for_usage or not stub.usage_only_when_asked):
+                    events.append(_sse_chunk(model, usage=stub.usage))
+                if stub.error is not None:
+                    events = events[:2] + [{"error": stub.error}]
+                for event in events:
+                    self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8"))
+                if stub.ends_with_done:
+                    self.wfile.write(b"data: [DONE]\n\n")
+
+            def _send_json(self):
+                reply = json.dumps({"choices": [{"message": {"content": "stub reply"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/chat/completions"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=5)
+
+
+@pytest.fixture
+def gateway(monkeypatch):
+    import revenium_middleware.griptape.litellm_driver as driver_module
+
+    for name in PROXY_ENV_VARS + ("LITELLM_API_KEY", "LITELLM_PROXY_URL", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    if getattr(driver_module, "litellm", None) is not None:
+        monkeypatch.setattr(driver_module.litellm, "api_key", None, raising=False)
+        monkeypatch.setattr(driver_module.litellm, "openai_key", None, raising=False)
+    stub = _GatewayStub()
+    yield stub
+    stub.close()
+
+
+@pytest.fixture
+def no_litellm_call(monkeypatch):
+    """A gateway call must not go through litellm.completion, whose wrapper meters it a second time."""
+    import revenium_middleware.griptape.litellm_driver as driver_module
+
+    def refuse(**kwargs):
+        raise AssertionError("the gateway call went through litellm.completion")
+
+    if getattr(driver_module, "litellm", None) is not None:
+        monkeypatch.setattr(driver_module.litellm, "completion", refuse)
+
+
+class _FakeStreamResponse:
+    """Stands in for a streamed requests.Response used as a context manager."""
+
+    def __init__(self, lines):
+        self._lines = lines
+        self.encoding = "ISO-8859-1"
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+    def close(self):
+        self.closed = True
+
+    def raise_for_status(self):
+        return None
+
+    def iter_lines(self, decode_unicode=False):
+        for line in self._lines:
+            yield line if decode_unicode else line.encode("utf-8")
+
+
+def _sse_lines(chunks):
+    import json
+
+    lines = [f"data: {json.dumps(_sse_chunk('gpt-4o-mini', {'content': text}))}" for text in chunks]
+    return lines + ["data: [DONE]"]
+
+
+def _patch_streamed_post(monkeypatch, chunks=()):
+    import json
+
+    import revenium_middleware.griptape.litellm_driver as driver_module
+
+    captured = {"responses": []}
+
+    def fake_post(url, headers=None, data=None, stream=False, timeout=None):
+        captured.update(url=url, headers=headers, body=json.loads(data), stream=stream, timeout=timeout)
+        response = _FakeStreamResponse(_sse_lines(chunks))
+        captured["responses"].append(response)
+        return response
+
+    monkeypatch.setattr(driver_module.requests, "post", fake_post)
+    return captured
+
+
+def _run_now(coroutine):
+    import asyncio
+    import threading
+
+    thread = threading.Thread(target=lambda: asyncio.run(coroutine))
+    thread.start()
+    thread.join(timeout=10)
+    return thread
+
+
+@pytest.fixture
+def agent_records(monkeypatch):
+    """Every usage record the agent's own process sends, with the SDK's wrappers installed as in a real agent."""
+    from unittest.mock import MagicMock
+
+    pytest.importorskip("litellm")
+    import revenium_middleware.litellm.client  # noqa: F401
+    import revenium_middleware.openai  # noqa: F401
+
+    monkeypatch.setenv("REVENIUM_METERING_API_KEY", "hak_test_griptape")
+    captured = []
+
+    def record(operation, payload, *args, **kwargs):
+        captured.append(payload)
+        return MagicMock(id="recorded", status_code=201)
+
+    for module in ("revenium_middleware.litellm.client.middleware", "revenium_middleware.openai.middleware"):
+        monkeypatch.setattr(f"{module}.submit_ai_event", record)
+        monkeypatch.setattr(f"{module}.run_async_in_thread", _run_now)
+    return captured
+
+
+TAGGED = {"trace_id": "t-1", "subscriber": {"id": "sub-1"}}
+
+
+def test_streamed_gateway_call_sends_no_record_from_the_agent_and_returns_the_reply(monkeypatch, gateway,
+                                                                                   agent_records):
+    gateway.usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+    driver = _make_driver(
+        monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, proxy_api_key="sk-gateway", stream=True,
+        max_attempts=1, usage_metadata=TAGGED,
+    )
+
+    message = driver.run(_user_stack())
+
+    assert message.to_text() == "".join(STREAMED_REPLY)
+    assert len(gateway.requests) == 1
+    request = gateway.requests[0]
+    assert request["headers"]["x-revenium-trace-id"] == "t-1"
+    assert request["headers"]["x-revenium-subscriber-id"] == "sub-1"
+    assert request["body"]["stream"] is True
+    assert agent_records == []
+
+
+def test_unstreamed_gateway_call_sends_no_record_from_the_agent(monkeypatch, gateway, agent_records):
+    driver = _make_driver(
+        monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, proxy_api_key="sk-gateway", stream=False,
+        max_attempts=1, usage_metadata=TAGGED,
+    )
+
+    message = driver.run(_user_stack())
+
+    assert message.to_text() == "stub reply"
+    assert len(gateway.requests) == 1
+    assert gateway.requests[0]["headers"]["x-revenium-trace-id"] == "t-1"
+    assert agent_records == []
+
+
+def test_streamed_gateway_reply_keeps_non_ascii_text_without_a_charset(monkeypatch, gateway, no_litellm_call):
+    gateway.chunks = ["Café ", "日本"]
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1)
+
+    assert driver.run(_user_stack()).to_text() == "Café 日本"
+
+
+UNICODE_LINE_SEPARATORS = [
+    pytest.param("\u2028", id="line-separator-U+2028"),
+    pytest.param("\u2029", id="paragraph-separator-U+2029"),
+    pytest.param("\u0085", id="next-line-U+0085"),
+]
+
+
+@pytest.mark.parametrize("separator", UNICODE_LINE_SEPARATORS)
+def test_streamed_gateway_reply_keeps_unicode_line_separators_in_the_text(monkeypatch, gateway, no_litellm_call,
+                                                                          separator):
+    gateway.chunks = ["Copied ", f"from{separator}a page", " end"]
+    driver = _make_driver(
+        monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=2,
+        min_retry_delay=0, max_retry_delay=0,
+    )
+
+    message = driver.run(_user_stack())
+
+    assert message.to_text() == f"Copied from{separator}a page end"
+    assert len(gateway.requests) == 1
+
+
+class _ChunkedRaw:
+    """A response body that arrives in exactly the given network chunks."""
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    def stream(self, chunk_size, decode_content=True):
+        yield from self._chunks
+
+    def close(self):
+        pass
+
+
+def _patch_streamed_post_with_network_chunks(monkeypatch, network_chunks):
+    import requests
+
+    import revenium_middleware.griptape.litellm_driver as driver_module
+
+    def fake_post(url, headers=None, data=None, stream=False, timeout=None):
+        response = requests.Response()
+        response.status_code = 200
+        response.raw = _ChunkedRaw(network_chunks)
+        return response
+
+    monkeypatch.setattr(driver_module.requests, "post", fake_post)
+
+
+def test_streamed_gateway_reply_reads_a_character_split_across_network_chunks(monkeypatch, no_litellm_call):
+    import json
+
+    event = f"data: {json.dumps(_sse_chunk('gpt-4o-mini', {'content': 'Café'}), ensure_ascii=False)}"
+    body = f"{event}\r\n\r\ndata: [DONE]\r\n\r\n".encode("utf-8")
+    accent = body.index("é".encode("utf-8"))
+    _patch_streamed_post_with_network_chunks(monkeypatch, [body[:accent + 1], body[accent + 1:]])
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url="https://proxy.internal", stream=True,
+                          max_attempts=1)
+
+    assert driver.run(_user_stack()).to_text() == "Café"
+
+
+def test_streamed_gateway_call_without_a_usage_chunk_still_returns_the_reply(monkeypatch, gateway,
+                                                                            no_litellm_call):
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1)
+
+    message = driver.run(_user_stack())
+
+    assert message.to_text() == "".join(STREAMED_REPLY)
+    assert message.usage.input_tokens is None
+    assert message.usage.output_tokens is None
+
+
+def test_streamed_gateway_usage_chunk_is_reported_on_the_reply(monkeypatch, gateway, no_litellm_call):
+    gateway.usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1)
+
+    message = driver.run(_user_stack())
+
+    assert message.usage.input_tokens == 7
+    assert message.usage.output_tokens == 3
+
+
+def test_streamed_gateway_call_asks_for_usage_and_reports_it_on_the_reply(monkeypatch, gateway, no_litellm_call):
+    gateway.usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+    gateway.usage_only_when_asked = True
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1)
+
+    message = driver.run(_user_stack())
+
+    assert gateway.requests[0]["body"]["stream_options"]["include_usage"] is True
+    assert message.usage.input_tokens == 7
+    assert message.usage.output_tokens == 3
+
+
+def test_agent_run_through_revenium_driver_streams_the_reply_once_with_usage(monkeypatch, gateway, no_litellm_call):
+    from griptape.events import EventListener, FinishPromptEvent
+    from griptape.structures import Agent
+
+    from revenium_middleware.griptape import ReveniumDriver
+
+    gateway.usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+    gateway.usage_only_when_asked = True
+    finished = []
+    agent = Agent(prompt_driver=ReveniumDriver(
+        model="gpt-4o-mini", proxy_url=gateway.url, proxy_api_key="sk-gateway", stream=True,
+    ))
+
+    with EventListener(finished.append, event_types=[FinishPromptEvent]):
+        agent.run("Say hello")
+
+    assert agent.output.value == "".join(STREAMED_REPLY)
+    assert len(gateway.requests) == 1
+    assert [(event.input_token_count, event.output_token_count) for event in finished] == [(7, 3)]
+
+
+def test_streamed_gateway_call_keeps_the_callers_stream_options(monkeypatch, gateway, no_litellm_call):
+    driver = _make_driver(
+        monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1,
+        stream_options={"include_usage": False},
+    )
+
+    driver.run(_user_stack())
+
+    assert gateway.requests[0]["body"]["stream_options"] == {"include_usage": False}
+
+
+def test_streamed_gateway_call_ignores_a_non_mapping_stream_options(monkeypatch, gateway, no_litellm_call):
+    driver = _make_driver(
+        monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1,
+        stream_options="include_usage",
+    )
+
+    driver.run(_user_stack())
+
+    assert gateway.requests[0]["body"]["stream_options"] == {"include_usage": True}
+
+
+OPENAI_MODEL_NAMES = [pytest.param("gpt-4o-mini", id="unprefixed"), pytest.param("openai/gpt-4o-mini", id="openai")]
+OTHER_PROVIDER_MODEL_NAMES = [
+    pytest.param("gemini/gemini-2.0-flash", id="gemini"),
+    pytest.param("anthropic/claude-sonnet", id="anthropic"),
+    pytest.param("claude-3-5-sonnet", id="unprefixed-claude"),
+    pytest.param("gemini-1.5-flash", id="unprefixed-gemini"),
+    pytest.param("my-gateway-alias", id="unknown-to-litellm"),
+]
+
+
+@pytest.mark.parametrize("model", OPENAI_MODEL_NAMES)
+def test_streamed_gateway_call_falls_back_to_openai_api_key(monkeypatch, gateway, no_litellm_call, model):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    driver = _make_driver(monkeypatch, model=model, proxy_url=gateway.url)
+
+    list(driver.try_stream(_user_stack()))
+
+    assert gateway.requests[-1]["headers"]["authorization"] == "Bearer sk-env"
+
+
+@pytest.mark.parametrize("model", OTHER_PROVIDER_MODEL_NAMES)
+def test_streamed_gateway_call_never_sends_the_openai_key_for_another_providers_model(monkeypatch, gateway,
+                                                                                      no_litellm_call, model):
+    import revenium_middleware.griptape.litellm_driver as driver_module
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    monkeypatch.setattr(driver_module.litellm, "openai_key", "sk-litellm-openai", raising=False)
+    monkeypatch.setattr(driver_module.litellm, "api_key", "sk-litellm", raising=False)
+    driver = _make_driver(monkeypatch, model=model, proxy_url=gateway.url)
+
+    list(driver.try_stream(_user_stack()))
+
+    assert "authorization" not in gateway.requests[-1]["headers"]
+
+
+@pytest.mark.parametrize("model", OPENAI_MODEL_NAMES + OTHER_PROVIDER_MODEL_NAMES)
+def test_streamed_gateway_call_sends_the_gateway_key_over_the_openai_key(monkeypatch, gateway, no_litellm_call,
+                                                                         model):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    driver = _make_driver(monkeypatch, model=model, proxy_url=gateway.url, proxy_api_key="sk-proxy")
+
+    list(driver.try_stream(_user_stack()))
+
+    assert gateway.requests[-1]["headers"]["authorization"] == "Bearer sk-proxy"
+
+
+@pytest.mark.parametrize("model", OPENAI_MODEL_NAMES + OTHER_PROVIDER_MODEL_NAMES)
+def test_streamed_gateway_call_sends_the_callers_api_key_as_the_bearer_never_in_the_body(monkeypatch, gateway,
+                                                                                          no_litellm_call, model):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    driver = _make_driver(
+        monkeypatch, model=model, proxy_url=gateway.url, proxy_api_key="sk-proxy", api_key="sk-virtual",
+    )
+
+    list(driver.try_stream(_user_stack()))
+
+    request = gateway.requests[-1]
+    assert request["headers"]["authorization"] == "Bearer sk-virtual"
+    assert "api_key" not in request["body"]
+
+
+def test_streamed_gateway_error_event_fails_the_call(monkeypatch, gateway, no_litellm_call):
+    import requests
+
+    gateway.error = {"message": "upstream provider timed out", "type": "timeout"}
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1)
+
+    with pytest.raises(requests.HTTPError, match="upstream provider timed out"):
+        driver.run(_user_stack())
+
+
+def test_streamed_gateway_reply_cut_off_before_done_fails_the_call(monkeypatch, gateway, no_litellm_call):
+    import requests
+
+    gateway.ends_with_done = False
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=True, max_attempts=1)
+
+    with pytest.raises(requests.HTTPError, match=r"\[DONE\]"):
+        driver.run(_user_stack())
+
+
+def test_streamed_gateway_call_without_any_key_sends_no_authorization(monkeypatch, gateway, no_litellm_call):
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url)
+
+    list(driver.try_stream(_user_stack()))
+
+    assert "authorization" not in gateway.requests[-1]["headers"]
+
+
+@pytest.mark.parametrize("streamed", [pytest.param(True, id="streamed"), pytest.param(False, id="unstreamed")])
+def test_caller_extra_headers_travel_as_headers_never_over_revenium_ones(monkeypatch, gateway, no_litellm_call,
+                                                                         streamed):
+    driver = _make_driver(
+        monkeypatch, model="gpt-4o-mini", proxy_url=gateway.url, stream=streamed, max_attempts=1,
+        usage_metadata={"trace_id": "t-1"}, extra_headers={"x-team": "a", "x-revenium-trace-id": "forged"},
+    )
+
+    driver.run(_user_stack())
+
+    request = gateway.requests[-1]
+    assert request["headers"]["x-team"] == "a"
+    assert request["headers"]["x-revenium-trace-id"] == "t-1"
+    assert "extra_headers" not in request["body"]
+
+
+def test_closing_a_streamed_gateway_call_early_closes_the_connection(monkeypatch, no_litellm_call):
+    captured = _patch_streamed_post(monkeypatch, chunks=STREAMED_REPLY)
+    driver = _make_driver(monkeypatch, model="gpt-4o-mini", proxy_url="https://proxy.internal")
+
+    stream = driver.try_stream(_user_stack())
+    next(stream)
+    stream.close()
+
+    (response,) = captured["responses"]
+    assert response.closed is True
+
+
+def test_direct_streamed_call_returns_the_reply(monkeypatch):
+    from types import SimpleNamespace
+
+    import revenium_middleware.griptape.litellm_driver as driver_module
+
+    monkeypatch.delenv("LITELLM_PROXY_URL", raising=False)
+    monkeypatch.setattr(driver_module, "CLIENT_MIDDLEWARE_AVAILABLE", True)
+    sent = {}
+
+    def chunk(text, usage=None):
+        return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text))], usage=usage)
+
+    def fake_completion(**kwargs):
+        sent.update(kwargs)
+        return iter([chunk("Hello "), chunk("world"),
+                     chunk(None, usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3))])
+
+    monkeypatch.setattr(driver_module.litellm, "completion", fake_completion)
+    driver = _make_driver(
+        monkeypatch, model="gpt-4o-mini", stream=True, max_attempts=1, usage_metadata={"trace_id": "t-1"},
+    )
+
+    message = driver.run(_user_stack())
+
+    assert message.to_text() == "Hello world"
+    assert message.usage.input_tokens == 7
+    assert sent["stream"] is True
+    assert sent["usage_metadata"] == {"trace_id": "t-1"}

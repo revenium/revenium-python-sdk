@@ -1099,7 +1099,7 @@ def test_denied_profile_lookups_by_anthropic_bedrock_and_raw_boto3_each_warn_wha
     messages = [w.getMessage() for w in profile_warnings(caplog)]
     assert len(messages) == 2, messages
     assert "cannot be capped by model" in messages[0]
-    assert "neither metered nor capped" in messages[1]
+    assert "recorded under the ARN at no cost and are not checked against spending caps" in messages[1]
 
 
 def test_a_profile_resolved_by_raw_boto3_caps_a_later_anthropic_bedrock_call_on_a_bedrock_api_key(
@@ -1357,3 +1357,93 @@ def test_a_failing_prompt_extraction_on_the_bedrock_fast_path_still_sends_the_us
     assert len(records) == 1, records
     assert records[0]["is_streamed"] is streamed
     assert prompt_fields(records[0]) == {}
+
+
+# ---- BACK-4480: get_final_message() on the plain client's Bedrock fast path reads the stream ----
+
+
+def read_none(stream):
+    return stream.get_final_message()
+
+
+def read_first_chunk(stream):
+    next(iter(stream.text_stream))
+    return stream.get_final_message()
+
+
+def read_all(stream):
+    "".join(stream.text_stream)
+    return stream.get_final_message()
+
+
+STREAM_READERS = [
+    pytest.param(read_none, id="read-none"),
+    pytest.param(read_first_chunk, id="read-first-chunk"),
+    pytest.param(read_all, id="read-all"),
+]
+
+
+@pytest.mark.parametrize("read", STREAM_READERS)
+def test_a_plain_client_bedrock_stream_returns_the_reply_and_records_its_tokens_however_much_was_read(
+        stub, records, fake_boto3, read):
+    stub.message = bedrock_message(content=[{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}])
+
+    with plain_client_with_a_bedrock_url(stub).messages.stream(**REQUEST) as stream:
+        final = read(stream)
+
+    assert final.content[0].text == "hello"
+    assert stream.first_token_time is not None
+    assert len(fake_boto3.calls) == 1
+    assert len(records) == 1, records
+    assert (records[0]["input_token_count"], records[0]["output_token_count"]) == (INPUT_TOKENS, OUTPUT_TOKENS)
+    assert records[0]["is_streamed"] is True
+    assert records[0]["stop_reason"] == "END"
+
+
+@pytest.fixture
+def throttled():
+    client_error = pytest.importorskip("botocore.exceptions").ClientError
+    return client_error({"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"},
+                         "ResponseMetadata": {"HTTPStatusCode": 429}}, "InvokeModelWithResponseStream")
+
+
+@pytest.fixture
+def bedrock_refuses_the_stream(fake_boto3, monkeypatch, throttled):
+    def refuse(**kwargs):
+        fake_boto3.calls.append(kwargs)
+        raise throttled
+
+    monkeypatch.setattr(fake_boto3, "invoke_model_with_response_stream", refuse)
+
+
+def assert_recorded_once_as_failed(records, fake_boto3):
+    assert len(fake_boto3.calls) == 1
+    assert len(records) == 1, records
+    assert records[0]["stop_reason"] == "ERROR"
+    assert records[0]["error_reason"] == "ClientError (HTTP 429)"
+    assert records[0]["error_code"] == 429
+    assert not records[0]["transaction_id"].startswith("msg_bedrock_stream")
+
+
+def test_a_bedrock_error_from_get_final_message_reaches_the_caller_and_is_recorded_as_failed(
+        stub, records, fake_boto3, bedrock_refuses_the_stream, throttled):
+    with plain_client_with_a_bedrock_url(stub).messages.stream(**REQUEST) as stream:
+        with pytest.raises(type(throttled)) as first:
+            stream.get_final_message()
+        with pytest.raises(type(throttled)) as again:
+            stream.get_final_message()
+
+    with pytest.raises(type(throttled)) as after_the_block:
+        stream.get_final_message()
+
+    assert first.value is again.value is after_the_block.value is throttled
+    assert_recorded_once_as_failed(records, fake_boto3)
+
+
+def test_a_bedrock_error_while_reading_text_stream_is_recorded_as_failed(
+        stub, records, fake_boto3, bedrock_refuses_the_stream, throttled):
+    with pytest.raises(type(throttled)):
+        with plain_client_with_a_bedrock_url(stub).messages.stream(**REQUEST) as stream:
+            "".join(stream.text_stream)
+
+    assert_recorded_once_as_failed(records, fake_boto3)

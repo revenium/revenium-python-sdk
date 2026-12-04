@@ -297,7 +297,45 @@ class TestProviderField:
         assert call_kwargs["provider"] == "fal_ai"
 
 
+class TestMiddlewareSource:
+    """Every fal record names the same source as the rest of the Python SDK (BACK-4473)."""
+
+    @pytest.mark.parametrize("operation, application, response_fixture", [
+        ("image", "fal-ai/flux/dev", "mock_fal_image_response"),
+        ("video", "fal-ai/text-to-video", "mock_fal_video_response"),
+        ("audio", "fal-ai/whisper", "mock_fal_audio_response"),
+        ("completion", "openrouter/router", None),
+    ])
+    def test_every_fal_record_names_its_source_python(
+            self, request, mock_revenium_client, operation, application, response_fixture):
+        result = request.getfixturevalue(response_fixture) if response_fixture else {
+            "output": "hi", "usage": dict(REPORTED_USAGE)}
+
+        _meter(application, result)
+
+        create = getattr(mock_revenium_client.ai, f"create_{operation}")
+        create.assert_called_once()
+        assert create.call_args[1]["middleware_source"] == "PYTHON"
+
+    def test_a_fal_record_reaches_the_wire_with_source_python(self):
+        _path, body = _posted_request("openrouter/router", {"output": "hi", "usage": dict(REPORTED_USAGE)})
+
+        assert body["middlewareSource"] == "PYTHON"
+
+
 REPORTED_USAGE = {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1525, "cost": 0.0005}
+CHAT_COMPLETIONS = "openrouter/router/openai/v1/chat/completions"
+CACHED_CHAT_USAGE = {"prompt_tokens": 1000, "completion_tokens": 250, "total_tokens": 1250,
+                     "prompt_tokens_details": {"cached_tokens": 800}}
+CACHED_RESPONSES_USAGE = {"input_tokens": 1000, "output_tokens": 250, "total_tokens": 1250,
+                          "input_tokens_details": {"cached_tokens": 800}}
+
+
+def _chat_result(finish_reason):
+    return {
+        "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": finish_reason}],
+        "usage": {**CACHED_CHAT_USAGE, "prompt_tokens_details": {"cached_tokens": 800}},
+    }
 
 
 def _meter(application, result):
@@ -476,3 +514,97 @@ class TestLanguageModelRouting:
 
         mock_revenium_client.ai.create_image.assert_called_once()
         mock_revenium_client.ai.create_completion.assert_not_called()
+
+    @pytest.mark.parametrize("application, result", [
+        (CHAT_COMPLETIONS, {"choices": [{"message": {"content": "hi"}}], "usage": dict(CACHED_CHAT_USAGE)}),
+        ("openrouter/router", {"output": "hi", "usage": dict(CACHED_CHAT_USAGE)}),
+        ("openrouter/router/openai/v1/responses", {"usage": dict(CACHED_RESPONSES_USAGE)}),
+    ])
+    def test_cached_prompt_tokens_are_sent_as_a_cache_read_and_left_out_of_input(
+            self, mock_revenium_client, application, result):
+        """BACK-4268: the chat completions, router and Responses shapes all net the cache out of input."""
+        _meter(application, result)
+
+        completion = _the_only_record_is_a_completion(mock_revenium_client)
+        assert completion["input_token_count"] == 200
+        assert completion["cache_read_token_count"] == 800
+        assert completion["total_token_count"] == 1250
+
+    @pytest.mark.parametrize("finish_reason, stop_reason", [
+        ("length", "TOKEN_LIMIT"),
+        ("content_filter", "ERROR"),
+        ("tool_calls", "END_SEQUENCE"),
+        ("function_call", "END_SEQUENCE"),
+        ("stop", "END"),
+        ("error", "END"),
+        (None, "END"),
+        ("LENGTH", "TOKEN_LIMIT"),
+    ])
+    def test_an_openai_compatible_finish_reason_is_sent_as_the_matching_stop_reason(
+            self, mock_revenium_client, finish_reason, stop_reason):
+        """BACK-4268: the same mapping the Go SDK applies to fal's finish_reason."""
+        _meter(CHAT_COMPLETIONS, _chat_result(finish_reason))
+
+        assert _the_only_record_is_a_completion(mock_revenium_client)["stop_reason"] == stop_reason
+
+    def test_more_cached_than_prompt_tokens_keeps_the_prompt_count_and_warns(self, mock_revenium_client, caplog):
+        usage = {"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 300}}
+
+        with caplog.at_level(logging.WARNING):
+            _meter("fal-ai/any-llm", {"output": "hi", "usage": usage})
+
+        completion = _the_only_record_is_a_completion(mock_revenium_client)
+        assert completion["input_token_count"] == 100
+        assert completion["cache_read_token_count"] == 300
+        warnings = [r for r in caplog.records if r.name.startswith("revenium_middleware") and r.levelno >= logging.WARNING]
+        assert len(warnings) == 1, [r.getMessage() for r in warnings]
+
+    @pytest.mark.parametrize("usage", [
+        {"prompt_tokens": 40, "completion_tokens": 90, "completion_tokens_details": {"reasoning_tokens": 50}},
+        {"input_tokens": 40, "output_tokens": 90, "output_tokens_details": {"reasoning_tokens": 50}},
+    ])
+    def test_reasoning_tokens_fal_reports_are_sent(self, mock_revenium_client, usage):
+        _meter("openrouter/router", {"output": "hi", "usage": usage})
+
+        assert _the_only_record_is_a_completion(mock_revenium_client)["reasoning_token_count"] == 50
+
+    @pytest.mark.parametrize("details", [None, "800", {"cached_tokens": None}, {}])
+    def test_unreadable_cache_details_send_no_cache_read_and_the_whole_prompt_as_input(
+            self, mock_revenium_client, details):
+        usage = {"prompt_tokens": 1000, "completion_tokens": 250, "prompt_tokens_details": details}
+        _meter(CHAT_COMPLETIONS, {"choices": [], "usage": usage})
+
+        completion = _the_only_record_is_a_completion(mock_revenium_client)
+        assert (completion["input_token_count"], completion["cache_read_token_count"]) == (1000, 0)
+        assert completion["stop_reason"] == "END"
+
+    def test_a_cached_chat_reaches_the_wire_with_the_cache_split_and_stop_reason(self):
+        result = _chat_result("length")
+        result["usage"]["completion_tokens_details"] = {"reasoning_tokens": 30}
+
+        _path, body = _posted_request(CHAT_COMPLETIONS, result)
+
+        assert (body["inputTokenCount"], body["cacheReadTokenCount"]) == (200, 800)
+        assert body["reasoningTokenCount"] == 30
+        assert body["stopReason"] == "TOKEN_LIMIT"
+
+    @pytest.mark.parametrize("last_event, stop_reason", [
+        ({"output": "hi", "partial": False, "usage": dict(CACHED_CHAT_USAGE)}, "END"),
+        ({"choices": [], "usage": dict(CACHED_CHAT_USAGE)}, "END"),
+        ({"choices": [{"delta": {"content": ""}, "finish_reason": "length"}], "usage": dict(CACHED_CHAT_USAGE)},
+         "TOKEN_LIMIT"),
+    ])
+    def test_a_streamed_chat_is_metered_from_its_last_event(self, mock_revenium_client, last_event, stop_reason):
+        pytest.importorskip("fal_client")
+        from revenium_middleware.fal._call import FalCall
+        from revenium_middleware.fal.middleware import _metered_events
+
+        events = [{"output": "h", "partial": True}, last_event]
+        fal_call = FalCall.from_request(("openrouter/router", {"prompt": "hi"}), {})
+
+        assert list(_metered_events(iter(events), fal_call, contextvars.copy_context())) == events
+        _wait_for_metering()
+
+        completion = _the_only_record_is_a_completion(mock_revenium_client)
+        assert (completion["input_token_count"], completion["cache_read_token_count"]) == (200, 800)
+        assert completion["stop_reason"] == stop_reason

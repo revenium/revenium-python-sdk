@@ -7,6 +7,7 @@ import pytest
 
 from revenium_middleware._core import metering, metering_pool
 from revenium_middleware._core.delivery_circuit import get_circuit
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.metering_status import get_metering_status
 from revenium_middleware._core.metering_submission import submit_ai_event
 from revenium_middleware._metering import AsyncReveniumMetering
@@ -118,6 +119,17 @@ def test_a_same_host_redirect_is_not_followed(meters, process_client_at_a):
         submit_record()
 
     assert len(a.requests) == 1
+
+
+@pytest.mark.parametrize("status", REDIRECTS)
+def test_a_redirect_raises_the_already_reported_type(meters, process_client_at_a, status):
+    a, b = meters
+    a.answer_with(status, {"Location": other_host_location(b)})
+
+    with pytest.raises(RedirectedRecordDropped) as raised:
+        submit_record()
+
+    assert raised.value.status_code == status
 
 
 def test_a_redirect_counts_as_failed_and_is_not_buffered_or_held(meters, process_client_at_a, isolated_metering):

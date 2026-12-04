@@ -69,3 +69,11 @@ def test_the_google_section_marks_the_vertex_ai_sdk_deprecated_and_links_googles
     rows = [line for line in section.splitlines() if line.startswith("|") and "Vertex AI SDK" in line]
     assert rows
     assert [row for row in rows if "deprecated" not in row.lower()] == []
+
+
+def test_the_feature_matrix_does_not_say_the_litellm_gateway_meters_audio():
+    header = next(line for line in README_LINES if line.startswith("| Feature |"))
+    litellm_column = [cell.strip() for cell in header.split("|")].index("LiteLLM")
+    audio_row = next(line for line in README_LINES if line.startswith("| Audio (speech, transcription, translation) |"))
+    assert "Proxy mode" not in audio_row.split("|")[litellm_column]
+    assert [line for line in README_LINES if "proxied through it is recorded twice" in line] == []

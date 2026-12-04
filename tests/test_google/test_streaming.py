@@ -37,6 +37,21 @@ def make_chunk(text="tok", finish_reason=None, usage=None):
 FINAL_USAGE = {"prompt_token_count": 12, "candidates_token_count": 7, "total_token_count": 19}
 
 
+BLOCKED_FINISH_REASONS = [
+    types.FinishReason.BLOCKLIST,
+    types.FinishReason.PROHIBITED_CONTENT,
+    types.FinishReason.SPII,
+    types.FinishReason.MALFORMED_FUNCTION_CALL,
+    *([types.FinishReason.MODEL_ARMOR] if hasattr(types.FinishReason, "MODEL_ARMOR") else []),
+]
+
+
+def blocked_final_chunk(reason):
+    return types.GenerateContentResponse(
+        candidates=[types.Candidate(finish_reason=reason)], usage_metadata=types.GenerateContentResponseUsageMetadata(
+            **FINAL_USAGE))
+
+
 def full_stream():
     return [make_chunk("Hel"), make_chunk("lo"), make_chunk("!", types.FinishReason.STOP, FINAL_USAGE)]
 
@@ -105,6 +120,24 @@ class TestOneRecordPerStream:
         list(stream)
 
         assert [r["stop_reason"] for r in sent_records(mock_revenium_client)] == ["TOKEN_LIMIT"]
+
+    @pytest.mark.parametrize("reason", BLOCKED_FINISH_REASONS, ids=lambda reason: reason.name)
+    def test_a_blocked_stream_is_recorded_as_error(self, mock_revenium_client, reason):
+        stream = wrap(ProviderStream([make_chunk("a"), blocked_final_chunk(reason)]))
+        list(stream)
+
+        assert [r["stop_reason"] for r in sent_records(mock_revenium_client)] == ["ERROR"]
+
+    def test_a_blocked_async_stream_is_recorded_as_error(self, mock_revenium_client):
+        chunks = [make_chunk("a"), blocked_final_chunk(types.FinishReason.PROHIBITED_CONTENT)]
+        stream = genai_mw.AsyncStreamWrapper(AsyncProviderStream(chunks), REQUEST_TIME, {})
+
+        async def drain():
+            return [chunk async for chunk in stream]
+
+        asyncio.run(drain())
+
+        assert [r["stop_reason"] for r in sent_records(mock_revenium_client)] == ["ERROR"]
 
     def test_closing_before_the_end_sends_one_record(self, mock_revenium_client):
         provider = ProviderStream(full_stream())

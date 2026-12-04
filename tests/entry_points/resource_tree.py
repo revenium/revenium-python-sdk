@@ -11,6 +11,7 @@ points walked, and boto3's Bedrock Runtime client is walked as a constructed cli
 CrewAI is not walked: no extra or CI environment installs it, and its model calls
 go through ``litellm.completion``, which the litellm root covers.
 """
+import collections.abc
 import functools
 import importlib
 import inspect
@@ -30,6 +31,7 @@ FRAMEWORKS = frozenset({"langchain", "griptape"})
 # no instrumented.py environment lists them, since that list drives the patch checks.
 PACKAGES_FOUND_BY_IMPORT = FRAMEWORKS | {"bedrock"}
 UNREACHABLE_HOST = "http://127.0.0.1:1"
+LITELLM_LAZY_IMPORT_REGISTRY = "litellm._lazy_imports_registry"
 VERTEX_MODEL_MODULES = (
     "vertexai.generative_models",
     "vertexai.preview.generative_models",
@@ -52,6 +54,7 @@ GRIPTAPE_DRIVERS = (
     "griptape.drivers.prompt.anthropic.AnthropicPromptDriver",
     "griptape.drivers.prompt.ollama.OllamaPromptDriver",
     "griptape.drivers.embedding.openai.OpenAiEmbeddingDriver",
+    "griptape.drivers.embedding.azure_openai_embedding_driver.AzureOpenAiEmbeddingDriver",
 )
 
 
@@ -95,18 +98,39 @@ def _ollama_roots():
             "ollama": ollama}
 
 
-def _litellm_lazy_names():
+def _names_listed_in(value):
+    if isinstance(value, collections.abc.Mapping):
+        return {key for key in value if isinstance(key, str)}
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return {item for item in value if isinstance(item, str)}
+    return set()
+
+
+def litellm_lazy_names():
+    """Every name litellm serves through its module ``__getattr__``, which ``dir(litellm)`` omits until first use."""
+    # The registry module keeps these names as tuples up to litellm 1.109 and as
+    # name-to-location mappings from 1.110, so every listed name is collected and
+    # the walk keeps only the ones that resolve to a litellm function.
     try:
-        from litellm._lazy_imports import _get_lazy_import_registry
+        registry = importlib.import_module(LITELLM_LAZY_IMPORT_REGISTRY)
     except ImportError:
-        return ()
-    return _get_lazy_import_registry()
+        return frozenset()
+    return names_listed_by(registry)
+
+
+def names_listed_by(registry_module):
+    return frozenset().union(*(_names_listed_in(value) for attribute, value in vars(registry_module).items()
+                               if not _is_module_bookkeeping(attribute)))
+
+
+def _is_module_bookkeeping(attribute):
+    return attribute.startswith("__") and attribute.endswith("__")
 
 
 def _litellm_roots():
     import litellm
     import litellm.anthropic_interface
-    return {"litellm": LazyModule(litellm, _litellm_lazy_names()),
+    return {"litellm": LazyModule(litellm, litellm_lazy_names()),
             "litellm.anthropic_interface.messages": litellm.anthropic_interface.messages}
 
 

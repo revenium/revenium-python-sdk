@@ -389,6 +389,21 @@ class TestFailurePath:
         assert submitted_args(submit)["input_token_count"] == 12
 
     @pytest.mark.asyncio
+    async def test_a_failed_streamed_call_whose_hidden_params_carry_no_optional_params_is_flagged_as_streamed(
+        self, guardrail, submit
+    ):
+        data = guardrail_data(hidden_params={"optional_params": {}})
+        data["stream"] = True
+        await guardrail.async_post_call_failure_hook(
+            request_data=after_pre_call(data),
+            original_exception=Exception("provider exploded"),
+            user_api_key_dict=make_key_dict(),
+        )
+        args = submitted_args(submit)
+        assert args["stop_reason"] == "ERROR"
+        assert args["is_streamed"] is True
+
+    @pytest.mark.asyncio
     async def test_failure_metering_error_does_not_propagate(self, guardrail, submit):
         submit.side_effect = Exception("metering API down")
         await guardrail.async_post_call_failure_hook(

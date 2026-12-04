@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
@@ -25,12 +24,13 @@ from typing import Any, Coroutine, Dict, List, Mapping, Optional, Sequence, Set,
 import httpx
 from revenium_middleware._core import outcomes as _outcomes
 from revenium_middleware._core.config import (
-    Config,
     get_profitstream_base_url,
     get_revenium_address,
+    outcome_address_is_configured,
     revenium_address_from_usage_address,
 )
 from revenium_middleware._core.context import snapshot_metadata
+from revenium_middleware._core.json_safe import json_safe_record
 from revenium_middleware._core.metering import (
     _scoped_client_for,
     current_client,
@@ -95,11 +95,6 @@ def _completion_url(address: str) -> str:
     return f"{address.rstrip('/')}/meter/v2/ai/completions"
 
 
-def _outcome_address_is_configured() -> bool:
-    configured = os.getenv(Config.ENV_REVENIUM_PROFITSTREAM_BASE_URL)
-    return bool(configured and configured.strip())
-
-
 @dataclass(frozen=True)
 class AgenticOutcomeSettings:
     """Immutable settings for ``AgenticOutcomeClient``.
@@ -156,7 +151,7 @@ class AgenticOutcomeSettings:
             self,
             "_outcomes_follow_usage_address",
             follows_sdk_address
-            and not _outcome_address_is_configured()
+            and not outcome_address_is_configured()
             and self.profitstream_base_url == get_profitstream_base_url(metering_base_url=self.meter_base_url),
         )
 
@@ -285,7 +280,7 @@ class AgenticOutcomeClient:
         tool_event = {
             "url": tool_url,
             "key": self.settings.api_key,
-            "event_payload": snapshot_metadata(payload),
+            "event_payload": json_safe_record(snapshot_metadata(payload), f"Tool event for tool {payload.get('toolId')}"),
             # One key for the first send and every replay of this call: the
             # tool events API replays its first answer for a repeated key, so
             # a replay after a gateway error is not stored twice. Not the

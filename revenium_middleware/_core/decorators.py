@@ -190,6 +190,10 @@ def _is_unstarted_async_generator(value: Any) -> bool:
     return frame.f_lasti < 0 or value.ag_code.co_code[frame.f_lasti] == _RETURN_GENERATOR
 
 
+def _is_unstarted_coroutine(value: Any) -> bool:
+    return inspect.iscoroutine(value) and inspect.getcoroutinestate(value) == inspect.CORO_CREATED
+
+
 def _scoped_result(result: Any, open_scope: ScopeFactory) -> Any:
     """Give an unstarted generator that a function returned the same per-step
     scope a decorated generator function gets. A started generator is returned
@@ -199,6 +203,16 @@ def _scoped_result(result: Any, open_scope: ScopeFactory) -> Any:
     if _is_unstarted_async_generator(result):
         return _wrap_async_generator(lambda *args, **kwargs: result, lambda args, kwargs: open_scope)()
     return result
+
+
+def _scoped_sync_result(result: Any, open_scope: ScopeFactory) -> Any:
+    """As ``_scoped_result``, and give an unstarted coroutine that a plain function
+    returned, such as an async function behind a plain (sync) decorator, the scope
+    a decorated async function gets. A coroutine an async function returns is not
+    wrapped: it is awaited after that function's own body, outside its scope."""
+    if _is_unstarted_coroutine(result):
+        return _wrap_coroutine(lambda *args, **kwargs: result, lambda args, kwargs: open_scope)()
+    return _scoped_result(result, open_scope)
 
 
 def _wrap_coroutine(func: Callable[..., Any], scope_for_call: CallScopeFactory) -> Callable[..., Any]:
@@ -218,7 +232,7 @@ def _wrap_function(func: Callable[..., Any], scope_for_call: CallScopeFactory) -
         open_scope = scope_for_call(args, kwargs)
         with open_scope():
             result = func(*args, **kwargs)
-        return _scoped_result(result, open_scope)
+        return _scoped_sync_result(result, open_scope)
 
     return sync_wrapper
 
@@ -227,7 +241,8 @@ def _wrap_in_call_scope(func: F, scope_for_call: CallScopeFactory) -> F:
     """Run ``func``'s body inside the scope that ``scope_for_call(args, kwargs)`` opens, whatever kind of
     function it is. The scope is resolved once per call; a generator resolves it at its first iteration.
     A generator that a plain or async function returns, such as one behind another decorator's wrapper,
-    is recognised at call time and gets the same per-step scope."""
+    is recognised at call time and gets the same per-step scope, and a coroutine a plain function returns
+    runs inside the scope when it is awaited."""
     if inspect.isasyncgenfunction(func):
         return _wrap_async_generator(func, scope_for_call)  # type: ignore
     if _is_generator_function(func):
@@ -273,7 +288,9 @@ def revenium_meter(
     than when the generator is created. A function that returns a generator,
     including a generator function behind another decorator such as a retry,
     and an async function that returns one, run when called; the generator
-    they return gets the same per-step scope.
+    they return gets the same per-step scope. A coroutine that a plain
+    function returns, such as an async function behind a plain (sync)
+    decorator, runs inside the scope when it is awaited.
 
     Example:
         @revenium_meter(metadata={'task_type': 'chat_analysis'})
@@ -344,7 +361,9 @@ def revenium_metadata(**metadata_kwargs) -> Callable[[F], F]:
     than when the generator is created. A function that returns a generator,
     including a generator function behind another decorator such as a retry,
     and an async function that returns one, run when called; the generator
-    they return gets the same per-step scope.
+    they return gets the same per-step scope. A coroutine that a plain
+    function returns, such as an async function behind a plain (sync)
+    decorator, runs inside the scope when it is awaited.
 
     Example:
         @revenium_metadata(org_id="acme", task_type="analysis")

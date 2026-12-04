@@ -30,31 +30,43 @@ import time
 import weakref
 from collections import OrderedDict
 from numbers import Number
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from revenium_middleware._core.cache_tokens import billable_input_tokens, openai_cache_write_tokens
+from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.call_ownership import (
     CallbackMetadata, claimed_by_transport, publish_callback_metadata, transport_claim_mark,
 )
 from revenium_middleware._core.context import merge_metadata
 from revenium_middleware._core.enforcement import check_enforcement
 from revenium_middleware._core.exceptions import BudgetExceededError
+from revenium_middleware._core.image_record import image_record_args
+from revenium_middleware._core.image_split import (
+    ImageOutput, image_call_fields, image_transaction_id, submit_image_record, without_image_tokens,
+)
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
-from revenium_middleware._core.metering import current_client, recorded_under
+from revenium_middleware._core.metering import current_client, run_async_in_thread, shutdown_event
+from revenium_middleware._core.metering_submission import submit_ai_event
 from revenium_middleware._core.selective_metering import selectively_unmetered
+from revenium_middleware._core.subscriber import extract_subscriber_from_metadata
 
 from ._abandoned_runs import end_is_on_its_way, forget_if_its_generate_fails
+from ._held_call import held_langchain_record, hold_until_routed
 from ._model_call import (
-    cap_check_provider, is_streamed_result, is_streaming_request, pools_cache_in_input, provider_metadata_for,
+    azure_text_model_name, bedrock_transport_held_arn, cap_check_provider, is_streamed_result,
+    is_streaming_request, pools_cache_in_input, provider_metadata_for,
     provider_response_ids, response_model_name, response_model_provider, response_stop_reason,
     transport_checks_caps, transport_scope_for,
 )
-from ._prompt_capture import captured_request_prompts, reply_text
+from ._prompt_capture import captured_decision_prompts, captured_request_prompts, decision_reply_text, reply_text
+from ._vertex_image_output import vertex_image_output
 
 logger = logging.getLogger("revenium_middleware.langchain")
 
 _INSTALL_COMMAND = 'pip install "revenium-python-sdk[langchain]"'
 _OPENAI_MODEL_SOURCE = "OPENAI"
+_MIDDLEWARE_SOURCE = "PYTHON"
+_RECORD_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 _TTL_SPLIT_KEYS = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -160,6 +172,12 @@ def _pooled_cache_write(input_token_details: Dict[str, Any]) -> int:
     )
 
 
+def _take_image_tokens_out(usage: Any, image_output: ImageOutput) -> None:
+    """Leave only the text output on the chat record; the image record bills the image share."""
+    usage.completion_tokens = without_image_tokens(usage.completion_tokens, image_output)
+    usage.total_tokens = without_image_tokens(usage.total_tokens, image_output)
+
+
 def _take_pooled_cache_out(usage: Any, input_token_details: Any, pools_cache: bool) -> None:
     """Count only uncached input on a pooled LangChain usage, and the write once.
 
@@ -230,6 +248,13 @@ class _RunGroup:
 
 _run_groups: "weakref.WeakValueDictionary[Any, _RunGroup]" = weakref.WeakValueDictionary()
 _run_groups_lock = threading.Lock()
+
+
+def publications_of_run(run_id: Any) -> Tuple[CallbackMetadata, ...]:
+    """The publication every Revenium handler made for the run ``run_id``, in the order they joined."""
+    with _run_groups_lock:
+        group = _run_groups.get(run_id)
+        return tuple(publication for publication, _ in group.entries) if group is not None else ()
 
 
 def _join_run_group(run_id: Any, handler: "UnifiedReveniumCallbackHandler", publication: CallbackMetadata,
@@ -387,13 +412,16 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
     def _new_run_info(self, serialized: Dict[str, Any], request_input: List[Any], is_async: bool,
                       invocation_params: Dict[str, Any], run_metadata: Optional[Dict[str, Any]],
                       transport_scope: Any, published_metadata: CallbackMetadata,
-                      text_model: bool = False) -> Dict[str, Any]:
+                      text_model: bool = False,
+                      capture_prompts: Optional[Callable[[], Optional[Dict[str, Any]]]] = None) -> Dict[str, Any]:
         unmetered = selectively_unmetered()
+        capture_prompts = capture_prompts or functools.partial(captured_request_prompts, request_input, text_model)
         return {
             'start_time': time.time(),
             'metering_client': current_client(),
+            'call_context': CallContext(),
             'serialized': serialized,
-            'prompts': None if unmetered else captured_request_prompts(request_input, text_model),
+            'prompts': None if unmetered else capture_prompts(),
             'is_async': is_async,
             'usage_metadata': merge_metadata(self.usage_metadata),
             'transport_claim_mark': transport_claim_mark(),
@@ -404,6 +432,7 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
             'transport_scope': transport_scope,
             'published_metadata': published_metadata,
             'selectively_unmetered': unmetered,
+            'text_model': text_model,
         }
 
     def _check_caps_unless_a_wrap_will(self, serialized: Dict[str, Any], invocation_params: Dict[str, Any],
@@ -456,12 +485,42 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
             run_info['usage_metadata'] = group.record_metadata()
             run_info['is_streaming'] = run_info['is_streaming'] or is_streamed_result(response)
             run_info['response_model'] = response_model_name(response)
-            run_info['response_model_provider'] = response_model_provider(response)
-            run_info['stop_reason'] = response_stop_reason(response)
-            run_info['reply'] = reply_text(response) if run_info.get('prompts') is not None else None
+            model_name = self._record_model_name(run_info)
+            self._read_response_fields(response, run_info)
+            held_arn = bedrock_transport_held_arn(
+                run_info['serialized'], run_info['invocation_params'], run_info.get('run_metadata'), model_name,
+                response)
+            if held_arn is not None:
+                # Handed off counts as recorded: a joined handler must not record the call a second time.
+                recorded = self._hold_until_routed(response, run_info, held_arn, model_name)
+                return
             recorded = self._process_llm_response(response, run_info)
         finally:
             group.release(recorded)
+
+    @staticmethod
+    def _read_response_fields(response: Any, run_info: Dict[str, Any]) -> None:
+        """The record's fields read from the response, set before any record of the run is built."""
+        run_info['response_model_provider'] = response_model_provider(response)
+        run_info['stop_reason'] = response_stop_reason(response)
+        run_info['reply'] = reply_text(response) if run_info.get('prompts') is not None else None
+        run_info['image_output'] = vertex_image_output(
+            response, run_info['serialized'], run_info['invocation_params'], run_info.get('run_metadata'))
+
+    def _hold_until_routed(self, response: Any, run_info: Dict[str, Any], arn: str, model_name: str) -> bool:
+        """Hand the run's record, named ``model_name`` so far, to the Bedrock
+        transport's held records, which send it once its lookup settles the
+        model ``arn`` runs; True when handed off."""
+        try:
+            usage_data = self._usage_to_record(response, run_info)
+            if not usage_data:
+                return False
+            held = held_langchain_record(self._process_metering_call, usage_data, run_info)
+            hold_until_routed(arn, held, model_name)
+            return True
+        except Exception as e:
+            logger.error(f"Error holding LLM response: {e}")
+        return False
 
     def _end_run(self, run_id: Any) -> Optional[Dict[str, Any]]:
         run_info = self._active_runs.pop(run_id, None)
@@ -518,20 +577,26 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
             True when the record was handed off for sending
         """
         try:
-            usage_data = getattr(run_info.get('published_metadata'), 'reported_usage', None)
-            if usage_data is None:
-                usage_data = self._extract_usage_from_response(response)
-            
+            usage_data = self._usage_to_record(response, run_info)
             if usage_data:
                 return self._process_metering_call(usage_data, run_info)
-            if getattr(run_info.get('published_metadata'), 'usage_requested', False):
-                logger.warning("The provider sent no usage for a streamed call although it was requested; "
-                               "recording it with zero tokens")
-                return self._process_metering_call(dict(_ZERO_USAGE), run_info)
-            logger.warning("No usage data found in LLM response")
         except Exception as e:
             logger.error(f"Error processing LLM response: {e}")
         return False
+
+    def _usage_to_record(self, response: Any, run_info: Dict[str, Any]) -> Optional[Any]:
+        """The usage to record for ``response``, or None when there is none to record."""
+        usage_data = getattr(run_info.get('published_metadata'), 'reported_usage', None)
+        if usage_data is None:
+            usage_data = self._extract_usage_from_response(response)
+        if usage_data:
+            return usage_data
+        if getattr(run_info.get('published_metadata'), 'usage_requested', False):
+            logger.warning("The provider sent no usage for a streamed call although it was requested; "
+                           "recording it with zero tokens")
+            return dict(_ZERO_USAGE)
+        logger.warning("No usage data found in LLM response")
+        return None
 
     def _extract_usage_from_response(self, response: Any) -> Optional[Dict[str, Any]]:
         """
@@ -661,10 +726,13 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
                 reported_cost = _detail(usage_data, 'cost')
             if reported_cost is not None:
                 mock_response.usage.cost = reported_cost
+            image_output = run_info.get('image_output')
+            if image_output is not None:
+                _take_image_tokens_out(mock_response.usage, image_output)
 
-            # Calculate request time
             import datetime
             request_time_dt = datetime.datetime.fromtimestamp(run_info['start_time'], tz=datetime.timezone.utc)
+            response_time_dt = run_info.get('response_time_dt') or datetime.datetime.now(datetime.timezone.utc)
 
             # Determine operation type
             operation_type = self._OperationType.CHAT if self._OperationType else None
@@ -678,25 +746,30 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
                     _restore_openai_cache_details(mock_response.usage)
                 # Use the unified create_metering_call function from middleware
                 # Signature: create_metering_call(response, operation_type, request_time_dt, usage_metadata, client_instance=None, time_to_first_token=0, is_streamed=False)
-                with recorded_under(run_info['metering_client']):
-                    result = self._create_metering_call(
-                        mock_response,  # response
-                        operation_type,  # operation_type
-                        request_time_dt,  # request_time_dt
-                        run_info['usage_metadata'],  # usage_metadata
-                        None,  # client_instance - LangChain doesn't provide direct client access
-                        0,  # time_to_first_token - Not available from LangChain callbacks
-                        run_info.get('is_streaming', False),  # is_streamed
-                        provider_metadata=provider_metadata,
-                        usage_iterations=usage_data,
-                        iteration_request=run_info['invocation_params'],
-                        stop_reason=run_info.get('stop_reason'),
-                        request_prompts=run_info.get('prompts'),
-                        accumulated_content=run_info.get('reply'),
-                    )
+                result = run_info['call_context'].run_recorded_under(
+                    run_info['metering_client'],
+                    self._create_metering_call,
+                    mock_response,  # response
+                    operation_type,  # operation_type
+                    request_time_dt,  # request_time_dt
+                    run_info['usage_metadata'],  # usage_metadata
+                    None,  # client_instance - LangChain doesn't provide direct client access
+                    0,  # time_to_first_token - Not available from LangChain callbacks
+                    run_info.get('is_streaming', False),  # is_streamed
+                    provider_metadata=provider_metadata,
+                    usage_iterations=usage_data,
+                    iteration_request=run_info['invocation_params'],
+                    stop_reason=run_info.get('stop_reason'),
+                    request_prompts=run_info.get('prompts'),
+                    accumulated_content=run_info.get('reply'),
+                    response_time_dt=response_time_dt,
+                )
 
                 if self.enable_debug_logging:
                     logger.debug(f"Revenium metering call successful: {result}")
+                if result is not None and image_output is not None:
+                    self._queue_image_record(run_info, mock_response.id, image_output,
+                                             request_time_dt, response_time_dt)
                 return result is not None
             logger.warning("OperationType not available - metering call skipped")
 
@@ -706,6 +779,36 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
                 import traceback
                 logger.debug(f"Metering call traceback: {traceback.format_exc()}")
         return False
+
+    def _queue_image_record(self, run_info: Dict[str, Any], chat_transaction_id: str, image_output: ImageOutput,
+                            request_time_dt: Any, response_time_dt: Any) -> None:
+        """Queue the image record that goes with the chat record sent as ``chat_transaction_id``,
+        timed and attributed as that chat record."""
+        chat_payload = {'transaction_id': chat_transaction_id}
+        model = self._record_model_name(run_info)
+        usage_metadata = run_info['usage_metadata']
+
+        def build_record() -> Dict[str, Any]:
+            return image_record_args(
+                **image_call_fields(
+                    image_transaction_id(chat_payload), model, image_output,
+                    request_time_dt.strftime(_RECORD_TIME_FORMAT), response_time_dt.strftime(_RECORD_TIME_FORMAT),
+                    (response_time_dt - request_time_dt).total_seconds() * 1000,
+                ),
+                usage_metadata=usage_metadata,
+                subscriber=extract_subscriber_from_metadata(usage_metadata),
+                middleware_source=_MIDDLEWARE_SOURCE,
+            )
+
+        def send() -> None:
+            if current_client() is None or shutdown_event.is_set():
+                return
+            submit_image_record(submit_ai_event, chat_payload, build_record)
+
+        try:
+            run_info['call_context'].run_recorded_under(run_info['metering_client'], run_async_in_thread, send)
+        except Exception as e:
+            logger.warning("Image metering record for %s was not queued: %s", chat_transaction_id, e)
 
     def _create_mock_response(self, usage_data: Dict[str, Any], run_info: Dict[str, Any]) -> Any:
         """
@@ -816,7 +919,19 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
         return MockResponse(usage_data, model_name, pools_cache)
 
     def _record_model_name(self, run_info: Dict[str, Any]) -> str:
-        return run_info.get('response_model') or self._extract_model_name(run_info['serialized'])
+        return (self._azure_text_model(run_info) or run_info.get('response_model')
+                or self._extract_model_name(run_info['serialized']))
+
+    @staticmethod
+    def _azure_text_model(run_info: Dict[str, Any]) -> Optional[str]:
+        if not run_info.get('text_model'):
+            return None
+        if 'azure_text_model' not in run_info:
+            run_info['azure_text_model'] = azure_text_model_name(
+                run_info['serialized'], run_info['invocation_params'], run_info.get('run_metadata'),
+                getattr(run_info.get('published_metadata'), 'served_model', None),
+            )
+        return run_info['azure_text_model']
 
     def _extract_model_name(self, serialized: Dict[str, Any]) -> str:
         """
@@ -948,6 +1063,7 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
         run_info = self._new_run_info(
             serialized or {}, [], False, {'model': run_metadata.get('ls_model_name')}, run_metadata,
             frozenset(), CallbackMetadata(self.usage_metadata, frozenset(), run_id),
+            capture_prompts=functools.partial(captured_decision_prompts, inputs),
         )
         self._active_runs[run_id] = run_info
 
@@ -961,6 +1077,7 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
         input_tokens = getattr(usage, 'input_tokens', None) or 0
         output_tokens = getattr(usage, 'output_tokens', None) or 0
         run_info['response_model'] = getattr(outputs, 'model', None)
+        run_info['reply'] = decision_reply_text(outputs) if run_info.get('prompts') is not None else None
         self._process_metering_call(
             {'input_tokens': input_tokens, 'output_tokens': output_tokens,
              'total_tokens': input_tokens + output_tokens},

@@ -33,11 +33,13 @@ if TYPE_CHECKING:
 # Import our enhanced dependency checking utilities
 from ._utils import require_langchain_or_raise, is_langchain_available  # noqa: F401
 from ._abandoned_runs import install_abandoned_run_cleanup
+from ._async_text_run_offer import install_async_text_run_offer
 from ._perplexity_cost_capture import install_perplexity_cost_capture
 from ._text_completion_usage import install_text_completion_usage_capture
 
 install_perplexity_cost_capture()
 install_text_completion_usage_capture()
+install_async_text_run_offer()
 install_abandoned_run_cleanup()
 
 logger = logging.getLogger("revenium_middleware.langchain")

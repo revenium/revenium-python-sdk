@@ -706,6 +706,25 @@ class TestTrackingDecoratorsOnGenerators:
         assert [field(p) for p in payloads] == [expected, expected]
 
     @pytest.mark.parametrize("make_decorator,field,expected", TRACKERS)
+    def test_an_async_function_behind_a_sync_third_party_decorator_carries_the_field(
+        self, litellm, payloads, make_decorator, field, expected
+    ):
+        def third_party(func):
+            def wrapper(*args, **kwargs):
+                return func(*args, **kwargs)
+            return wrapper
+
+        @make_decorator()
+        @third_party
+        async def handler():
+            await litellm.acompletion(**_completion_kwargs())
+
+        asyncio.run(handler())
+
+        assert len(payloads) == 1
+        assert field(payloads[0]) == expected
+
+    @pytest.mark.parametrize("make_decorator,field,expected", TRACKERS)
     def test_tracked_generators_stay_generator_functions(self, make_decorator, field, expected):
         @make_decorator()
         def stream():

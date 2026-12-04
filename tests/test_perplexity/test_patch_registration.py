@@ -103,6 +103,8 @@ def test_the_native_client_is_wrapped_when_the_openai_package_is_not_installed()
 
     assert result["native"] is True
     assert result["patched"] == [
+        "perplexity._base_client.AsyncAPIClient.request",
+        "perplexity._base_client.SyncAPIClient.request",
         "perplexity.resources.async_.chat.completions.AsyncCompletionsResource.create",
         "perplexity.resources.async_.chat.completions.CompletionsResource.create",
         "perplexity.resources.browser.sessions.AsyncSessionsResource.create",
@@ -118,3 +120,32 @@ def test_the_native_client_is_wrapped_when_the_openai_package_is_not_installed()
         "perplexity.resources.search.AsyncSearchResource.create",
         "perplexity.resources.search.SearchResource.create",
     ]
+
+
+def test_the_openai_integration_loads_and_keeps_its_own_wraps_when_wrapping_the_native_client_fails():
+    script = textwrap.dedent("""
+        import json, sys
+        import wrapt
+
+        real_wrap = wrapt.wrap_function_wrapper
+
+        def failing_for_the_native_client(module, name, wrapper):
+            if module == "perplexity._base_client":
+                raise RuntimeError("native wrap failed")
+            return real_wrap(module, name, wrapper)
+
+        wrapt.wrap_function_wrapper = failing_for_the_native_client
+        import revenium_middleware.openai
+        from revenium_middleware._core.patch_registry import _patched
+        print(json.dumps({"loaded": "revenium_middleware.openai.middleware" in sys.modules,
+                          "patched": sorted(_patched)}))
+    """)
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+                               env={"REVENIUM_METERING_API_KEY": "hak_test_native_wrap_fails", "PATH": ""})
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert result["loaded"] is True
+    assert "openai._base_client.SyncAPIClient.request" in result["patched"]
+    assert "openai._base_client.AsyncAPIClient.request" in result["patched"]
+    assert [key for key in result["patched"] if "perplexity._base_client" in key] == []
