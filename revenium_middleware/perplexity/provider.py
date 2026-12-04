@@ -23,11 +23,10 @@ def detect_provider(client: Optional[Any] = None, base_url: Optional[str] = None
 
     Detection priority:
     1. Base URL substring matching ("perplexity.ai")
-    2. Client base_url attribute
-    3. Default to PERPLEXITY (since this is Perplexity middleware)
+    2. Default to PERPLEXITY (since this is Perplexity middleware)
 
     Args:
-        client: OpenAI client instance
+        client: Not read. Kept so the signature matches the OpenAI integration's ``detect_provider``.
         base_url: Base URL for API calls
 
     Returns:
@@ -40,13 +39,7 @@ def detect_provider(client: Optional[Any] = None, base_url: Optional[str] = None
         logger.debug(f"Perplexity provider detected via base_url: {base_url}")
         return Provider.PERPLEXITY
 
-    # 2. Check for client base_url if not provided directly
-    if client and hasattr(client, 'base_url') and client.base_url:
-        if "perplexity" in str(client.base_url).lower():
-            logger.debug(f"Perplexity provider detected via client.base_url: {client.base_url}")
-            return Provider.PERPLEXITY
-
-    # 3. Default to Perplexity (this is Perplexity middleware)
+    # 2. Default to Perplexity (this is Perplexity middleware)
     logger.debug("Defaulting to Perplexity provider")
     return Provider.PERPLEXITY
 

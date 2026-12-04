@@ -1,5 +1,6 @@
 """Shared outcome transport (BACK-777 Phase 2): key validation, team-id chain, typed 409."""
 import json
+import logging
 import os
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from revenium_middleware._core.exceptions import (
     OutcomeNotReportedError,
     OutcomeReportingError,
 )
+from revenium_middleware._core import outcomes
 from revenium_middleware._core.outcomes import (
     amend_outcome_request,
     append_outcome_metrics_request,
@@ -24,10 +26,23 @@ from revenium_middleware._core.outcomes import (
 )
 
 BASE = "https://api.revenium.example"
+OUTCOMES_LOGGER = "revenium_middleware._core.outcomes"
+TWO_TEAMS = {"_embedded": {"teamResourceList": [{"id": "team-A"}, {"id": "team-B"}]}}
 
 
 def _client(handler):
     return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _two_team_client():
+    return _client(lambda req: httpx.Response(200, json=TWO_TEAMS))
+
+
+def _team_warnings(caplog):
+    return [
+        record.getMessage() for record in caplog.records
+        if record.levelno == logging.WARNING and "REVENIUM_TEAM_ID" in record.getMessage()
+    ]
 
 
 class TestValidateOutcomeKey:
@@ -67,6 +82,43 @@ class TestResolveTeamId:
 
         with patch.dict(os.environ, {}, clear=True):
             assert resolve_team_id("", "rev_sk_TENANT_a", _client(handler), BASE) == "team-42"
+
+    def test_an_account_with_one_team_logs_no_team_warning(self, caplog):
+        def handler(req):
+            return httpx.Response(200, json={"_embedded": {"teamResourceList": [{"id": "team-42"}]}})
+
+        with patch.dict(os.environ, {}, clear=True), caplog.at_level(logging.WARNING, logger=OUTCOMES_LOGGER):
+            resolve_team_id("", "rev_sk_TENANT_a", _client(handler), BASE)
+        assert _team_warnings(caplog) == []
+
+    def test_an_account_with_two_teams_warns_and_keeps_the_first_team(self, caplog):
+        with patch.dict(os.environ, {}, clear=True), caplog.at_level(logging.WARNING, logger=OUTCOMES_LOGGER):
+            team = resolve_team_id("", "rev_sk_TENANT_a", _two_team_client(), BASE)
+        assert team == "team-A"
+        warnings = _team_warnings(caplog)
+        assert len(warnings) == 1
+        assert "first team" in warnings[0]
+        assert "team-A" not in warnings[0] and "team-B" not in warnings[0]
+
+    def test_the_two_team_warning_is_logged_once_per_address(self, caplog):
+        client = _two_team_client()
+        with patch.dict(os.environ, {}, clear=True), caplog.at_level(logging.WARNING, logger=OUTCOMES_LOGGER):
+            resolve_team_id("", "rev_sk_TENANT_a", client, BASE)
+            resolve_team_id("", "rev_sk_TENANT_a", client, BASE)
+            resolve_team_id("", "rev_sk_TENANT_a", client, "https://other.revenium.example")
+        assert len(_team_warnings(caplog)) == 2
+
+    def test_a_forked_child_gets_a_free_warning_lock(self):
+        held = outcomes._accounts_warned_lock
+        held.acquire()
+        try:
+            outcomes._reset_warning_lock_in_forked_child()
+            assert outcomes._accounts_warned_lock is not held
+            assert outcomes._accounts_warned_lock.acquire(blocking=False)
+            outcomes._accounts_warned_lock.release()
+        finally:
+            held.release()
+            outcomes._accounts_warned_lock = held
 
     def test_returns_empty_on_malformed_key(self):
         client = _client(lambda req: httpx.Response(500))

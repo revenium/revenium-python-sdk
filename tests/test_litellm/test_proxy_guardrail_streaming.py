@@ -271,6 +271,31 @@ class TestStreamedCallIsMeteredOnce:
         assert submitted_args(submit)["is_streamed"] is False
 
     @pytest.mark.asyncio
+    async def test_a_streamed_chat_call_whose_hidden_params_carry_no_optional_params_is_flagged_as_streamed(
+        self, registered, submit
+    ):
+        data = guardrail_data(hidden_params={"optional_params": {}})
+        data["stream"] = True
+        await run_deferred_stream(
+            captured_data=data,
+            assembled_response=GuardrailResponse(usage=AssembledUsage()),
+        )
+        assert submitted_args(submit)["is_streamed"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_chat_call_whose_body_says_stream_false_and_hidden_params_carry_no_optional_params_is_not_flagged(
+        self, guardrail, submit
+    ):
+        data = guardrail_data(hidden_params={"optional_params": {}})
+        data["stream"] = False
+        await guardrail.async_post_call_success_hook(
+            data=data,
+            user_api_key_dict=make_key_dict(),
+            response=GuardrailResponse(usage=AssembledUsage()),
+        )
+        assert submitted_args(submit)["is_streamed"] is False
+
+    @pytest.mark.asyncio
     async def test_a_failing_stream_does_not_break_the_vendor_pipeline(
         self, registered, submit
     ):

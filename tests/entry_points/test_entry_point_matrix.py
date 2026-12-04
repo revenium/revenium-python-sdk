@@ -30,7 +30,9 @@ from entry_points.instrumented import (
     DEFAULT_ENVIRONMENT,
     ENVIRONMENTS,
     MATRIX_ENV_VARIABLE,
+    VERIFY_VERSION_VARIABLE,
     import_all_middleware,
+    metered_after_verified_release,
     selected_environment_name,
 )
 
@@ -44,7 +46,6 @@ EXECUTABLE_STATUSES = ("metered", "gap")
 EXECUTABLE_ROWS = [row for row in ROWS if row["status"] in EXECUTABLE_STATUSES]
 ENVIRONMENT = selected_environment_name()
 TICKET_KEY = re.compile(r"^BACK-\d+$")
-VERIFY_VERSION_VARIABLE = "REVENIUM_VERIFY_VERSION"
 SUBPROCESS_TIMEOUT_SECONDS = 300
 STUB_METERING_ENV = {
     "REVENIUM_METERING_API_KEY": "hak_stub_entry_point_matrix",
@@ -204,11 +205,6 @@ def _execute_in_process(row, recording_client):
     return None, calls.recorded_payloads(recording_client)
 
 
-def _metered_after_verified_release(row):
-    verified = os.environ.get(VERIFY_VERSION_VARIABLE)
-    return bool(verified and row.get("since")) and Version(row["since"]) > Version(verified)
-
-
 def _param(row):
     marks = []
     environment = _environment_of(row)
@@ -218,7 +214,7 @@ def _param(row):
     elif row["status"] == "gap":
         marks.append(pytest.mark.xfail(strict=True, raises=OracleMismatch,
                                        reason=f"{row['ticket']}: {row['reason']}"))
-    elif _metered_after_verified_release(row):
+    elif metered_after_verified_release(row):
         marks.append(pytest.mark.xfail(strict=True, raises=OracleMismatch, reason=(
             f"metered since {row['since']}; {os.environ[VERIFY_VERSION_VARIABLE]} predates it, "
             "so it must still miss the oracle, and a crash stays red")))
@@ -245,7 +241,7 @@ def test_entry_point_emits_one_payload(row, mock_revenium_client, request):
 CLOCK_TOLERANCE_MS = 100
 QUEUE_WAIT_SECONDS = 0.5
 LATENCY_ROWS = [row for row in ROWS_IN_THIS_ENVIRONMENT
-                if row["status"] == "metered" and not row.get("isolate") and not _metered_after_verified_release(row)]
+                if row["status"] == "metered" and not row.get("isolate") and not metered_after_verified_release(row)]
 _row_of_event = contextvars.ContextVar("row_of_event", default=None)
 
 

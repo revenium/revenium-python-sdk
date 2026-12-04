@@ -226,9 +226,9 @@ class AICreateCompletionParams(TypedDict, total=False):
     for the entire organization broken down by subscriber.
     """
 
-    # Deprecated in favor of organization_name and not in the published spec,
-    # but _core/fields.py still resolves it from usage_metadata on live
-    # traffic; removal pending confirmation from the metering API owners.
+    # Deprecated in favor of organization_name. SDK-side input only: resources/ai.py sends it
+    # as organizationName when organization_name is not given, never under this name.
+    # Kept: agentic_outcomes.py maps an organizationId payload key through this declaration.
     organization_id: Annotated[str, PropertyInfo(alias="organizationId")]
     """
     DEPRECATED: Use organization_name instead. This field will be removed in a future version.
@@ -255,9 +255,9 @@ class AICreateCompletionParams(TypedDict, total=False):
     a NAME (e.g., "chatbot", "email-assistant", "code-analyzer"), not an ID.
     """
 
-    # Deprecated in favor of product_name and not in the published spec, but
-    # _core/fields.py still resolves it from usage_metadata on live traffic;
-    # removal pending confirmation from the metering API owners.
+    # Deprecated in favor of product_name. SDK-side input only: resources/ai.py sends it
+    # as productName when product_name is not given, never under this name.
+    # Kept: agentic_outcomes.py maps a productId payload key through this declaration.
     product_id: Annotated[str, PropertyInfo(alias="productId")]
     """
     DEPRECATED: Use product_name instead. This field will be removed in a future version.

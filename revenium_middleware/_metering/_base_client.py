@@ -757,10 +757,13 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
             log.debug("Retrying due to status code %i", response.status_code)
             return True
 
-        # Retry on lock timeouts.
+        # Revenium's idempotency_key_mismatch 409 has no Retry-After and is permanent; its in-progress 409 carries one.
         if response.status_code == 409:
-            log.debug("Retrying due to status code %i", response.status_code)
-            return True
+            if response.headers.get("retry-after"):
+                log.debug("Retrying a 409 the server asked to retry after a delay")
+                return True
+            log.debug("Not retrying a 409 without Retry-After")
+            return False
 
         # Retry on rate limits.
         if response.status_code == 429:

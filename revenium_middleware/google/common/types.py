@@ -10,6 +10,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Any, Optional
 
+from revenium_middleware._core.google_finish_reasons import (
+    GOOGLE_FINISH_REASONS,
+    PROMPT_BLOCKED_STOP_REASON,
+    names_a_prompt_block,
+)
+
 
 class OperationType(str, Enum):
     """Operation types for AI API calls."""
@@ -178,29 +184,24 @@ class TokenCounts:
         return self.total_tokens > 0 or self.input_tokens > 0 or self.output_tokens > 0
 
 
-# Stop reason mappings for different SDKs
-# Valid Revenium stop reasons: "END", "END_SEQUENCE", "TIMEOUT", "TOKEN_LIMIT", "ERROR"
-GOOGLE_AI_STOP_REASONS = {
-    "STOP": "END",
-    "MAX_TOKENS": "TOKEN_LIMIT",
-    "SAFETY": "ERROR",
-    "RECITATION": "ERROR",
-    "OTHER": "END",  # Default to END for unknown reasons
-    None: "END",
-}
+GOOGLE_AI_STOP_REASONS = dict(GOOGLE_FINISH_REASONS)
 
-VERTEX_AI_STOP_REASONS = {
-    "STOP": "END",
-    "MAX_TOKENS": "TOKEN_LIMIT",
-    "SAFETY": "ERROR",
-    "RECITATION": "ERROR",
-    "BLOCKLIST": "ERROR",
-    "PROHIBITED_CONTENT": "ERROR",
-    "SPII": "ERROR",
-    "MALFORMED_FUNCTION_CALL": "ERROR",
-    "MODEL_ARMOR": "ERROR",
-    "FINISH_REASON_UNSPECIFIED": "END",  # Default to END for unknown reasons
-    None: "END",
+VERTEX_AI_STOP_REASONS = dict(GOOGLE_FINISH_REASONS)
+
+# Candidate.FinishReason numbers in Google's aiplatform v1 and v1beta1 protos.
+# An older google-cloud-aiplatform hands a number it does not list over bare.
+VERTEX_AI_WIRE_FINISH_REASONS = {
+    0: "FINISH_REASON_UNSPECIFIED",
+    1: "STOP",
+    2: "MAX_TOKENS",
+    3: "SAFETY",
+    4: "RECITATION",
+    5: "OTHER",
+    6: "BLOCKLIST",
+    7: "PROHIBITED_CONTENT",
+    8: "SPII",
+    9: "MALFORMED_FUNCTION_CALL",
+    10: "MODEL_ARMOR",
 }
 
 
@@ -212,3 +213,20 @@ def normalize_stop_reason(finish_reason: Optional[str], sdk_type: Provider) -> s
         return VERTEX_AI_STOP_REASONS.get(finish_reason, "END")
     else:
         return "END"
+
+
+def vertex_finish_reason_name(finish_reason: Any) -> Optional[str]:
+    """Google's name for a vertexai finish reason: an enum, a name, or a bare wire number."""
+    name = getattr(finish_reason, "name", None)
+    if isinstance(name, str):
+        return name
+    if finish_reason is None or isinstance(finish_reason, str):
+        return finish_reason
+    return VERTEX_AI_WIRE_FINISH_REASONS.get(finish_reason, str(finish_reason))
+
+
+def answer_stop_reason(finish_reason: Optional[str], prompt_feedback: Any, sdk_type: Provider) -> str:
+    """The stop reason of a Gemini answer, or of a prompt Google refused before answering."""
+    if finish_reason is None and names_a_prompt_block(getattr(prompt_feedback, "block_reason", None)):
+        return PROMPT_BLOCKED_STOP_REASON
+    return normalize_stop_reason(finish_reason, sdk_type)

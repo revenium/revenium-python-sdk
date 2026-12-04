@@ -5,9 +5,9 @@ breaks its rule, and the SDK never resends a 400, so the call's tokens and cost
 are lost. Each value that breaks its rule is left off the record with a WARNING
 instead; the rules mirror the metering API's own checks.
 
-Revenium also answers 201 for a record whose text tag is longer than its
-column, then never stores it. Each such tag is cut to the stored length with a
-WARNING.
+Revenium also answers 201 for a record whose text tag or model name is longer
+than its column, then never stores it. Each such value is cut to the stored
+length with a WARNING. The model name is cut, never removed.
 """
 
 import logging
@@ -37,7 +37,7 @@ _MAX_PROMPT_LENGTH = 2147483647
 # Stored as numeric(5,2): 999.995 rounds up to 1000.00, which overflows the column.
 _QUALITY_SCORE_LIMIT = 999.995
 _PRICING_TIERS = ("STANDARD", "BATCH")
-STORED_LENGTHS = {
+_OPTIONAL_TAG_LENGTHS = {
     "transaction_name": 255,
     "task_type": 255,
     "agent": 255,
@@ -52,6 +52,8 @@ STORED_LENGTHS = {
     # 255-character column, so 31 characters of the name's room are taken.
     "product_name": 224,
 }
+_REQUIRED_FIELD_LENGTHS = {"model": 255}
+STORED_LENGTHS = {**_OPTIONAL_TAG_LENGTHS, **_REQUIRED_FIELD_LENGTHS}
 _SUBSCRIBER_STORED_LENGTHS = {"id": 255, "email": 255}
 _DROPPED_MESSAGE = "Usage field %s%s left off the record: it %s. The call is still recorded."
 _CUT_MESSAGE = "Usage field %s%s is %d characters; Revenium stores %d, so it was shortened."
@@ -125,7 +127,7 @@ def _scalar(value: Any) -> Any:
 
 _SHARED_RULES: Dict[str, Callable[[Any], Any]] = {
     "pricing_tier": _pricing_tier,
-    **{field: _scalar for field in STORED_LENGTHS},
+    **{field: _scalar for field in _OPTIONAL_TAG_LENGTHS},
 }
 # Audio sends its own ``speed``, the text-to-speech rate as a number, so the
 # completion-only rules never apply to another operation.
@@ -220,8 +222,9 @@ def guard_wire_fields(args: Mapping[str, Any], operation: str) -> Dict[str, Any]
 
     Each optional value that breaks its metering API rule is removed, with one
     WARNING naming the field and the rule (never the value). A lower-case
-    pricing tier is sent upper-case. A text tag longer than Revenium stores is
-    then cut to that length, with one WARNING naming the field and the lengths.
+    pricing tier is sent upper-case. A text tag or model name longer than Revenium
+    stores is then cut to that length, with one WARNING naming the field and the
+    lengths. The model name is never removed.
     Absent fields and None values are left as they are, and neither ``args``
     nor its nested subscriber is ever changed.
     """

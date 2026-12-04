@@ -9,8 +9,17 @@ import importlib
 import os
 from typing import NamedTuple, Tuple
 
+from packaging.version import Version
+
 MATRIX_ENV_VARIABLE = "REVENIUM_MATRIX_ENV"
 DEFAULT_ENVIRONMENT = "default"
+VERIFY_VERSION_VARIABLE = "REVENIUM_VERIFY_VERSION"
+
+
+def metered_after_verified_release(row):
+    """Whether ``row`` is first metered by a release later than the one under verification."""
+    verified = os.environ.get(VERIFY_VERSION_VARIABLE)
+    return bool(verified and row.get("since")) and Version(row["since"]) > Version(verified)
 
 
 class Environment(NamedTuple):

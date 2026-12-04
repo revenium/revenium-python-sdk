@@ -448,11 +448,17 @@ def test_azure_speech_deployment_resolves_to_the_audio_model(fake, mock_revenium
     assert_audio_record(one_record(mock_revenium_client), "gpt-4o-mini-tts", "tts", provider="Azure")
 
 
+def test_azure_unrecognised_audio_deployment_is_sent_as_named(fake, mock_revenium_client, clean_azure_model_cache):
+    azure_client().audio.transcriptions.create(model="acme-prod-audio", file=AUDIO_FILE)
+
+    assert_audio_record(one_record(mock_revenium_client), "acme-prod-audio", "transcription", provider="Azure")
+
+
 def test_azure_chat_deployment_still_resolves_to_the_chat_model(clean_azure_model_cache):
     from revenium_middleware.openai.azure_model_resolver import resolve_azure_model_name
 
-    assert resolve_azure_model_name("prod-gpt-4o-mini", None, {}) == "gpt-4o-mini"
-    assert resolve_azure_model_name("prod-gpt-4o", None, {}) == "gpt-4o"
+    assert resolve_azure_model_name("prod-gpt-4o-mini") == "gpt-4o-mini"
+    assert resolve_azure_model_name("prod-gpt-4o") == "gpt-4o"
 
 
 JOB_FIELDS = {"agenticJobId": "job-stream-1", "agenticJobName": "Stream Job"}

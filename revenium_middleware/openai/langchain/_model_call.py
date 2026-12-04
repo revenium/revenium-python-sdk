@@ -1,13 +1,22 @@
 """What the LangChain callback reads about a model call: the provider labels
 for the model class, and the facts LangChain kept on the result (provider
 response ids, the served model, whether it was streamed)."""
+import logging
 import re
-from typing import Any, Dict, FrozenSet, List, Optional
+import threading
+from typing import Any, Dict, FrozenSet, List, Optional, Set
 
+from revenium_middleware._core.bedrock_arns import bedrock_transport_flag_set, is_application_profile_arn, is_routed_arn
 from revenium_middleware._core.cache_tokens import names_claude_model
 from revenium_middleware._core.call_ownership import ANTHROPIC, BEDROCK, GOOGLE, LITELLM, OLLAMA, OPENAI, PERPLEXITY
+from revenium_middleware._core.google_finish_reasons import (
+    LOWER_CASE_GOOGLE_STOP_REASONS, PROMPT_BLOCKED_STOP_REASON, names_a_prompt_block,
+)
 from revenium_middleware._core.package_versions import installed_version, release_of
 from revenium_middleware._core.patch_registry import is_patched
+from revenium_middleware.openai.azure_model_resolver import recognised_azure_model_name
+
+logger = logging.getLogger("revenium_middleware.langchain")
 
 AMAZON_BEDROCK = "amazon_bedrock"
 
@@ -244,6 +253,60 @@ def _bedrock_transport_checks(invocation_params: Dict[str, Any]) -> bool:
     return bedrock_transport.is_transport_enabled() and bedrock_transport.intercepts_model(str(model_id))
 
 
+def bedrock_transport_held_arn(serialized: Dict[str, Any], invocation_params: Optional[Dict[str, Any]],
+                               metadata: Optional[Dict[str, Any]], model_name: str, response: Any) -> Optional[str]:
+    """The application inference profile or Provisioned Throughput ARN under
+    which the callback hands its record of a Bedrock call to the transport's
+    held records, which send it once the transport's lookup settles the model
+    the ARN runs, or None to record the call now. A ``ChatBedrockConverse``
+    call by a profile names the profile's base model, not the ARN, so its ARN
+    is read from the result."""
+    if _provider_key(serialized or {}, invocation_params or {}, metadata or {}) != AMAZON_BEDROCK:
+        return None
+    try:
+        if not (is_patched(_BEDROCK_TRANSPORT_WRAP) and bedrock_transport_flag_set()):
+            _warn_once_when_recorded_under_a_routed_arn(model_name)
+            return None
+        return _routed_arn_of_call(model_name, response)
+    except Exception as exc:  # noqa: BLE001 - never break the caller's call
+        logger.debug("Bedrock routed ARN check failed: %s", type(exc).__name__)
+        return None
+
+
+def _routed_arn_of_call(model_name: str, response: Any) -> Optional[str]:
+    if is_routed_arn(model_name):
+        return model_name
+    profile_arn = _converse_inference_profile(response)
+    return profile_arn if is_application_profile_arn(profile_arn) else None
+
+
+_transport_off_warned = threading.Event()
+_transport_off_warning_lock = threading.Lock()
+
+
+def _warn_once_when_recorded_under_a_routed_arn(model_name: str) -> None:
+    if not is_routed_arn(model_name):
+        return
+    with _transport_off_warning_lock:
+        if _transport_off_warned.is_set():
+            return
+        _transport_off_warned.set()
+    logger.warning("A LangChain Bedrock call by an application inference profile or Provisioned Throughput ARN "
+                   "is recorded under the ARN at zero cost, because the Bedrock transport is off. To record it "
+                   "under the Claude model it runs, set REVENIUM_BEDROCK_TRANSPORT=1 and import "
+                   "revenium_middleware.anthropic. Logged once.")
+
+
+def _converse_inference_profile(response: Any) -> Optional[str]:
+    if response_model_provider(response) != _CONVERSE_MODEL_PROVIDER:
+        return None
+    for message in _generation_messages(response):
+        profile_arn = _response_metadata_of(message).get('inference_profile_id')
+        if profile_arn:
+            return str(profile_arn)
+    return None
+
+
 def _cap_checking_wraps(key: Optional[str], metadata: Dict[str, Any], text_model: bool):
     if text_model or metadata.get('ls_model_type') == _TEXT_MODEL_TYPE:
         return _TEXT_MODEL_CAP_CHECKING_WRAPS.get(key, ())
@@ -317,6 +380,47 @@ def response_model_name(response: Any) -> Optional[str]:
     return None
 
 
+def azure_text_model_name(serialized: Dict[str, Any], invocation_params: Dict[str, Any],
+                          metadata: Optional[Dict[str, Any]], served_model: Optional[str]) -> Optional[str]:
+    """The model to record for an Azure text-completion run: the model Azure
+    served, else the model the caller set, else the deployment, named as the
+    direct Azure wrap names it for pricing; None for a run of any other
+    provider, or when none of them is known."""
+    invocation_params = invocation_params or {}
+    if _provider_key(serialized or {}, invocation_params, metadata or {}) != "azure":
+        return None
+    model = served_model or _caller_set_text_model(serialized) or invocation_params.get('deployment_name')
+    return _azure_text_record_name(model) if model else None
+
+
+_unrecognised_azure_text_names: Set[str] = set()
+_unrecognised_azure_text_names_lock = threading.Lock()
+
+
+def _azure_text_record_name(model: str) -> str:
+    recognised = recognised_azure_model_name(model)
+    if recognised:
+        return recognised
+    with _unrecognised_azure_text_names_lock:
+        first_sighting = model not in _unrecognised_azure_text_names
+        _unrecognised_azure_text_names.add(model)
+    if first_sighting:
+        logger.warning("Azure text-completion model '%s' is not a model name Revenium recognises, so it is "
+                       "recorded as it is and its cost may show as zero or unknown. Logged once per name.", model)
+    return model
+
+
+# LangChain's OpenAI and AzureOpenAI text classes serialize this default model
+# name whether or not the caller set it, so it never shows the caller chose it.
+_LANGCHAIN_DEFAULT_TEXT_MODEL = "gpt-3.5-turbo-instruct"
+
+
+def _caller_set_text_model(serialized: Dict[str, Any]) -> Optional[str]:
+    built_with = (serialized or {}).get('kwargs') or {}
+    model = built_with.get('model_name') or built_with.get('model')
+    return str(model) if model and model != _LANGCHAIN_DEFAULT_TEXT_MODEL else None
+
+
 def response_model_provider(response: Any) -> Optional[str]:
     """The ``model_provider`` LangChain marked the result's messages with
     (``bedrock_converse``, ``bedrock``, ``anthropic``), or None when unmarked."""
@@ -330,8 +434,9 @@ def response_model_provider(response: Any) -> Optional[str]:
 # Where LangChain classes report why the answer ended: Anthropic, Vertex
 # Claude and ChatBedrock use stop_reason, ChatBedrockConverse stopReason,
 # Gemini, Cohere and Hugging Face finish_reason, Ollama done_reason. Values
-# copy the Anthropic, Bedrock, Google and OpenAI wraps' maps, which cannot be
+# copy the Anthropic, Bedrock and OpenAI wraps' maps, which cannot be
 # imported from here because importing those packages installs their patches.
+# The Google values are shared with the Google wrap through _core.
 _STOP_REASON_KEYS = ("stop_reason", "stopReason", "finish_reason", "done_reason")
 _STOP_REASONS = {
     "max_tokens": "TOKEN_LIMIT",
@@ -353,6 +458,7 @@ _STOP_REASONS = {
     "recitation": "ERROR",
     "error": "ERROR",
     "timeout": "TIMEOUT",
+    **LOWER_CASE_GOOGLE_STOP_REASONS,
 }
 
 
@@ -364,9 +470,15 @@ def _reported_stop_reason(source: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _reports_a_blocked_prompt(source: Dict[str, Any]) -> bool:
+    prompt_feedback = source.get("prompt_feedback")
+    return isinstance(prompt_feedback, dict) and names_a_prompt_block(prompt_feedback.get("block_reason"))
+
+
 def response_stop_reason(response: Any) -> Optional[str]:
     """The Revenium stop reason for the reason the provider gave for ending
-    the answer, or None when it gave none this table knows."""
+    the answer, or for Gemini refusing the prompt before any answer, or None
+    when it gave none this table knows."""
     sources = [_response_metadata_of(message) for message in _generation_messages(response)]
     for generation_group in getattr(response, 'generations', None) or []:
         candidates = generation_group if isinstance(generation_group, (list, tuple)) else [generation_group]
@@ -378,6 +490,8 @@ def response_stop_reason(response: Any) -> Optional[str]:
         reported = _reported_stop_reason(source) if isinstance(source, dict) else None
         if reported:
             return _STOP_REASONS.get(reported.lower())
+    if any(isinstance(source, dict) and _reports_a_blocked_prompt(source) for source in sources):
+        return PROMPT_BLOCKED_STOP_REASON
     return None
 
 

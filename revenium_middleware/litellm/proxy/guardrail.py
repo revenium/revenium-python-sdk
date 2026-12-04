@@ -97,6 +97,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from fastapi import HTTPException
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -104,24 +105,34 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.guardrails import GuardrailEventHooks
 
 from revenium_middleware._core import get_client, run_async_in_thread, submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.cache_tokens import (
     billable_input_tokens,
     cache_creation_inside_litellm_prompt,
-    extract_cache_creation_ttl_counts,
     extract_cache_tokens,
     get_usage_field,
+    serving_provider,
     total_priced_tokens,
-    upstream_provider,
     without_openai_cache_writes,
 )
 from revenium_middleware._core.config import is_shared_call_id_enabled, shared_call_id_setting
-from revenium_middleware._core.enforcement import check_enforcement, normalize_email
+from revenium_middleware._core.enforcement import JOB_TYPE_NOT_KNOWN, check_enforcement, normalize_email
 from revenium_middleware._core.exceptions import BudgetExceededError
 from revenium_middleware._core.failed_calls import is_spending_cap_refusal
 from revenium_middleware._core.fields import merge_extra_body
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
+from revenium_middleware._core.perplexity_cost import served_perplexity_cost_fields
+from revenium_middleware._core.usage_iterations import submit_iteration_records
 
 from .._failed_calls import proxy_failure_record_fields
+from .._gemini_images import (
+    ImageOutput,
+    gateway_image_record,
+    gemini_image_output,
+    response_image_count,
+    submit_image_record,
+    without_image_tokens,
+)
 from ._health_check import is_litellm_health_check, note_health_check_skipped
 from ._metering_owner import LITELLM_PROVIDER, register_metering_guardrail
 from .middleware import (
@@ -132,16 +143,20 @@ from .middleware import (
     _extract_product_name,
     SUBSCRIBER_EMAIL_HEADER,
     SUBSCRIBER_ID_HEADER,
+    call_streamed,
     extract_request_headers,
     format_utc_timestamp,
     header_then_metadata,
     log_organization_pin_setting,
+    main_record_usage,
+    pass_request,
     pinned_key_team,
     present_or_none,
     recorded_key_field,
     read_shared_call_id,
     record_shared_call_id,
     resolve_transaction_id,
+    stream_requested,
     trace_fields_from_headers,
 )
 
@@ -251,6 +266,14 @@ _STREAMED_CALL_TYPES_METERED_FROM_THE_LOGGING_EVENT = frozenset(
 _STREAMED_CALL_TYPES_METERED_HERE = frozenset(
     {"acompletion"} | _STREAMED_CALL_TYPES_METERED_FROM_THE_LOGGING_EVENT
 )
+
+# A guardrail that is not the metering owner leaves a Responses stream to the
+# client wrapper, which records the ones LiteLLM bridges through
+# ``litellm.acompletion``. ``meters_request`` reads this set for every stream.
+# The logging event reads it for a Responses stream only
+# (``_meters_logged_request``), so taking another call type out of it also
+# needs the gate in ``async_log_success_event`` widened to that call type.
+_STREAMED_CALL_TYPES_A_NON_OWNER_METERS = _STREAMED_CALL_TYPES_METERED_HERE - {_RESPONSES_CALL_TYPE}
 
 # How many recently metered calls the duplicate guard remembers. Each entry is
 # one short id, so this costs a few hundred kilobytes and covers far more calls
@@ -392,15 +415,7 @@ def _model_host(upstream_sources):
     Read only from the LiteLLM-populated ``upstream_sources``, never the
     caller's body. Omitted rather than sent as null when unknown.
     """
-    # Every source is asked for a named provider before the Anthropic-route
-    # shortcut applies: on the streamed /v1/messages path the first source
-    # carries only the call type, and a Claude model LiteLLM served from
-    # Bedrock or Vertex must not be called ``anthropic``.
-    naming_a_provider = [
-        source for source in upstream_sources
-        if _as_mapping(source).get("custom_llm_provider")
-    ]
-    host = upstream_provider(*naming_a_provider) or upstream_provider(*upstream_sources)
+    host = serving_provider(*upstream_sources)
     host = _MODEL_HOST_NAMES.get(host, host)
     if (
         isinstance(host, str)
@@ -411,13 +426,24 @@ def _model_host(upstream_sources):
     return {}
 
 
-def _token_counts(usage, cache_read_tokens, cache_creation_tokens, upstream_sources):
+def _reported_totals(usage):
+    """The gross prompt (input plus both cache buckets) and completion counts a usage reports, in either spelling."""
+    prompt = get_usage_field(usage, "prompt_tokens", 0) or 0
+    if not prompt:
+        cache_read_tokens, cache_creation_tokens = extract_cache_tokens(usage)
+        prompt = (get_usage_field(usage, "input_tokens", 0) or 0) + cache_read_tokens + cache_creation_tokens
+    completion = get_usage_field(usage, "completion_tokens", 0) or get_usage_field(usage, "output_tokens", 0) or 0
+    return prompt, completion
+
+
+def _token_counts(usage, main_usage, upstream_sources):
     """Return ``(input, completion, total)`` for a usage object of any shape.
 
-    ``input`` is what Revenium prices at the model's input rate; the cache
-    counts are handed in rather than re-read, because the payload builder has
-    already extracted them for the fields they are reported in, and the two
-    must be the same numbers. ``upstream_sources`` are the LiteLLM surfaces
+    ``input`` is what Revenium prices at the model's input rate. The counts
+    come from ``main_usage`` (see ``main_record_usage``) rather than being
+    re-read, because the payload builder reports the same cache counts in
+    their own fields, and because any advisor or compaction pass is already
+    taken out of them there. ``upstream_sources`` are the LiteLLM surfaces
     that decide whether this upstream's prompt count contains them, and how
     much of the write -- see ``billable_input_tokens`` for what each wrong
     answer costs.
@@ -434,21 +460,23 @@ def _token_counts(usage, cache_read_tokens, cache_creation_tokens, upstream_sour
     looked healthy. Anthropic reports cache tokens *beside* ``input_tokens``,
     so that count is already the input-rate one whatever the caller answered --
     exactly what the direct Anthropic integration meters for the same call.
+    That spelling's gross prompt (see ``_reported_totals``) is input plus both
+    cache buckets, so taking the buckets back out leaves the input count.
     """
-    prompt = get_usage_field(usage, "prompt_tokens", 0) or 0
-    if prompt:
+    cache_read_tokens, cache_creation_tokens = main_usage.cache_read_tokens, main_usage.cache_creation_tokens
+    if get_usage_field(usage, "prompt_tokens", 0):
         input_tokens = billable_input_tokens(
-            without_openai_cache_writes(prompt, usage),
+            without_openai_cache_writes(main_usage.prompt_tokens, usage),
             cache_read_tokens,
             cache_creation_inside_litellm_prompt(cache_creation_tokens, *upstream_sources),
             prompt_tokens_fold_cache(*upstream_sources),
         )
     else:
-        input_tokens = without_openai_cache_writes(get_usage_field(usage, "input_tokens", 0) or 0, usage)
-    completion = get_usage_field(usage, "completion_tokens", 0) or 0
-    total = get_usage_field(usage, "total_tokens", 0) or 0
-    if not completion:
-        completion = get_usage_field(usage, "output_tokens", 0) or 0
+        input_tokens = without_openai_cache_writes(
+            max(main_usage.prompt_tokens - cache_read_tokens - cache_creation_tokens, 0), usage
+        )
+    completion = main_usage.completion_tokens
+    total = main_usage.total_tokens(input_tokens, get_usage_field(usage, "total_tokens", 0) or 0)
     return input_tokens, completion, total or total_priced_tokens(
         input_tokens, completion, cache_read_tokens, cache_creation_tokens
     )
@@ -539,6 +567,18 @@ def _meter_key(container):
     return None
 
 
+def _log_undecided_ownership(error):
+    # Broad callers on purpose: this runs inside the caller's LiteLLM call, where
+    # anything raised would fail it, and the vendor method consulted changes
+    # between releases. Answering False keeps the call metered.
+    logger.debug(
+        "ReveniumGuardrail: could not tell whether this call is metered "
+        "here (%s: %s) -- leaving it to the client wrapper",
+        type(error).__name__,
+        error,
+    )
+
+
 def _reached_pre_call(request_data):
     """Whether the Revenium guardrail's pre-call ran on this request in this process.
 
@@ -558,6 +598,16 @@ def _request_transaction_id(meter_key):
     this process stamped from one a caller planted, so no record may reveal it.
     """
     return meter_key[len(_METER_KEY_PREFIX):] if meter_key else None
+
+
+class _BuiltRecord(NamedTuple):
+    """A call's main metering payload, and the pass and image records to send beside it."""
+
+    completion_args: Dict[str, Any]
+    extra_body: Optional[Dict[str, Any]]
+    billed_passes: Optional[List[Any]] = None
+    iteration_request: Optional[Dict[str, Any]] = None
+    image_output: Optional[ImageOutput] = None
 
 
 class _MeteredCalls:
@@ -1191,6 +1241,7 @@ def _budget_exception(error, model):
                         "threshold": error.threshold,
                         "currentValue": error.current_value,
                         "resetsAt": error.resets_at,
+                        "spendReadAt": error.spend_read_at,
                     }
                 ],
             }
@@ -1305,6 +1356,11 @@ class ReveniumGuardrail(CustomGuardrail):
         else:
             runs_post_call_on_every_request = _POST_CALL_EVENT in hooks
         self._meters_every_request = default_on and runs_post_call_on_every_request
+        self._streamed_call_types_metered_here = (
+            _STREAMED_CALL_TYPES_METERED_HERE
+            if self._meters_every_request
+            else _STREAMED_CALL_TYPES_A_NON_OWNER_METERS
+        )
         # The shared call id is live only where every part of the mechanism can
         # run. Three conditions, each closing a hole a green test run hides:
         #
@@ -1516,7 +1572,10 @@ class ReveniumGuardrail(CustomGuardrail):
             )
             # The request's model is the operator's alias for a deployment;
             # the model metered is known only after routing.
-            check_enforcement(usage_metadata, model=None, provider=LITELLM_PROVIDER)
+            check_enforcement(
+                usage_metadata, model=None, provider=LITELLM_PROVIDER,
+                job_type=self._recorded_job_type(data, headers, metadata, user_api_key_dict),
+            )
         except BudgetExceededError as error:
             logger.warning(
                 "ReveniumGuardrail: rule '%s' breached (%s/%s) -- blocking",
@@ -1594,6 +1653,21 @@ class ReveniumGuardrail(CustomGuardrail):
             )
             return None
 
+    def _recorded_job_type(self, data, headers, metadata, user_api_key_dict):
+        """The job type the request's record will carry, or ``JOB_TYPE_NOT_KNOWN``.
+
+        It is known only where this guardrail owns metering and records this
+        request itself, so the callback stands down and the client wrapper
+        stands aside: its record then carries ``_job_fields``' job type, or
+        none. Anywhere else the record may be the callback's, which keeps a job
+        type sent without a job id, or the client wrapper's, which falls back
+        to the gateway process's job context and ``REVENIUM_AGENTIC_JOB_TYPE``.
+        """
+        if not (self._meters_every_request and self.meters_request(data)):
+            return JOB_TYPE_NOT_KNOWN
+        key_metadata = _key_metadata(metadata, user_api_key_dict, data)
+        return _job_fields(headers, key_metadata).get("agenticJobType")
+
     def meters_request(self, request_kwargs):
         """Whether this guardrail meters the LiteLLM call ``request_kwargs`` makes.
 
@@ -1601,29 +1675,50 @@ class ReveniumGuardrail(CustomGuardrail):
         aside when it is true, so a wrong True loses a row while a wrong False
         only sends a second one. Every case this cannot settle answers False.
 
-        It is true only when all three hold:
+        It is true when ``records_success_of`` is, unless a stream was asked for
+        on a call type whose stream end reaches no metering hook here
+        (``_STREAMED_CALL_TYPES_METERED_HERE``, less the Responses stream when
+        this guardrail is not the metering owner): the post-call hooks see every
+        plain answer and every failure, but only some streams.
 
-        * The proxy is serving the call. LiteLLM attaches
-          ``proxy_server_request`` to every request it receives and strips one a
-          caller sends, so a direct call from the same process, such as a
-          background job or another callback, never carries it.
-        * A streamed call is of a type whose end reaches a metering hook here
-          (``_STREAMED_CALL_TYPES_METERED_HERE``).
-        * LiteLLM runs this guardrail's post-call hooks for the request, which
-          it does not for a key or team that opted out of it.
+        It does not depend on ownership otherwise: a guardrail that is not
+        ``default_on`` records every request that names it, so the client
+        wrapper stands aside for those too.
 
         Args:
             request_kwargs: The keyword arguments the patched LiteLLM entry
                 point was called with, which on the proxy is the request body
                 the router forwarded.
         """
+        if not self.records_success_of(request_kwargs):
+            return False
+        try:
+            return not (
+                stream_requested(request_kwargs)
+                and _call_type(request_kwargs) not in self._streamed_call_types_metered_here
+            )
+        except Exception as error:
+            _log_undecided_ownership(error)
+            return False
+
+    def records_success_of(self, request_kwargs):
+        """Whether this guardrail's post-call success hook records a plain answer to this call.
+
+        It is true only when both hold:
+
+        * The proxy is serving the call. LiteLLM attaches
+          ``proxy_server_request`` to every request it receives and strips one a
+          caller sends, so a direct call from the same process, such as a
+          background job or another callback, never carries it.
+        * LiteLLM runs this guardrail's post-call hooks for the request, which
+          it does not for a key or team that opted out of it.
+
+        Args:
+            request_kwargs: The keyword arguments the patched LiteLLM entry
+                point was called with.
+        """
         try:
             if not isinstance(request_kwargs.get("proxy_server_request"), Mapping):
-                return False
-            if (
-                request_kwargs.get("stream")
-                and _call_type(request_kwargs) not in _STREAMED_CALL_TYPES_METERED_HERE
-            ):
                 return False
             return (
                 self.should_run_guardrail(
@@ -1632,15 +1727,26 @@ class ReveniumGuardrail(CustomGuardrail):
                 is True
             )
         except Exception as error:
-            # Broad on purpose: this runs inside the caller's LiteLLM call, where
-            # anything raised would fail it, and the vendor method it consults
-            # changes between releases. Answering False keeps the call metered.
-            logger.debug(
-                "ReveniumGuardrail: could not tell whether this call is metered "
-                "here (%s: %s) -- leaving it to the client wrapper",
-                type(error).__name__,
-                error,
+            _log_undecided_ownership(error)
+            return False
+
+    def records_failure_of(self, request_kwargs):
+        """Whether this guardrail's failure hook records this proxied call's failure.
+
+        It mirrors ``async_post_call_failure_hook``, which records only a request
+        the Revenium pre-call stamped, so a call this answers False for keeps
+        the client wrapper's error record.
+
+        Args:
+            request_kwargs: The keyword arguments the patched LiteLLM entry
+                point was called with.
+        """
+        try:
+            return isinstance(request_kwargs.get("proxy_server_request"), Mapping) and _reached_pre_call(
+                request_kwargs
             )
+        except Exception as error:
+            _log_undecided_ownership(error)
             return False
 
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
@@ -1702,13 +1808,25 @@ class ReveniumGuardrail(CustomGuardrail):
             else:
                 start_time = end_time - datetime.timedelta(milliseconds=duration_ms)
 
+            usage = _resolve_usage(response)
+            # LiteLLM-populated surfaces only: data["metadata"] (and so
+            # hidden_params) is the caller's own request body on /v1/messages,
+            # and a caller must not be able to name the upstream that decides
+            # the billed input count.
+            logging_obj = data.get("litellm_logging_obj")
+            model_call_details = getattr(logging_obj, "model_call_details", None)
+            upstream_sources = (
+                getattr(response, "_hidden_params", None),
+                data.get("litellm_params"),
+                model_call_details,
+            )
             completion_args = self._completion_args(
                 data=data,
                 headers=headers,
                 metadata=metadata,
                 hidden_params=hidden_params,
                 user_api_key_dict=user_api_key_dict,
-                usage=_resolve_usage(response),
+                usage=usage,
                 transaction_id=transaction_id,
                 operation_type=operation_type,
                 request_time=start_time,
@@ -1719,15 +1837,11 @@ class ReveniumGuardrail(CustomGuardrail):
                 stop_reason="END",
                 litellm_session_id=_litellm_session_id(data),
                 litellm_trace_name=_litellm_trace_name(data),
-                # LiteLLM-populated surfaces only: data["metadata"] (and so
-                # hidden_params) is the caller's own request body on
-                # /v1/messages, and a caller must not be able to name the
-                # upstream that decides the billed input count.
-                upstream_sources=(
-                    getattr(response, "_hidden_params", None),
-                    data.get("litellm_params"),
-                    getattr(data.get("litellm_logging_obj"), "model_call_details", None),
-                ),
+                upstream_sources=upstream_sources,
+                # data is the caller's request body here, so only the router's
+                # record in LiteLLM's own call details may name the deployment.
+                reported_cost=served_perplexity_cost_fields(response, usage, None, model_call_details, logging_obj),
+                generated_images=response_image_count(response, data, model_call_details),
             )
             self._submit(completion_args, "success")
         except Exception as error:
@@ -1746,15 +1860,19 @@ class ReveniumGuardrail(CustomGuardrail):
         """The duplicate-guard key for this request, or ``None`` to record it unguarded."""
         return _meter_key(container) if self._meter_key_trusted else None
 
-    def _meters_logged_request(self, litellm_params):
-        """Whether this guardrail meters the request a logging event reports.
+    def _meters_logged_request(self, call_type, litellm_params):
+        """Whether this guardrail meters the stream of ``call_type`` a logging event reports.
 
-        The same ownership ``meters_request`` answers for the client wrapper,
-        read from the logging path's ``litellm_params``, which carries the
-        request's ``metadata`` and ``litellm_metadata`` where LiteLLM's guardrail
-        check looks for a key's opt-out.
+        ``async_log_success_event`` asks this for a Responses stream only.
+
+        The answer ``meters_request`` gives the client wrapper for a stream,
+        read from the logging path: the call type must be one whose stream this
+        guardrail meters (``_streamed_call_types_metered_here``), and LiteLLM
+        must run this guardrail post-call on the request. ``litellm_params``
+        carries the request's ``metadata`` and ``litellm_metadata``, where
+        LiteLLM's guardrail check looks for a key's opt-out.
         """
-        return self._meters_every_request and (
+        return call_type in self._streamed_call_types_metered_here and (
             self.should_run_guardrail(data=litellm_params, event_type=GuardrailEventHooks.post_call)
             is True
         )
@@ -1772,9 +1890,10 @@ class ReveniumGuardrail(CustomGuardrail):
         ``/v1/responses`` call (Codex CLI) ends the same way.
 
         A Responses stream is metered here only when this guardrail meters the
-        request (``meters_request``): otherwise the client wrapper meters one
-        LiteLLM bridges through ``litellm.acompletion``, and a row here would be
-        its second.
+        request (``_meters_logged_request``, the logging path's
+        ``meters_request``): otherwise the client wrapper meters one LiteLLM
+        bridges through ``litellm.acompletion``, and a row here would be its
+        second.
 
         LiteLLM calls this for **every** completed request, so the route gate is
         load-bearing: without it, every call already metered by the post-call
@@ -1803,11 +1922,11 @@ class ReveniumGuardrail(CustomGuardrail):
             call_type = kwargs.get("call_type")
             if (
                 call_type not in _STREAMED_CALL_TYPES_METERED_FROM_THE_LOGGING_EVENT
-                or not kwargs.get("stream")
+                or not stream_requested(kwargs)
             ):
                 return
             litellm_params = _as_mapping(kwargs.get("litellm_params"))
-            if call_type == _RESPONSES_CALL_TYPE and not self._meters_logged_request(litellm_params):
+            if call_type == _RESPONSES_CALL_TYPE and not self._meters_logged_request(call_type, litellm_params):
                 return
             logger.debug(
                 "ReveniumGuardrail.async_log_success_event fired for a streamed %s call",
@@ -1847,6 +1966,12 @@ class ReveniumGuardrail(CustomGuardrail):
                 request_time, response_time
             )
 
+            usage = _resolve_usage(response_obj)
+            upstream_sources = (
+                getattr(response_obj, "_hidden_params", None),
+                kwargs,
+                litellm_params,
+            )
             completion_args = self._completion_args(
                 data=kwargs,
                 headers=headers,
@@ -1857,7 +1982,7 @@ class ReveniumGuardrail(CustomGuardrail):
                 # where the payload builder looks first.
                 user_api_key_dict=metadata.get("user_api_key_auth"),
                 hidden_params=hidden_params,
-                usage=_resolve_usage(response_obj),
+                usage=usage,
                 transaction_id=transaction_id,
                 operation_type=_OPERATION_TYPES.get(
                     type(response_obj).__name__, "CHAT"
@@ -1872,14 +1997,11 @@ class ReveniumGuardrail(CustomGuardrail):
                 # across the kwargs' top level, which the caller can shape.
                 litellm_session_id=_litellm_session_id(litellm_params),
                 litellm_trace_name=_litellm_trace_name(litellm_params),
-                upstream_sources=(
-                    getattr(response_obj, "_hidden_params", None),
-                    kwargs,
-                    litellm_params,
-                ),
+                upstream_sources=upstream_sources,
                 # Known from the gate above, rather than re-derived from hidden
                 # params that this path does not always carry.
                 is_streamed=True,
+                reported_cost=served_perplexity_cost_fields(response_obj, usage, litellm_params, kwargs),
             )
             self._submit(completion_args, "success")
         except Exception as error:
@@ -1971,7 +2093,7 @@ class ReveniumGuardrail(CustomGuardrail):
                 )
 
             started, failed = _failed_call_times(request_data)
-            completion_args, extra_body = self._completion_args(
+            built = self._completion_args(
                 data=request_data,
                 headers=headers,
                 metadata=metadata,
@@ -2023,8 +2145,8 @@ class ReveniumGuardrail(CustomGuardrail):
                     ),
                 ),
             )
-            completion_args.update(proxy_failure_record_fields(original_exception))
-            self._submit((completion_args, extra_body), "failure")
+            built.completion_args.update(proxy_failure_record_fields(original_exception))
+            self._submit(built, "failure")
         except Exception as error:
             logger.error(
                 "ReveniumGuardrail: failure-path metering failed (%s: %s)",
@@ -2053,6 +2175,8 @@ class ReveniumGuardrail(CustomGuardrail):
         is_streamed=None,
         litellm_session_id=None,
         litellm_trace_name=None,
+        reported_cost=None,
+        generated_images=None,
     ):
         """Build the completion metering payload shared by all three hooks.
 
@@ -2070,11 +2194,16 @@ class ReveniumGuardrail(CustomGuardrail):
                 the same surfaces, and a wrong answer in either direction costs
                 money -- see ``billable_input_tokens``.
             is_streamed: Whether this row is a stream, when the caller already
-                knows. Left unset, it is read out of the hidden params, which
-                is the only source the post-call hooks have.
+                knows. Left unset, the post-call hooks read it from the
+                request body's ``stream`` first, then from the hidden params,
+                which LiteLLM leaves without ``optional_params`` on
+                ``/v1/chat/completions``.
                 ``async_log_success_event`` knows from the call it was gated
                 on, and says so rather than depending on a nested key the
                 logging path does not always carry.
+            reported_cost: The cost fields the upstream reported for a call it
+                completed. Left unset the row keeps token pricing, as a failed
+                call's row always does.
             litellm_session_id: The session id the caller gave LiteLLM, as the
                 calling hook resolved it from its own request surface with
                 ``_litellm_session_id``. It is the trace id when no
@@ -2087,23 +2216,32 @@ class ReveniumGuardrail(CustomGuardrail):
                 and outranks the host's ``REVENIUM_TRACE_NAME``. When none of
                 the three is set, ``litellm_session_id`` names the trace, but
                 only when it is also the trace id.
+            generated_images: The image count of a successful answer. A Gemini
+                answer with images and their output tokens then keeps only its
+                text tokens, and the images go out as an image record.
 
         Returns:
-            A ``(completion_args, extra_body)`` tuple -- ``extra_body`` carries
-            the ``agenticJob*`` fields, which the metering API has no typed
-            parameters for.
+            A ``_BuiltRecord``: the main payload, its ``extra_body`` (the
+            ``agenticJob*`` fields, which the metering API has no typed
+            parameters for), the advisor or compaction passes the usage
+            bills apart, with the request fields their records read, and the
+            Gemini image output to record apart.
         """
         key_metadata = _key_metadata(metadata, user_api_key_dict, data)
-        cache_read_tokens, cache_creation_tokens = extract_cache_tokens(usage)
-        input_tokens, completion_tokens, total_tokens = _token_counts(
-            usage, cache_read_tokens, cache_creation_tokens, upstream_sources
-        )
+        main_usage = main_record_usage(usage, *_reported_totals(usage))
+        cache_read_tokens, cache_creation_tokens = main_usage.cache_read_tokens, main_usage.cache_creation_tokens
+        input_tokens, completion_tokens, total_tokens = _token_counts(usage, main_usage, upstream_sources)
+        image_output = gemini_image_output(serving_provider(*upstream_sources), generated_images, usage)
+        if image_output is not None:
+            completion_tokens = without_image_tokens(completion_tokens, image_output)
+            total_tokens = without_image_tokens(total_tokens, image_output)
+        reasoning_tokens = _reasoning_token_count(usage)
+        if main_usage.netted:
+            # LiteLLM sums every pass's thinking into one count, which can now
+            # be more than the output left on the main record.
+            reasoning_tokens = min(reasoning_tokens, completion_tokens)
         if is_streamed is None:
-            is_streamed = bool(
-                _as_mapping(_as_mapping(hidden_params).get("optional_params")).get(
-                    "stream", False
-                )
-            )
+            is_streamed = call_streamed(data, hidden_params)
         subscriber = _build_subscriber(
             data, headers, metadata, user_api_key_dict, key_metadata
         )
@@ -2140,7 +2278,7 @@ class ReveniumGuardrail(CustomGuardrail):
 
         completion_args = {
             "cache_creation_token_count": cache_creation_tokens,
-            **extract_cache_creation_ttl_counts(usage),
+            **main_usage.cache_creation_ttl_counts,
             "cache_read_token_count": cache_read_tokens,
             "input_token_cost": None,
             "output_token_cost": None,
@@ -2151,7 +2289,7 @@ class ReveniumGuardrail(CustomGuardrail):
             "input_token_count": input_tokens,
             "provider": LITELLM_PROVIDER,
             "model_source": LITELLM_PROVIDER,
-            "reasoning_token_count": _reasoning_token_count(usage),
+            "reasoning_token_count": reasoning_tokens,
             **_model_host(upstream_sources),
             "request_time": format_utc_timestamp(request_time),
             "response_time": response_time_str,
@@ -2185,8 +2323,9 @@ class ReveniumGuardrail(CustomGuardrail):
             **trace_fields,
             "middleware_source": "GUARDRAIL",
         }
+        completion_args.update(reported_cost or {})
         extra_body = merge_extra_body(None, _job_fields(headers, key_metadata))
-        return completion_args, extra_body
+        return _BuiltRecord(completion_args, extra_body, main_usage.billed_passes, pass_request(data), image_output)
 
     @staticmethod
     def _submit(built_args, label):
@@ -2196,8 +2335,13 @@ class ReveniumGuardrail(CustomGuardrail):
         out on the SDK's own metering thread so neither the proxy's event loop
         nor the caller's latency carries it, and a metering failure is logged
         rather than raised.
+
+        Each advisor or compaction pass, and a Gemini answer's images, then go
+        out as their own records, even when the main record failed. A gateway
+        has no caller ``idempotency_key()`` block, so each keys on its own
+        transaction id.
         """
-        completion_args, extra_body = built_args
+        completion_args, extra_body, billed_passes, iteration_request, image_output = built_args
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("ReveniumGuardrail: metering (%s) with args: %s", label, sanitize_for_logging(completion_args))
 
@@ -2207,9 +2351,19 @@ class ReveniumGuardrail(CustomGuardrail):
                     "completion", {**completion_args, "extra_body": extra_body}
                 )
                 logger.debug("ReveniumGuardrail: metering result (%s): %s", label, result)
+            except RedirectedRecordDropped:
+                pass
             except Exception as error:
                 logger.error(
                     "ReveniumGuardrail: metering call failed (%s): %s", label, error
                 )
+            finally:
+                submit_iteration_records(
+                    submit_ai_event, {**completion_args, "extra_body": extra_body},
+                    billed_passes, iteration_request, None,
+                )
+                if image_output is not None:
+                    submit_image_record(submit_ai_event, completion_args, lambda: gateway_image_record(
+                        completion_args, extra_body, image_output))
 
         run_async_in_thread(metering_call())

@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import datetime
 import inspect
@@ -11,6 +12,7 @@ import ollama
 
 from revenium_middleware import get_client, run_async_in_thread, shutdown_event, merge_metadata
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.call_ownership import OLLAMA, claim_call_for_transport, with_callback_metadata
 from revenium_middleware._core.subscriber import extract_subscriber_from_metadata
 from revenium_middleware._core.fields import (
@@ -26,7 +28,7 @@ from revenium_middleware._core.config import is_selective_metering_enabled
 from revenium_middleware._core.context import is_inside_decorated_function
 from revenium_middleware._core.selective_metering import reported_if_unmetered
 from revenium_middleware._core.enforcement import check_enforcement, check_unmetered_call
-from revenium_middleware._core.failed_calls import ERROR_STOP_REASON, exception_in_flight, failure_of
+from revenium_middleware._core.failed_calls import cancelled_call, exception_in_flight, failure_of
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.metering import current_client, recorded_under
@@ -128,25 +130,34 @@ def _failure_of(error, outer):
     return failure_of(error, outer, status=getattr(error, "status_code", None))
 
 
+def _record_unanswered_call(call: OllamaCall, metering_client, failure) -> None:
+    if call.endpoint in EMBEDDING_ENDPOINTS or failure is None:
+        return
+    try:
+        with recorded_under(metering_client):
+            handle_response(
+                _REFUSED_RESPONSE, call.request_time_dt, call.usage_metadata,
+                call.streamed, call.transaction_id, call.endpoint, call.request_kwargs,
+                request_model=call.request_model, failure=failure
+            )
+    except Exception as metering_error:
+        logger.warning("Could not record an unanswered Ollama call: %s", metering_error)
+
+
 @contextlib.contextmanager
 def _recording_failure(call: OllamaCall, metering_client):
     """Send one ERROR record for a chat or generate call the server refused,
+    or one CANCELLED record for one cancelled before the server answered,
     then let the caller's exception through unchanged. Embeddings send none."""
     outer = exception_in_flight()
     try:
         yield
+    except asyncio.CancelledError:
+        claim_call_for_transport(OLLAMA)
+        _record_unanswered_call(call, metering_client, cancelled_call())
+        raise
     except Exception as error:
-        failure = None if call.endpoint in EMBEDDING_ENDPOINTS else _failure_of(error, outer)
-        if failure is not None:
-            try:
-                with recorded_under(metering_client):
-                    handle_response(
-                        _REFUSED_RESPONSE, call.request_time_dt, call.usage_metadata,
-                        call.streamed, call.transaction_id, call.endpoint, call.request_kwargs,
-                        request_model=call.request_model, failure=failure
-                    )
-            except Exception as metering_error:
-                logger.warning("Could not record a failed Ollama call: %s", metering_error)
+        _record_unanswered_call(call, metering_client, _failure_of(error, outer))
         raise
 
 
@@ -414,7 +425,7 @@ def handle_response(
         endpoint: The endpoint being called ('chat', 'generate', etc.)
         request_kwargs: The request kwargs for operation type detection
         request_model: The model named in the request, used when the response omits it
-        failure: The failure of a call the server refused or broke off
+        failure: The failure of a call the server refused or broke off, or that the caller cancelled
     """
     prompt_tokens = getattr(response, 'prompt_eval_count', None) or 0
     completion_tokens = getattr(response, 'eval_count', None) or 0
@@ -426,7 +437,7 @@ def handle_response(
         response, request_time_dt, usage_metadata, transaction_id, endpoint, request_kwargs, request_model,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        stop_reason=ERROR_STOP_REASON if failure else FINISH_REASONS.get(getattr(response, 'done_reason', None), "END"),
+        stop_reason=failure.stop_reason if failure else FINISH_REASONS.get(getattr(response, 'done_reason', None), "END"),
         is_streaming=is_streaming,
         failure=failure,
     )
@@ -548,6 +559,8 @@ def _dispatch_metering(response, request_time_dt, usage_metadata, transaction_id
             result = submit_ai_event("completion", completion_args,
                                      idempotency_key=failure.idempotency_key if failure else None)
             logger.debug("Metering call result: %s", result)
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             if not shutdown_event.is_set():
                 logger.warning(f"Error in metering call: {str(e)}")

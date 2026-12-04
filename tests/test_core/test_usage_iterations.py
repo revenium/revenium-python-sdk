@@ -32,3 +32,70 @@ def test_pass_records_leave_out_the_captured_prompt_and_reply():
         for field in CAPTURED_PROMPT:
             assert record[field] is None, (record["operation_subtype"], field)
     assert {field: main_args[field] for field in CAPTURED_PROMPT} == CAPTURED_PROMPT
+
+
+PROVIDER_REPORTED_COST = {"input_token_cost": 0.00124, "output_token_cost": 2e-05, "total_cost": 0.00876}
+TOKEN_PRICED = {"input_token_cost": None, "output_token_cost": None, "total_cost": None}
+
+
+def _pass_records(main_args):
+    sent = []
+    submit_iteration_records(lambda operation, payload, idempotency_key=None: sent.append(payload),
+                             main_args, USAGE, None, "key-1")
+    return sent
+
+
+def test_a_cost_the_provider_reported_is_stored_on_the_main_record_alone():
+    """The provider's figure is the whole call's, so a pass record carrying it would count it again."""
+    main_args = {"transaction_id": "msg_1", "model": "sonar", **PROVIDER_REPORTED_COST}
+
+    passes = _pass_records(main_args)
+
+    assert len(passes) == 2
+    for record in passes:
+        assert {field: record[field] for field in TOKEN_PRICED} == TOKEN_PRICED, record["operation_subtype"]
+    assert sum(record["total_cost"] or 0 for record in [main_args, *passes]) == PROVIDER_REPORTED_COST["total_cost"]
+
+
+def test_a_token_priced_call_gives_its_passes_the_same_fields_as_before():
+    token_priced = _pass_records({"transaction_id": "msg_1", "model": "claude-sonnet-4-5", **TOKEN_PRICED})
+    without_cost_fields = _pass_records({"transaction_id": "msg_1", "model": "claude-sonnet-4-5"})
+
+    assert [{field: record[field] for field in TOKEN_PRICED} for record in token_priced] == [TOKEN_PRICED] * 2
+    assert all(not set(TOKEN_PRICED) & set(record) for record in without_cost_fields)
+
+
+ADVISOR_CALL = [
+    {"type": "message", "input_tokens": 1021, "output_tokens": 26, "cache_read_input_tokens": 100},
+    {"type": "advisor_message", "model": "claude-sonnet-5-5", "input_tokens": 2603, "output_tokens": 202,
+     "cache_read_input_tokens": 7, "cache_creation_input_tokens": 9},
+    {"type": "message", "input_tokens": 1150, "output_tokens": 4},
+]
+
+
+def test_folded_totals_give_the_passes_and_the_tokens_to_take_out():
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    passes, billed = passes_billed_apart(1021 + 2603 + 1150 + 100 + 7 + 9, 232, {"iterations": ADVISOR_CALL})
+
+    assert passes == ADVISOR_CALL
+    assert billed == IterationUsage(input_tokens=2603, output_tokens=202, cache_read_tokens=7,
+                                    cache_creation_tokens=9)
+
+
+def test_executor_only_totals_give_the_passes_and_nothing_to_take_out():
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    passes, billed = passes_billed_apart(1021 + 1150 + 100, 30, ADVISOR_CALL)
+
+    assert passes == ADVISOR_CALL
+    assert billed == IterationUsage()
+
+
+def test_unrecognised_totals_or_no_billed_pass_give_no_passes():
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    no_billed_pass = [{"type": "message", "input_tokens": 2171, "output_tokens": 30}]
+    assert passes_billed_apart(5000, 232, ADVISOR_CALL) == (None, IterationUsage())
+    assert passes_billed_apart(2171, 30, no_billed_pass) == (None, IterationUsage())
+    assert passes_billed_apart(2171, 30, {}) == (None, IterationUsage())

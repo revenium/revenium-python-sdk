@@ -14,6 +14,7 @@ from typing import Dict, Any, Optional, Tuple
 
 from .config import Config, is_capture_prompts_enabled
 from .secret_shapes import (
+    MIN_CARD_DIGITS,
     SECRET_SHAPES,
     SIGNED_URL_PARAM,
     URL_USERINFO_PASSWORD,
@@ -46,6 +47,15 @@ _PARSED_PASSWORD_VALUE_RE = re.compile(_PARSED_PASSWORD_VALUE)
 _LABEL = re.compile(
     rf"((?:(?<![A-Za-z0-9_-])(?!(?<=\\)[nrt])|(?<=\\[nrt]))([A-Za-z0-9_-]{{1,128}}){_QUOTE}\s*[:=]\s*{_QUOTE})"
 )
+# A token, key or credential label separated from its value only by spaces
+# or a quote (``api_key "..."``), as the Go SDK masks it. The label must end
+# in one of those words, so ordinary prose is not read as a label.
+_SPACED_LABEL = re.compile(
+    r"(?:(?<![A-Za-z0-9_-])(?!(?<=\\)[nrt])|(?<=\\[nrt]))"
+    r"(?=[A-Za-z0-9_-]{1,128}(?![A-Za-z0-9_-]))"
+    r"([A-Za-z0-9_-]*(?i:token|key|credentials?)[_-]*)(?![A-Za-z0-9_-])"
+    rf"(?=\\?[\"']|\s){_QUOTE}\s*{_QUOTE}"
+)
 _BEARER = re.compile(r"(?i)(Bearer\s+)[a-zA-Z0-9_\-.+/=]{8,}")
 _BASIC = re.compile(r"(?i)((?<![A-Za-z0-9_](?<!\\[nrt]))Basic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])")
 
@@ -74,6 +84,34 @@ def _mask_labelled_values(text: str) -> str:
     return "".join(out)
 
 
+def _mask_spaced_labelled_values(text: str) -> str:
+    """Mask a 20-character or longer value after a token, key or credential label and a space or quote."""
+    out = []
+    position = 0
+    label = _SPACED_LABEL.search(text)
+    while label:
+        word = label.group(1)
+        value = (_SECRET_VALUE_RE.match(text, label.end())
+                 if is_secret_label(word) and not is_password_label(word) else None)
+        resume = value.end() if value else label.end()
+        out.append(text[position:label.end()] + (REDACTED if value else text[label.end():resume]))
+        position = resume
+        label = _SPACED_LABEL.search(text, position)
+    out.append(text[position:])
+    return "".join(out)
+
+
+def _number_text(node: Any) -> str:
+    """A whole-valued float reads as its integer, so ``4111111111111111.0`` is checked as a card."""
+    if isinstance(node, float) and node.is_integer():
+        return str(int(node))
+    return str(node)
+
+
+def _could_be_a_card_number(text: str) -> bool:
+    return len(text) >= MIN_CARD_DIGITS and sum(character.isdigit() for character in text) >= MIN_CARD_DIGITS
+
+
 def _mask_basic_credentials(match: "re.Match[str]") -> str:
     try:
         decoded = base64.b64decode(match.group(2), validate=True)
@@ -99,6 +137,9 @@ def _mask_parsed(node: Any, key: Optional[str] = None) -> Any:
         return REDACTED
     if isinstance(node, str):
         return sanitize_credentials(node)
+    text = _number_text(node)
+    if _could_be_a_card_number(text) and _sanitize_text(text) != text:
+        return REDACTED
     return node
 
 
@@ -131,7 +172,7 @@ def _sanitize_text(text: str) -> str:
     text = _BASIC.sub(_mask_basic_credentials, text)
     text = SIGNED_URL_PARAM.sub(r"\g<1>" + REDACTED, text)
     text = URL_USERINFO_PASSWORD.sub(r"\g<1>" + REDACTED + r"\g<2>", text)
-    return _mask_labelled_values(text)
+    return _mask_spaced_labelled_values(_mask_labelled_values(text))
 
 
 class ReplyCollector:
@@ -229,6 +270,26 @@ def serialize_messages_within_limit(messages: list, max_length: int) -> Tuple[Op
     return text, True
 
 
+def system_parts_within_limit(parts: list, whole: str, max_length: int) -> Tuple[Optional[str], bool]:
+    """A system prompt given as a list of parts, as JSON text of at most ``max_length`` characters.
+
+    Args:
+        parts: The system prompt's parts, as sent.
+        whole: ``parts`` serialized the way the caller stores a prompt that fits.
+        max_length: The longest text to store.
+
+    Returns:
+        ``(whole, False)`` when ``whole`` fits, so a prompt that fits is stored
+        exactly as before. Otherwise the result of
+        ``serialize_messages_within_limit(parts, max_length)``: valid JSON whose
+        texts are shortened first, and whose oldest parts are left out only
+        when shortening is not enough.
+    """
+    if len(whole) <= max_length:
+        return whole, False
+    return serialize_messages_within_limit(parts, max_length)
+
+
 def _dump(node: Any) -> str:
     return json.dumps(node, ensure_ascii=False)
 
@@ -294,6 +355,13 @@ def _truncate_system_prompt(system_prompt: Optional[str]) -> Tuple[Optional[str]
     return system_prompt[:truncate_at] + marker, True
 
 
+def _system_prompt_fields(content: Any) -> Tuple[Optional[str], bool]:
+    """A system message's content as stored text within ``Config.MAX_PROMPT_LENGTH``, and whether it was cut."""
+    if isinstance(content, list):
+        return system_parts_within_limit(content, json.dumps(content), Config.MAX_PROMPT_LENGTH)
+    return _truncate_system_prompt(content if isinstance(content, str) else None)
+
+
 def _serialize_input_messages(messages: list) -> Tuple[Optional[str], bool]:
     """The messages as a JSON string within ``Config.MAX_PROMPT_LENGTH``, and whether any was cut."""
     if not messages:
@@ -310,12 +378,21 @@ def _message_content_text(content: Any) -> Optional[str]:
     return None
 
 
+def _plain_data(node: Any) -> Any:
+    """A copy of ``node`` with every openai model inside it, at any depth, turned into plain data."""
+    if isinstance(node, dict):
+        return {key: _plain_data(value) for key, value in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [_plain_data(value) for value in node]
+    to_dict = getattr(node, 'to_dict', None)
+    return _plain_data(to_dict(mode="json")) if callable(to_dict) else node
+
+
 def _as_input_item(item: Any) -> Optional[Dict[str, Any]]:
-    """A Responses input item as a dict; output items passed back are openai models."""
-    if isinstance(item, dict):
-        return item
-    to_dict = getattr(item, 'to_dict', None)
-    return to_dict(mode="json") if callable(to_dict) else None
+    """A Responses input item as plain data; items and their content parts may be openai models."""
+    if isinstance(item, dict) or callable(getattr(item, 'to_dict', None)):
+        return _plain_data(item)
+    return None
 
 
 def _responses_input_items(request_input: Any) -> list:
@@ -340,16 +417,15 @@ def _extract_responses_prompts(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """
     input_items = _responses_input_items(kwargs.get('input'))
     instructions = kwargs.get('instructions')
-    system_prompt = instructions if isinstance(instructions, str) else None
+    system_prompt, system_truncated = _truncate_system_prompt(instructions if isinstance(instructions, str) else None)
     if system_prompt is None:
         system_item = next((item for item in input_items
                             if item.get('role') in ('system', 'developer')
                             and _message_content_text(item.get('content')) is not None), None)
         if system_item is not None:
-            system_prompt = _message_content_text(system_item.get('content'))
+            system_prompt, system_truncated = _system_prompt_fields(system_item.get('content'))
             input_items = [item for item in input_items if item is not system_item]
 
-    system_prompt, system_truncated = _truncate_system_prompt(system_prompt)
     input_messages, input_truncated = _serialize_input_messages(input_items)
     return {
         'systemPrompt': system_prompt,
@@ -384,6 +460,7 @@ def extract_prompts_from_request(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     system_prompt = None
+    system_truncated = False
     user_messages = []
 
     # Separate system message from other messages
@@ -395,17 +472,11 @@ def extract_prompts_from_request(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         if role == 'system':
             # Extract system prompt (take first system message if multiple)
             if system_prompt is None:
-                content = msg.get('content', '')
-                if isinstance(content, str):
-                    system_prompt = content
-                elif isinstance(content, list):
-                    # Handle content as array (multimodal)
-                    system_prompt = json.dumps(content)
+                system_prompt, system_truncated = _system_prompt_fields(msg.get('content', ''))
         else:
             # Collect all non-system messages
             user_messages.append(msg)
 
-    system_prompt, system_truncated = _truncate_system_prompt(system_prompt)
     input_messages, input_truncated = _serialize_input_messages(user_messages)
 
     return {

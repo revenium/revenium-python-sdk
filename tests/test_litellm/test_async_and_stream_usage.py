@@ -2,7 +2,10 @@
 import asyncio
 import contextvars
 import gc
+import importlib.metadata
+import json
 import logging
+import re
 import socket
 import threading
 import time
@@ -18,6 +21,8 @@ import httpx  # noqa: E402
 import litellm  # noqa: E402
 import openai  # noqa: E402
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper  # noqa: E402
+from litellm.utils import TextCompletionStreamWrapper  # noqa: E402
+from litellm.types.utils import TextCompletionResponse  # noqa: E402
 
 import revenium_middleware.openai  # noqa: E402,F401
 import revenium_middleware.perplexity  # noqa: E402,F401
@@ -419,6 +424,246 @@ class TestStreamUsageIsRequestedForEveryProvider:
         assert len(warnings_about_missing_usage(caplog)) == 1
 
 
+LITELLM_VERSION = tuple(int(part) for part in re.findall(r"\d+", importlib.metadata.version("litellm"))[:3])
+TEXT_COMPLETION_DROPS_OPTIONS_FROM = (1, 55, 4)
+REFUSAL_MESSAGE = "stream_options is not supported"
+DROP_STREAM_OPTIONS = {"additional_drop_params": ["stream_options"]}
+TOKEN_COUNTER_MODEL = OPENAI_SDK_MODEL.partition("/")[2]
+ENTRY_POINTS = ["completion", "acompletion", "text_completion"]
+ENTRY_POINTS_THAT_HONOUR_DROP_PARAMS = [
+    "completion",
+    "acompletion",
+    pytest.param("text_completion", marks=pytest.mark.skipif(
+        LITELLM_VERSION < TEXT_COMPLETION_DROPS_OPTIONS_FROM,
+        reason="text_completion honours additional_drop_params from litellm 1.55.4")),
+]
+
+
+def streamed_text(chunks):
+    return "".join(
+        getattr(chunk.choices[0], "text", None) or getattr(getattr(chunk.choices[0], "delta", None), "content", None)
+        or "" for chunk in chunks if getattr(chunk, "choices", None))
+
+
+def stream_through_litellm(entry_point, api_base, **extra):
+    kwargs = {"model": OPENAI_SDK_MODEL, "api_base": api_base, "api_key": "sk-fake", "stream": True, **extra}
+    if entry_point == "completion":
+        return streamed_text(litellm.completion(messages=MESSAGES, **kwargs))
+    if entry_point == "text_completion":
+        return streamed_text(litellm.text_completion(prompt="hi there", **kwargs))
+
+    async def consume():
+        return streamed_text(await drain(await litellm.acompletion(messages=MESSAGES, **kwargs)))
+
+    return asyncio.run(consume())
+
+
+class TestAServerThatRefusesStreamOptions:
+    """An OpenAI-compatible server that answers HTTP 400 to any request carrying stream_options."""
+
+    @pytest.fixture
+    def refusing_upstream(self, openai_compatible_upstream, monkeypatch):
+        requests = []
+
+        def refuse_stream_options(handler):
+            body = json.loads(handler.rfile.read(int(handler.headers.get("content-length", 0))) or b"{}")
+            requests.append(body)
+            if "stream_options" in body:
+                error = {"error": {"message": REFUSAL_MESSAGE, "type": "invalid_request_error", "code": None}}
+                handler._send("application/json", json.dumps(error).encode(), status=400)
+            elif handler.path.endswith("/chat/completions"):
+                handler._send("text/event-stream", fake_openai_upstream._stream_events("chatcmpl-refusing", False))
+            else:
+                handler._send("text/event-stream", fake_openai_upstream._text_stream_events("cmpl-refusing"))
+
+        monkeypatch.setattr(fake_openai_upstream._Handler, "do_POST", refuse_stream_options)
+        return openai_compatible_upstream, requests
+
+    @pytest.mark.parametrize("entry_point", ENTRY_POINTS_THAT_HONOUR_DROP_PARAMS)
+    def test_additional_drop_params_keeps_the_option_off_the_wire_and_the_call_is_recorded_once(
+        self, entry_point, refusing_upstream, payloads
+    ):
+        api_base, requests = refusing_upstream
+
+        reply = stream_through_litellm(entry_point, api_base, **DROP_STREAM_OPTIONS)
+
+        assert reply == "hi"
+        assert requests
+        assert all("stream_options" not in request for request in requests)
+        assert len(payloads) == 1, payloads
+        record = payloads[0]
+        assert record["is_streamed"] is True
+        assert record["stop_reason"] != "ERROR"
+        assert (record["input_token_count"], record["output_token_count"]) == (
+            litellm.token_counter(model=TOKEN_COUNTER_MODEL, messages=MESSAGES),
+            litellm.token_counter(model=TOKEN_COUNTER_MODEL, text="hi"),
+        )
+
+    @pytest.mark.parametrize("entry_point", ENTRY_POINTS)
+    def test_without_it_the_call_fails_and_is_recorded_once_as_an_error_with_no_tokens(
+        self, entry_point, refusing_upstream, payloads
+    ):
+        api_base, requests = refusing_upstream
+
+        with pytest.raises(litellm.BadRequestError, match=REFUSAL_MESSAGE):
+            stream_through_litellm(entry_point, api_base)
+
+        assert requests
+        assert all(request["stream_options"] == {"include_usage": True} for request in requests)
+        assert len(payloads) == 1, payloads
+        record = payloads[0]
+        assert record["stop_reason"] == "ERROR"
+        assert (record["input_token_count"], record["output_token_count"], record["total_token_count"]) == (0, 0, 0)
+
+
+LEGACY_TEXT_COMPLETION_MODEL = "openai/gpt-3.5-turbo-instruct"
+LEGACY_TEXT_COMPLETION_PROMPT = "hi there"
+
+
+class TestALegacyTextCompletionStream:
+    """A streamed ``text_completion`` LiteLLM sends to the legacy ``/completions`` route.
+
+    The provider sends its usage in a chunk of its own after the finish chunk.
+    LiteLLM below 1.63.12 (measured on 1.53.1) stops reading the stream at that
+    chunk and fills its usage chunk with its own estimate instead.
+    """
+
+    @pytest.fixture
+    def legacy_upstream(self, openai_compatible_upstream, monkeypatch):
+        served = {"usage": fake_openai_upstream.USAGE, "requests": []}
+
+        def serve_text_stream(handler):
+            body = json.loads(handler.rfile.read(int(handler.headers.get("content-length", 0))) or b"{}")
+            served["requests"].append((handler.path, body.get("stream_options")))
+            usage = served["usage"] if (body.get("stream_options") or {}).get("include_usage") else None
+            handler._send("text/event-stream", fake_openai_upstream._text_stream_events("cmpl-legacy", usage))
+
+        monkeypatch.setattr(fake_openai_upstream._Handler, "do_POST", serve_text_stream)
+        return openai_compatible_upstream, served
+
+    @staticmethod
+    def streamed_text_completion(api_base):
+        return streamed_text(litellm.text_completion(
+            model=LEGACY_TEXT_COMPLETION_MODEL, prompt=LEGACY_TEXT_COMPLETION_PROMPT, api_base=api_base,
+            api_key="sk-fake", stream=True))
+
+    @staticmethod
+    def recorded_counts(payloads):
+        assert len(payloads) == 1, payloads
+        record = payloads[0]
+        assert record["is_streamed"] is True
+        return record["input_token_count"], record["output_token_count"], record["total_token_count"]
+
+    def test_the_providers_counts_are_recorded(self, legacy_upstream, payloads):
+        api_base, served = legacy_upstream
+
+        reply = self.streamed_text_completion(api_base)
+
+        assert reply == "hi"
+        assert [path for path, _ in served["requests"]] == ["/v1/completions"]
+        usage = fake_openai_upstream.USAGE
+        assert self.recorded_counts(payloads) == (
+            usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"])
+
+    def test_without_the_providers_counts_litellms_estimate_is_recorded(self, legacy_upstream, payloads):
+        api_base, served = legacy_upstream
+        served["usage"] = None
+        token_counter_model = LEGACY_TEXT_COMPLETION_MODEL.partition("/")[2]
+        estimated_input = litellm.token_counter(
+            model=token_counter_model, messages=[{"role": "user", "content": LEGACY_TEXT_COMPLETION_PROMPT}])
+        estimated_output = litellm.token_counter(model=token_counter_model, text="hi", count_response_tokens=True)
+
+        reply = self.streamed_text_completion(api_base)
+
+        assert reply == "hi"
+        assert self.recorded_counts(payloads) == (
+            estimated_input, estimated_output, estimated_input + estimated_output)
+
+
+PARSER_PATCH_KEY = "litellm.CustomStreamWrapper.handle_openai_text_completion_chunk"
+SERVER_COUNTS = SimpleNamespace(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+LITELLM_ESTIMATE = SimpleNamespace(prompt_tokens=9, completion_tokens=1, total_tokens=10)
+
+
+class TestTheServersCountsOverLiteLLMsEstimate:
+    """The stream a LiteLLM below 1.63.12 hands back, on any LiteLLM: the server's usage chunk
+    goes through LiteLLM's legacy text-completion parser, and the usage chunk LiteLLM then
+    yields holds its own estimate."""
+
+    @staticmethod
+    def parser():
+        return CustomStreamWrapper(completion_stream=iter([]), model=MODEL, logging_obj=MagicMock(),
+                                   custom_llm_provider="text-completion-openai")
+
+    @staticmethod
+    def text_chunk(text, finish_reason=None):
+        return SimpleNamespace(id="cmpl-1", model=MODEL, usage=None,
+                               choices=[SimpleNamespace(text=text, finish_reason=finish_reason, index=0)])
+
+    @classmethod
+    def chunks_after_parsing(cls, parser):
+        yield cls.text_chunk("hi")
+        parser.handle_openai_text_completion_chunk(SimpleNamespace(choices=[], usage=SERVER_COUNTS))
+        yield cls.text_chunk("", finish_reason="stop")
+        yield SimpleNamespace(id="cmpl-1", model=MODEL, choices=[], usage=LITELLM_ESTIMATE)
+
+    @classmethod
+    async def async_chunks_after_parsing(cls, parser):
+        for chunk in cls.chunks_after_parsing(parser):
+            yield chunk
+
+    @staticmethod
+    def request():
+        return {"model": MODEL, "prompt": "hi there", "stream": True}
+
+    @staticmethod
+    def recorded_counts(payloads):
+        assert len(payloads) == 1, payloads
+        return payloads[0]["input_token_count"], payloads[0]["output_token_count"]
+
+    def test_the_parser_litellm_uses_is_watched(self):
+        assert hasattr(CustomStreamWrapper, "handle_openai_text_completion_chunk")
+        assert is_patched(PARSER_PATCH_KEY)
+
+    def test_a_sync_stream_records_the_servers_counts(self, payloads):
+        parser = self.parser()
+
+        def text_completion(**_kwargs):
+            return self.chunks_after_parsing(parser)
+
+        list(mw.completion_wrapper(text_completion, None, (), self.request()))
+
+        assert self.recorded_counts(payloads) == (SERVER_COUNTS.prompt_tokens, SERVER_COUNTS.completion_tokens)
+
+    def test_an_async_stream_records_the_servers_counts(self, payloads):
+        parser = self.parser()
+
+        async def atext_completion(**_kwargs):
+            return self.async_chunks_after_parsing(parser)
+
+        async def consume():
+            return await drain(await mw.acompletion_wrapper(atext_completion, None, (), self.request()))
+
+        asyncio.run(consume())
+
+        assert self.recorded_counts(payloads) == (SERVER_COUNTS.prompt_tokens, SERVER_COUNTS.completion_tokens)
+
+    def test_a_parse_between_two_reads_of_the_stream_is_not_kept(self, payloads):
+        parser = self.parser()
+
+        def text_completion(**_kwargs):
+            yield self.text_chunk("hi")
+            yield self.text_chunk("", finish_reason="stop")
+            yield SimpleNamespace(id="cmpl-1", model=MODEL, choices=[], usage=LITELLM_ESTIMATE)
+
+        stream = mw.completion_wrapper(text_completion, None, (), self.request())
+        next(stream)
+        parser.handle_openai_text_completion_chunk(SimpleNamespace(choices=[], usage=SERVER_COUNTS))
+        list(stream)
+
+        assert self.recorded_counts(payloads) == (LITELLM_ESTIMATE.prompt_tokens, LITELLM_ESTIMATE.completion_tokens)
+
+
 class TestInjectedUsageChunkHiding:
     NOW = mw.datetime.datetime.now(mw.datetime.timezone.utc)
     USAGE = SimpleNamespace(prompt_tokens=11, completion_tokens=7)
@@ -711,6 +956,75 @@ class TestRefusedCompletion:
 
         assert payloads == []
 
+    @staticmethod
+    def raise_over_an_earlier_attempt(error):
+        try:
+            raise litellm.InternalServerError(message="first attempt failed", llm_provider="openai", model=MODEL)
+        except litellm.InternalServerError:
+            raise error
+
+    @staticmethod
+    def a_chunk():
+        return litellm.ModelResponseStream(model=MODEL, choices=[
+            litellm.utils.StreamingChoices(delta=litellm.utils.Delta(content="hi"))])
+
+    @classmethod
+    def completion_call(cls, error):
+        def fails(*_args, **_kwargs):
+            cls.raise_over_an_earlier_attempt(error)
+
+        mw.completion_wrapper(fails, None, (), {"model": MODEL, "messages": MESSAGES})
+
+    @classmethod
+    def acompletion_call(cls, error):
+        async def fails(*_args, **_kwargs):
+            cls.raise_over_an_earlier_attempt(error)
+
+        asyncio.run(mw.acompletion_wrapper(fails, None, (), {"model": MODEL, "messages": MESSAGES}))
+
+    @classmethod
+    def stream_call(cls, error):
+        def stream_cut_off_after_one_chunk(*_args, **_kwargs):
+            yield cls.a_chunk()
+            cls.raise_over_an_earlier_attempt(error)
+
+        stream = mw.completion_wrapper(stream_cut_off_after_one_chunk, None, (),
+                                       {"model": MODEL, "messages": MESSAGES, "stream": True})
+        list(stream)
+
+    @classmethod
+    def astream_call(cls, error):
+        async def stream_cut_off_after_one_chunk():
+            yield cls.a_chunk()
+            cls.raise_over_an_earlier_attempt(error)
+
+        async def open_stream(*_args, **_kwargs):
+            return stream_cut_off_after_one_chunk()
+
+        async def consume():
+            stream = await mw.acompletion_wrapper(open_stream, None, (),
+                                                  {"model": MODEL, "messages": MESSAGES, "stream": True})
+            return [chunk async for chunk in stream]
+
+        asyncio.run(consume())
+
+    @pytest.mark.parametrize("call, streamed", [
+        pytest.param("completion_call", False, id="completion"),
+        pytest.param("acompletion_call", False, id="acompletion"),
+        pytest.param("stream_call", True, id="stream"),
+        pytest.param("astream_call", True, id="astream"),
+    ])
+    def test_a_non_number_status_over_an_earlier_attempt_raises_the_callers_own_error(self, payloads, call, streamed):
+        error = litellm.InternalServerError(message="last attempt failed", llm_provider="openai", model=MODEL)
+        error.status_code = {"code": 500}
+
+        with pytest.raises(litellm.InternalServerError) as raised:
+            getattr(self, call)(error)
+
+        assert raised.value is error
+        record = self.assert_one_error_record(payloads, streamed=streamed)
+        assert "error_code" not in record
+
     def test_an_abandoned_stream_is_not_recorded_as_error(self, payloads):
         stream = litellm.completion(**completion_kwargs(stream=True))
         next(iter(stream))
@@ -730,6 +1044,49 @@ class _AlwaysFails(BaseHTTPRequestHandler):
 
     def log_message(self, *_args):
         pass
+
+
+def _answering_with(statuses):
+    """A handler that answers its nth request with ``statuses[n]``, the last one
+    for every later request; None closes the connection with no answer."""
+    served = []
+
+    class AnswersWith(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            status = statuses[min(len(served), len(statuses) - 1)]
+            served.append(status)
+            if status is None:
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            body = b'{"type": "error", "error": {"type": "api_error", "message": "upstream said no"}}'
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    return AnswersWith
+
+
+@pytest.fixture
+def server_answering():
+    servers = []
+
+    def start(*statuses):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _answering_with(list(statuses)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.fixture
@@ -756,12 +1113,34 @@ def real_litellm_call(model, api_base, *, stream):
         list(response)
 
 
+def retried_litellm_call(model, api_base, *, stream):
+    response = litellm.completion(model=model, messages=MESSAGES, api_base=api_base, api_key="sk-fake",
+                                  stream=stream, num_retries=1)
+    if stream:
+        list(response)
+
+
+def the_one_failure_record(payloads):
+    assert len(payloads) == 1, payloads
+    record = payloads[0]
+    assert record["stop_reason"] == "ERROR"
+    return record
+
+
+def assert_recorded_status(payloads, status):
+    record = the_one_failure_record(payloads)
+    assert record.get("error_code") == status
+    assert f"(HTTP {status})" in record["error_reason"]
+
+
 REAL_PROVIDER_CALLS = [
     pytest.param("openai/gpt-4o-mini", "/v1", False, id="openai"),
     pytest.param("openai/gpt-4o-mini", "/v1", True, id="openai_stream"),
     pytest.param("anthropic/claude-sonnet-4-5", "", False, id="anthropic"),
     pytest.param("anthropic/claude-sonnet-4-5", "", True, id="anthropic_stream"),
 ]
+OPENAI_CALLS = REAL_PROVIDER_CALLS[:2]
+ANTHROPIC_CALLS = REAL_PROVIDER_CALLS[2:]
 
 
 class TestRealLiteLLMProviderFailures:
@@ -800,3 +1179,85 @@ class TestRealLiteLLMProviderFailures:
 
         assert len(payloads) == 1, payloads
         assert payloads[0]["error_code"] == 500
+
+    @pytest.mark.parametrize("model, path, stream", ANTHROPIC_CALLS)
+    def test_an_anthropic_529_is_sent_as_529(self, payloads, server_answering, model, path, stream):
+        with pytest.raises(litellm.InternalServerError):
+            real_litellm_call(model, server_answering(529) + path, stream=stream)
+
+        assert_recorded_status(payloads, 529)
+
+    @pytest.mark.parametrize("model, path, stream", OPENAI_CALLS)
+    def test_an_openai_route_529_keeps_529(self, payloads, server_answering, model, path, stream):
+        with pytest.raises(litellm.APIError):
+            real_litellm_call(model, server_answering(529) + path, stream=stream)
+
+        assert_recorded_status(payloads, 529)
+
+    @pytest.mark.parametrize("model, path, stream", REAL_PROVIDER_CALLS)
+    def test_a_504_the_provider_answered_is_sent_as_504(self, payloads, server_answering, model, path, stream):
+        with pytest.raises(litellm.Timeout):
+            real_litellm_call(model, server_answering(504) + path, stream=stream)
+
+        assert_recorded_status(payloads, 504)
+
+    @pytest.mark.parametrize("model, path, stream", REAL_PROVIDER_CALLS)
+    def test_a_408_the_provider_answered_is_sent_as_408(self, payloads, server_answering, model, path, stream):
+        with pytest.raises(litellm.Timeout):
+            real_litellm_call(model, server_answering(408) + path, stream=stream)
+
+        assert_recorded_status(payloads, 408)
+
+    @pytest.mark.parametrize("model, path, stream", REAL_PROVIDER_CALLS)
+    def test_a_retry_after_a_dropped_connection_keeps_the_last_attempts_429(
+            self, payloads, server_answering, model, path, stream):
+        with pytest.raises(litellm.RateLimitError):
+            retried_litellm_call(model, server_answering(None, 429) + path, stream=stream)
+
+        assert_recorded_status(payloads, 429)
+
+    @pytest.mark.parametrize("model, path, stream", REAL_PROVIDER_CALLS)
+    def test_a_retry_where_no_attempt_was_answered_sends_no_error_code(
+            self, payloads, server_answering, model, path, stream):
+        with pytest.raises(litellm.InternalServerError):
+            retried_litellm_call(model, server_answering(None, None) + path, stream=stream)
+
+        record = the_one_failure_record(payloads)
+        assert "error_code" not in record
+        assert "(HTTP" not in record["error_reason"]
+
+    @pytest.mark.parametrize("model, path, stream", REAL_PROVIDER_CALLS)
+    def test_a_retried_500_keeps_500(self, payloads, server_answering, model, path, stream):
+        with pytest.raises(litellm.InternalServerError):
+            retried_litellm_call(model, server_answering(500, 500) + path, stream=stream)
+
+        assert_recorded_status(payloads, 500)
+
+
+class TestATextCompletionAnsweredWithoutAStream:
+    """A ``stream`` value other than ``True`` that LiteLLM answers with a plain response, as strict provider paths do."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [1, "true"], ids=["one", "string-true"])
+    async def test_a_text_completion_answered_without_a_stream_is_metered_once_as_not_streamed(self, payloads, stream):
+        response = await litellm.atext_completion(
+            model=MODEL, prompt="hi there", mock_response="hello world", stream=stream)
+
+        assert (isinstance(response, mw._ObservedStream),
+                [(payload["middleware_source"], payload["is_streamed"], payload["input_token_count"] > 0,
+                  payload["output_token_count"] > 0) for payload in payloads]) == (
+            False, [("PYTHON", False, True, True)])
+
+
+class TestWhatCountsAsAStream:
+    """The client wrapper meters a response as a stream only when LiteLLM returned one."""
+
+    @pytest.mark.parametrize("response, is_stream", [
+        pytest.param(TextCompletionStreamWrapper(completion_stream=iter([]), model=MODEL), True,
+                     id="text-completion-stream"),
+        pytest.param(CustomStreamWrapper(completion_stream=iter([]), model=MODEL, logging_obj=MagicMock()), True,
+                     id="chat-stream"),
+        pytest.param(TextCompletionResponse(), False, id="text-completion-response"),
+    ])
+    def test_only_a_litellm_stream_is_a_stream(self, response, is_stream):
+        assert mw._is_stream(response) is is_stream

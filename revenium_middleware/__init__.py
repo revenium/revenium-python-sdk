@@ -210,7 +210,8 @@ from .agentic_outcomes import AgenticOutcomeClient, AgenticOutcomeSettings  # no
 from .job_context import JobContext  # noqa: E402
 from .job_history import (  # noqa: E402
     JobOutcomeAmendment, get_conversion_funnel, get_job, get_job_roi,
-    get_job_transactions, get_job_types, get_outcome_history, list_jobs,
+    get_job_transactions, get_job_transactions_page, get_job_types,
+    get_outcome_history, iter_job_transactions, list_jobs,
 )
 from .job_type_economics import (  # noqa: E402
     Baseline, BaselineProvenance, BaselineThroughputPeriod,
@@ -289,6 +290,9 @@ __all__ = [
     "get_job_roi",
     "get_job_transactions",
     "get_conversion_funnel",
+    # A large job's transactions, page by page (FRONT-4528)
+    "get_job_transactions_page",
+    "iter_job_transactions",
     "OutcomeNotReportedError",
     "OutcomeAmendConflictError",
     "PeriodFactEntry",

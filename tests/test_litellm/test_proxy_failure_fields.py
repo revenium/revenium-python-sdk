@@ -27,6 +27,7 @@ import datetime
 import os
 import time
 import typing
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -49,13 +50,16 @@ from revenium_middleware.litellm.proxy import middleware as mw  # noqa: E402
 from revenium_middleware.litellm.proxy.guardrail import ReveniumGuardrail  # noqa: E402
 
 from . import test_proxy_client_wrapper_metering as guardrail_proxy_tests  # noqa: E402
+from . import test_proxy_guardrail_streaming as streaming_tests  # noqa: E402
 from .fake_openai_upstream import REFUSAL_DELAY_SECONDS, REFUSAL_QUOTE, REFUSED_MODEL, api_base, start_upstream  # noqa: E402
 from .proxy_hook_harness import (  # noqa: E402
     after_pre_call,
     base_kwargs,
     drive_metering,
+    GuardrailResponse,
     guardrail_data,
     make_key_dict,
+    make_success_response,
     run_hook,
     run_inline,
     submitted_args,
@@ -320,6 +324,22 @@ class TestTheDeprecatedCallback:
         assert (args["error_reason"], args["error_code"], args["request_duration"]) == (
             "RateLimitError (HTTP 429)", 429, 400)
 
+    def test_a_failed_streamed_call_is_flagged_as_streamed(self, mock_submit, _get_client, _run):
+        _metering_owner.reset_metering_owner()
+        kwargs = base_kwargs()
+        kwargs["stream"] = True
+        kwargs["exception"] = _rate_limited()
+        started = datetime.datetime.now()
+        run_hook(mw.proxy_handler_instance.async_log_failure_event(
+            kwargs, None, started, started + datetime.timedelta(milliseconds=400)))
+
+        assert submitted_args(mock_submit)["is_streamed"] is True
+
+    def test_a_failed_call_without_stream_is_not_flagged(self, mock_submit, _get_client, _run):
+        args = self._record_of(mock_submit, _rate_limited())
+
+        assert args["is_streamed"] is False
+
     def test_a_timeout_sends_no_error_code(self, mock_submit, _get_client, _run):
         args = self._record_of(mock_submit, litellm.Timeout(message="timed out", model=MODEL, llm_provider="openai"))
 
@@ -340,6 +360,212 @@ class TestTheDeprecatedCallback:
 
         assert args["error_reason"] == "BadRequestError (HTTP 400)"
         assert "ZEBRA42" not in repr(args)
+
+
+ABSENT = object()
+
+STREAM_FLAG_ROWS = [
+    pytest.param(True, ABSENT, True, id="body-true"),
+    pytest.param(ABSENT, {"optional_params": {"stream": True}}, True, id="hidden-true"),
+    pytest.param(False, {"optional_params": {"stream": True}}, True, id="body-false-hidden-true"),
+    pytest.param("true", ABSENT, False, id="body-string-true"),
+    pytest.param(ABSENT, {"optional_params": {}}, False, id="hidden-empty"),
+    pytest.param(ABSENT, "garbled", False, id="hidden-not-a-mapping"),
+    pytest.param(ABSENT, {"optional_params": "x"}, False, id="optional-params-not-a-mapping"),
+]
+# The callback's success path reads hidden_params with .get at a later line, so a
+# non-mapping there raises before any record is sent. Only that row is skipped.
+STREAM_FLAG_ROWS_ON_SUCCESS = [row for row in STREAM_FLAG_ROWS if row.id != "hidden-not-a-mapping"]
+
+
+def _usage():
+    return litellm.types.utils.Usage(prompt_tokens=5, completion_tokens=10, total_tokens=15)
+
+
+def _guardrail_request(stream, hidden_params):
+    data = after_pre_call(guardrail_data())
+    data["metadata"].pop("hidden_params")
+    if hidden_params is not ABSENT:
+        data["metadata"]["hidden_params"] = hidden_params
+    if stream is not ABSENT:
+        data["stream"] = stream
+    return data
+
+
+def _callback_kwargs(stream, hidden_params):
+    kwargs = base_kwargs()
+    if hidden_params is not ABSENT:
+        kwargs["litellm_params"]["metadata"]["hidden_params"] = hidden_params
+    if stream is not ABSENT:
+        kwargs["stream"] = stream
+    return kwargs
+
+
+@pytest.mark.usefixtures("default_capture")
+class TestBothPathsReadTheStreamFlagAlike:
+    @staticmethod
+    async def _guardrail_record(guardrail, submit, event, stream, hidden_params):
+        data = _guardrail_request(stream, hidden_params)
+        if event == "failure":
+            await guardrail.async_post_call_failure_hook(
+                request_data=data, original_exception=_rate_limited(), user_api_key_dict=make_key_dict())
+        else:
+            await guardrail.async_post_call_success_hook(
+                data=data, user_api_key_dict=make_key_dict(), response=GuardrailResponse(usage=_usage()))
+        return submitted_args(submit)
+
+    @staticmethod
+    async def _callback_record(event, stream, hidden_params):
+        _metering_owner.reset_metering_owner()
+        kwargs = _callback_kwargs(stream, hidden_params)
+        started = datetime.datetime.now()
+        handler = mw.proxy_handler_instance
+        with patch.object(mw, "submit_ai_event") as mock_submit, \
+                patch.object(mw, "get_client", return_value=object()), \
+                patch.object(mw, "run_async_in_thread", side_effect=drive_metering):
+            if event == "failure":
+                kwargs["exception"] = _rate_limited()
+                await handler.async_log_failure_event(kwargs, None, started, started)
+            else:
+                await handler.async_log_success_event(
+                    kwargs, make_success_response(_usage()), started, started)
+            return submitted_args(mock_submit)
+
+    async def _both_paths(self, guardrail, submit, event, stream, hidden_params):
+        guardrail_record = await self._guardrail_record(guardrail, submit, event, stream, hidden_params)
+        callback_record = await self._callback_record(event, stream, hidden_params)
+        return guardrail_record["is_streamed"], callback_record["is_streamed"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream, hidden_params, expected", STREAM_FLAG_ROWS)
+    async def test_a_failed_call_is_flagged_the_same_on_both_paths(
+            self, guardrail, submit, stream, hidden_params, expected):
+        assert await self._both_paths(guardrail, submit, "failure", stream, hidden_params) == (expected, expected)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream, hidden_params, expected", STREAM_FLAG_ROWS_ON_SUCCESS)
+    async def test_a_successful_call_is_flagged_the_same_on_both_paths(
+            self, guardrail, submit, stream, hidden_params, expected):
+        assert await self._both_paths(guardrail, submit, "success", stream, hidden_params) == (expected, expected)
+
+
+STREAM_ROUTES = {
+    "chat": ("/v1/chat/completions", {
+        "model": guardrail_proxy_tests.CHAT_ALIAS, "messages": guardrail_proxy_tests.MESSAGES}),
+    "messages-bridged": ("/v1/messages", {
+        "model": guardrail_proxy_tests.CHAT_ALIAS, "max_tokens": 16, "messages": guardrail_proxy_tests.MESSAGES}),
+    "responses-native": ("/v1/responses", {
+        "model": guardrail_proxy_tests.RESPONSES_NATIVE_ALIAS, "input": "hi"}),
+    "responses-bridged": ("/v1/responses", {
+        "model": guardrail_proxy_tests.RESPONSES_BRIDGE_ALIAS, "input": "hi"}),
+}
+
+# (route, request stream, whether the client got an event stream). Chat, bridged
+# /v1/messages and bridged Responses stream only on True: a truthy 1 or "true"
+# reaches the fake upstream, which answers with a stream the call did not ask
+# LiteLLM to read, so the client gets a 500 error body. Native Responses streams
+# on any truthy value.
+STREAM_ROUTE_ROWS = [
+    pytest.param("chat", True, True, id="chat-true"),
+    pytest.param("chat", 1, False, id="chat-one"),
+    pytest.param("chat", "true", False, id="chat-string-true"),
+    pytest.param("chat", ABSENT, False, id="chat-absent"),
+    pytest.param("messages-bridged", True, True, id="messages-bridged-true"),
+    pytest.param("messages-bridged", 1, False, id="messages-bridged-one"),
+    pytest.param("messages-bridged", "true", False, id="messages-bridged-string-true"),
+    pytest.param("messages-bridged", ABSENT, False, id="messages-bridged-absent"),
+    pytest.param("responses-native", True, True, id="responses-native-true"),
+    pytest.param("responses-native", 1, True, id="responses-native-one"),
+    pytest.param("responses-native", "true", True, id="responses-native-string-true"),
+    pytest.param("responses-native", ABSENT, False, id="responses-native-absent"),
+    pytest.param("responses-bridged", True, True, id="responses-bridged-true"),
+    pytest.param("responses-bridged", 1, False, id="responses-bridged-one"),
+    pytest.param("responses-bridged", "true", False, id="responses-bridged-string-true"),
+    pytest.param("responses-bridged", ABSENT, False, id="responses-bridged-absent"),
+]
+
+
+@pytest.fixture(scope="class")
+def uncooled_proxy(tmp_path_factory):
+    """The README's guardrail proxy with router cooldowns off, so one 500 does not turn the next call into a 429."""
+    upstream = start_upstream()
+    config = guardrail_proxy_tests._readme_config(
+        upstream, {"router_settings": {"disable_cooldowns": True, "num_retries": 0}})
+    config_path = tmp_path_factory.mktemp("stream_routes") / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    callback_lists = {name: list(value) for name, value in guardrail_proxy_tests._callback_lists().items()}
+    previous_router = proxy_server.llm_router
+    asyncio.run(proxy_server.initialize(config=str(config_path)))
+    try:
+        yield TestClient(proxy_server.app)
+    finally:
+        for name, value in guardrail_proxy_tests._callback_lists().items():
+            value[:] = callback_lists.get(name, [])
+        proxy_server.llm_router = previous_router
+        _metering_owner.reset_metering_owner()
+        upstream.shutdown()
+
+
+@pytest.mark.usefixtures("default_capture")
+class TestTheStoredFlagIsWhetherTheClientGotAStream:
+    @pytest.mark.parametrize("route, stream, client_gets_stream", STREAM_ROUTE_ROWS)
+    def test_one_row_and_its_flag_matches_what_the_client_received(
+            self, uncooled_proxy, metered_rows, route, stream, client_gets_stream):
+        path, body = STREAM_ROUTES[route]
+        if stream is not ABSENT:
+            body = {**body, "stream": stream}
+
+        response = uncooled_proxy.post(path, json=body, headers=guardrail_proxy_tests.SUBSCRIBER_HEADERS)
+
+        rows = metered_rows(GUARDRAIL_SOURCE)
+        got_stream = response.headers["content-type"].startswith("text/event-stream")
+        assert (got_stream, [(row["middleware_source"], row["is_streamed"]) for row in rows]) == (
+            client_gets_stream, [(GUARDRAIL_SOURCE, client_gets_stream)])
+
+
+STREAM_ASKED_ROWS = [
+    pytest.param(True, True, id="true"),
+    pytest.param(1, True, id="one"),
+    pytest.param("true", True, id="string-true"),
+    pytest.param(False, False, id="false"),
+    pytest.param(0, False, id="zero"),
+    pytest.param(ABSENT, False, id="absent"),
+]
+
+
+def _logging_kwargs_asking(call_type, stream):
+    kwargs = streaming_tests.logging_kwargs(call_type, stream=False)
+    if stream is ABSENT:
+        del kwargs["stream"]
+    else:
+        kwargs["stream"] = stream
+    return kwargs
+
+
+class TestTheOwnerCheckAndTheLoggingGateAgreeOnWhenAStreamWasAsked:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", ["anthropic_messages", "aresponses"])
+    @pytest.mark.parametrize("stream, asked", STREAM_ASKED_ROWS)
+    async def test_the_logging_event_meters_a_call_exactly_when_a_stream_was_asked_for(
+            self, guardrail, submit, call_type, stream, asked):
+        await guardrail.async_log_success_event(
+            _logging_kwargs_asking(call_type, stream),
+            GuardrailResponse(usage=streaming_tests.AssembledUsage()),
+            streaming_tests.NOW,
+            streaming_tests.LATER,
+        )
+
+        assert [call.args[1]["is_streamed"] for call in submit.call_args_list] == ([True] if asked else [])
+
+    @pytest.mark.parametrize("stream, asked", STREAM_ASKED_ROWS)
+    def test_the_owner_check_leaves_an_asked_stream_of_an_unmetered_type_to_the_client_wrapper(
+            self, guardrail, stream, asked):
+        request_kwargs = {
+            "proxy_server_request": {}, "litellm_logging_obj": SimpleNamespace(call_type="atext_completion")}
+        if stream is not ABSENT:
+            request_kwargs["stream"] = stream
+
+        assert guardrail.meters_request(request_kwargs) is (not asked)
 
 
 REFUSED_ALIAS = "back-5842-refused"

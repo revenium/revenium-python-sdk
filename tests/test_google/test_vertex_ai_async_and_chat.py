@@ -616,6 +616,90 @@ class TestAutomaticFunctionCallingChatTurn:
         assert {record["trace_id"] for record in completion_kwargs(mock_revenium_client)} == {"chat-trace"}
         assert len(checks) == 1
 
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    def test_a_tool_that_streams_another_model_adds_one_record_under_the_chat(self, mock_revenium_client,
+                                                                               monkeypatch, mode):
+        from revenium_middleware.google.vertex_ai import middleware as vertex_middleware
+        checks = []
+        monkeypatch.setattr(vertex_middleware, "check_enforcement", lambda *args, **kwargs: checks.append(kwargs))
+        streamed = []
+
+        async def stream_async(prompt):
+            return await drain(await calls.vertex_model().generate_content_async(
+                prompt, stream=True, usage_metadata={"trace_id": "tool-trace"}))
+
+        def get_weather(city: str):
+            """The weather in a city."""
+            prompt = f"Weather in {city}?"
+            if mode == "sync":
+                streamed.extend(calls.vertex_model().generate_content(
+                    prompt, stream=True, usage_metadata={"trace_id": "tool-trace"}))
+            else:
+                streamed.extend(asyncio.run(stream_async(prompt)))
+            return {"forecast": "sunny"}
+
+        chat, client = _function_calling_chat((_tool_call(1000, 20, "Paris"), _answer(1200, 30)), get_weather)
+
+        chat.send_message("Weather in Paris?", usage_metadata={"trace_id": "chat-trace"})
+
+        assert len(client.served) == 2
+        assert _token_counts(mock_revenium_client) == [
+            (calls.INPUT_TOKENS, calls.OUTPUT_TOKENS), (1000, 20), (1200, 30)]
+        sent = completion_kwargs(mock_revenium_client)
+        assert {record["trace_id"] for record in sent} == {"chat-trace"}
+        streamed_by_input = {record["input_token_count"]: record["is_streamed"] for record in sent}
+        assert streamed_by_input == {calls.INPUT_TOKENS: True, 1000: False, 1200: False}
+        assert "".join(chunk.text for chunk in streamed) == "hi"
+        assert len(checks) == 1
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    def test_a_stream_a_tool_makes_inside_its_own_job_is_recorded_under_the_chats_job(self, mock_revenium_client,
+                                                                                       mode):
+        from revenium_middleware._core.context import _agentic_job_context, set_agentic_job_fields
+
+        async def stream_async(prompt):
+            return await drain(await calls.vertex_model().generate_content_async(prompt, stream=True))
+
+        def get_weather(city: str):
+            """The weather in a city."""
+            token = set_agentic_job_fields(job_id="tool-job")
+            try:
+                prompt = f"Weather in {city}?"
+                if mode == "sync":
+                    list(calls.vertex_model().generate_content(prompt, stream=True))
+                else:
+                    asyncio.run(stream_async(prompt))
+            finally:
+                _agentic_job_context.reset(token)
+            return {"forecast": "sunny"}
+
+        chat, _ = _function_calling_chat((_tool_call(1000, 20, "Paris"), _answer(1200, 30)), get_weather)
+        token = set_agentic_job_fields(job_id="chat-job")
+        try:
+            chat.send_message("Weather in Paris?")
+        finally:
+            _agentic_job_context.reset(token)
+
+        sent = completion_kwargs(mock_revenium_client)
+        assert len(sent) == 3
+        assert {(record.get("extra_body") or {}).get("agenticJobId") for record in sent} == {"chat-job"}
+
+    def test_a_streamed_chat_message_a_tool_sends_through_generate_content_is_one_record(self, mock_revenium_client):
+        def get_weather(city: str):
+            """The weather in a city."""
+            public_model, chat_model = calls.vertex_model(), calls.vertex_model()
+            chat_model._generate_content_streaming = lambda **kwargs: public_model.generate_content(
+                stream=True, **kwargs)
+            list(chat_model.start_chat().send_message(f"Weather in {city}?", stream=True))
+            return {"forecast": "sunny"}
+
+        chat, _ = _function_calling_chat((_tool_call(1000, 20, "Paris"), _answer(1200, 30)), get_weather)
+
+        chat.send_message("Weather in Paris?")
+
+        assert _token_counts(mock_revenium_client) == [
+            (calls.INPUT_TOKENS, calls.OUTPUT_TOKENS), (1000, 20), (1200, 30)]
+
     def test_a_nested_call_with_an_image_is_marked_as_vision_but_the_text_chat_is_not(self, mock_revenium_client):
         from vertexai.generative_models import Part
 

@@ -1,9 +1,11 @@
+import asyncio
 import contextlib
 import datetime
 import functools
 import importlib
 import inspect
 import itertools
+import json
 import logging
 import os
 import queue
@@ -28,6 +30,7 @@ from revenium_middleware._core.metering import current_client, recorded_under
 from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.enforcement import check_enforcement, is_bypass_enabled, is_circuit_breaker_enabled
 from revenium_middleware._core.exceptions import BudgetExceededError  # noqa: F401 — re-exported via openai.exceptions
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.subscriber import extract_subscriber_from_metadata
 from revenium_middleware._core.fields import extract_org_and_product, extract_common_metadata, extract_agentic_job_fields, extract_skill_fields, extract_coding_assistant_fields, extract_service_tier_fields, extract_effort_field, extract_prompt_context_fields, merge_extra_body
 from revenium_middleware._core.config import is_capture_prompts_enabled, is_selective_metering_enabled
@@ -44,12 +47,12 @@ from revenium_middleware._core.call_ownership import (
 from revenium_middleware._core import submit_ai_event
 from revenium_middleware._core.usage_iterations import billed_iterations, submit_iteration_records
 from revenium_middleware._core.failed_calls import (
-    ERROR_STOP_REASON, CallFailure, exception_in_flight, failed_transaction_id, failure_of,
+    CallFailure, cancelled_call, exception_in_flight, failed_transaction_id, failure_of,
 )
 from revenium_middleware._core.langchain_settings import langchain_usage_metadata
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.perplexity_cost import extract_reported_cost, read_reported_usage, reported_cost_of
-from revenium_middleware._core.perplexity_usage_metadata import take_usage_metadata
+from revenium_middleware._core.perplexity_usage_metadata import perplexity_bound_client, take_usage_metadata
 from revenium_middleware._core.cache_tokens import (
     billable_input_tokens,
     extract_cache_creation_ttl_counts,
@@ -61,8 +64,11 @@ from revenium_middleware._core.cache_tokens import (
 # Azure OpenAI support imports
 from .provider import Provider, detect_provider, get_provider_metadata, is_azure_provider
 from .azure_model_resolver import resolve_azure_model_name
-from .raw_response import is_raw_response, tap_async_sse_body, tap_sse_body
+from .raw_response import is_async_streaming_response, is_raw_response, tap_async_sse_body, tap_sse_body
+from .stream_options import may_add_stream_options
+from revenium_middleware._core.whole_body_tap import is_body_read, tap_async_whole_body
 from openai import BaseModel as OpenAIBaseModel
+from openai.types.chat import ChatCompletion
 
 try:
     from openai._legacy_response import LegacyAPIResponse
@@ -352,7 +358,7 @@ def extract_usage_data(response, operation_type: OperationType, request_time: st
     transaction_id = getattr(response, 'id', str(uuid.uuid4()))
 
     # Detect provider for this request
-    provider = detect_provider(client_instance, getattr(client_instance, 'base_url', None) if client_instance else None)
+    provider = detect_provider(client_instance)
     provider_metadata = get_provider_metadata(provider)
 
     # Extract raw model name from response
@@ -361,9 +367,7 @@ def extract_usage_data(response, operation_type: OperationType, request_time: st
     # Resolve model name for Azure deployments
     if is_azure_provider(provider) and raw_model_name:
         # For Azure, response.model contains deployment name, resolve to LiteLLM model name
-        base_url = getattr(client_instance, 'base_url', None) if client_instance else None
-        headers = {}  # Headers would need to be passed from wrapper context
-        resolved_model_name = resolve_azure_model_name(raw_model_name, base_url, headers)
+        resolved_model_name = resolve_azure_model_name(raw_model_name)
         logger.debug(f"Azure model resolution: {raw_model_name} -> {resolved_model_name}")
     else:
         resolved_model_name = raw_model_name
@@ -666,6 +670,8 @@ async def log_token_usage(
         logger.debug("Metering call result: %s", result)
         if result is not None:  # None: submit_ai_event buffered the record instead of sending it
             logger.debug("REVENIUM SUCCESS: Metering call successful: %s", result.id)
+    except RedirectedRecordDropped:
+        pass
     except Exception as e:
         if not shutdown_event.is_set():
             # Categorize the exception for better error handling
@@ -700,6 +706,7 @@ def create_metering_call(
     failure: Optional[CallFailure] = None,
     request_prompts: Optional[Dict[str, Any]] = None,
     accumulated_content: Optional[str] = None,
+    response_time_dt: Optional[datetime.datetime] = None,
 ):
     """
     Unified function to create and execute metering calls for any operation
@@ -713,11 +720,14 @@ def create_metering_call(
 
     ``usage_iterations`` and ``iteration_request`` are passed to
     ``log_token_usage`` unchanged. ``failure`` marks the record of a failed
-    call: stop reason ERROR, its error reason and key, no captured prompt.
+    or cancelled call: stop reason ERROR or CANCELLED, its error reason (none
+    for a cancel) and key, no captured prompt.
 
     ``request_prompts`` is the captured prompt of a request that is not a chat
     body, so ``request_body`` keeps deciding the operation subtype alone.
     ``accumulated_content`` is a streamed call's reply text.
+    ``response_time_dt`` is when the call ended, for a record sent after
+    that; it defaults to now.
     """
     # Import trace field functions
     from .trace_fields import (
@@ -729,7 +739,7 @@ def create_metering_call(
     )
 
     # Record timing
-    response_time_dt = datetime.datetime.now(datetime.timezone.utc)
+    response_time_dt = response_time_dt or datetime.datetime.now(datetime.timezone.utc)
     response_time = response_time_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     request_time = request_time_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     request_duration = (
@@ -750,7 +760,7 @@ def create_metering_call(
     if stop_reason:
         usage_data["stop_reason"] = stop_reason
     if failure is not None:
-        usage_data["stop_reason"] = ERROR_STOP_REASON
+        usage_data["stop_reason"] = failure.stop_reason
     reported_cost = _provider_reported_cost(usage_data.get("provider"), response)
 
     # Override streaming and timing info
@@ -984,7 +994,20 @@ def _with_forced_usage_reporting(kwargs):
         caller_options = {}
     forced = dict(kwargs)
     forced['stream_options'] = {**caller_options, 'include_usage': True}
-    return forced, bool(caller_options.get('include_usage'))
+    caller_requested_usage = bool(caller_options.get('include_usage'))
+    return forced, caller_requested_usage
+
+
+def _streamed_chat_request(instance, kwargs):
+    """The ``kwargs`` a streamed chat call sends, and whether a usage-only chunk is the caller's to see.
+
+    Usage is asked for on the caller's behalf, and its chunk hidden, only where
+    ``may_add_stream_options`` allows. Otherwise the request goes out as the caller wrote it
+    and the stream reaches them untouched.
+    """
+    if not may_add_stream_options(getattr(instance, '_client', None), kwargs):
+        return kwargs, True
+    return _with_forced_usage_reporting(kwargs)
 
 
 def _http_response_of(stream):
@@ -1345,9 +1368,7 @@ def _is_perplexity_bound(instance):
     both middlewares are loaded the wrappers chain via wrapt, so Perplexity-bound
     calls are left to the Perplexity wrapper to avoid double-metering.
     """
-    client_instance = getattr(instance, '_client', None)
-    base_url = getattr(client_instance, 'base_url', None) if client_instance else None
-    return bool(base_url) and "perplexity" in str(base_url).lower()
+    return perplexity_bound_client(instance) is not None
 
 
 _PERPLEXITY_CHAT_WRAP = "perplexity:openai.resources.chat.completions.Completions.create"
@@ -1428,8 +1449,7 @@ def _cap_provider_label(client_instance, provider_metadata=None):
     if not is_circuit_breaker_enabled():
         return None
     if provider_metadata is None:
-        base_url = getattr(client_instance, 'base_url', None) if client_instance else None
-        provider_metadata = get_provider_metadata(detect_provider(client_instance, base_url))
+        provider_metadata = get_provider_metadata(detect_provider(client_instance))
     return provider_metadata["provider"]
 
 
@@ -1489,32 +1509,84 @@ def _meter_chat_completion(response, call: _MeteredCall):
     )
 
 
+def _meter_owned_responses_response(response, call: _MeteredCall):
+    # The Revenium backend has no separate RESPONSES operation type yet.
+    _meter_owned_response(response, OperationType.CHAT, call.request_time_dt, call.usage_metadata,
+                          client_instance=call.client_instance,
+                          time_to_first_token=_elapsed_ms_since(call.request_time_dt),
+                          provider_metadata=call.provider_metadata, request_prompts=call.request_prompts)
+
+
+def _decoded_body(body, model_type):
+    try:
+        return model_type.construct(**json.loads(body))
+    except (TypeError, ValueError) as e:
+        logger.debug("OpenAI response body is not a JSON object, so it carries no usage: %s", e)
+        return None
+
+
+def _meter_when_read(response, model_type, meter, metering_client):
+    """Meter an async ``with_streaming_response`` body, decoded as ``model_type``,
+    from the caller's own read of it, in the context the call started in."""
+    call_context = CallContext()
+
+    def on_body(body):
+        parsed = _decoded_body(body, model_type)
+        if parsed is not None:
+            call_context.run_recorded_under(metering_client, meter, parsed)
+
+    if is_body_read(response):
+        on_body(response.http_response.content)
+        return
+    claim_call_for_transport(OPENAI)
+    tap_async_whole_body(response, on_body, logger, "OpenAI")
+
+
 def _failed_response(model):
     return SimpleNamespace(id=failed_transaction_id(), model=model or "unknown", usage=_ZERO_RESPONSES_USAGE,
                            system_fingerprint=None, choices=[])
 
 
+def _record_unanswered_call(call: _MeteredCall, model, is_streamed, metering_client, failure: CallFailure):
+    try:
+        with recorded_under(metering_client):
+            create_metering_call(
+                _failed_response(model), OperationType.CHAT, call.request_time_dt, call.usage_metadata,
+                client_instance=call.client_instance, is_streamed=bool(is_streamed),
+                request_body=call.request_body, provider_metadata=call.provider_metadata, failure=failure,
+            )
+    except Exception as metering_error:
+        logger.warning("Could not record an unanswered OpenAI call: %s", metering_error)
+
+
+@contextlib.contextmanager
+def _recording_cancellation(call: _MeteredCall, model, is_streamed, metering_client):
+    """Send one zero-token CANCELLED record for a call cancelled before the
+    provider answered, then let the cancellation through unchanged. Queuing
+    the record never awaits, so the cancelled task is not held up."""
+    try:
+        yield
+    except asyncio.CancelledError:
+        claim_call_for_transport(OPENAI)
+        _record_unanswered_call(call, model, is_streamed, metering_client, cancelled_call())
+        raise
+
+
 @contextlib.contextmanager
 def _recording_failure(call: _MeteredCall, model, is_streamed, metering_client):
-    """Send one ERROR record for a call the provider refused, under the
+    """Send one ERROR record for a call the provider refused, or one
+    CANCELLED record for a call cancelled before it answered, under the
     metering client current when the call started, then let the caller's
     exception through unchanged."""
     outer = exception_in_flight()
-    try:
-        yield
-    except Exception as error:
-        failure = failure_of(error, outer)
-        if failure is not None:
-            try:
-                with recorded_under(metering_client):
-                    create_metering_call(
-                        _failed_response(model), OperationType.CHAT, call.request_time_dt, call.usage_metadata,
-                        client_instance=call.client_instance, is_streamed=bool(is_streamed),
-                        request_body=call.request_body, provider_metadata=call.provider_metadata, failure=failure,
-                    )
-            except Exception as metering_error:
-                logger.warning("Could not record a failed OpenAI call: %s", metering_error)
-        raise
+    with _recording_cancellation(call, model, is_streamed, metering_client):
+        try:
+            yield
+        except Exception as error:
+            failure = failure_of(error, outer)
+            if failure is not None:
+                _record_unanswered_call(call, model, is_streamed, metering_client, failure)
+            raise
 
 
 def create_wrapper(wrapped, instance, args, kwargs):
@@ -1530,9 +1602,9 @@ def create_wrapper(wrapped, instance, args, kwargs):
     call = _begin_chat_call(instance, kwargs)
 
     stream = kwargs.get('stream', False)
-    caller_requested_usage = False
+    usage_chunk_is_callers = False
     if stream:
-        kwargs, caller_requested_usage = _with_forced_usage_reporting(kwargs)
+        kwargs, usage_chunk_is_callers = _streamed_chat_request(instance, kwargs)
 
     logger.debug(
         "Calling wrapped function with args: %s, kwargs: %s",
@@ -1553,7 +1625,7 @@ def create_wrapper(wrapped, instance, args, kwargs):
                 call.usage_metadata,
                 client_instance=call.client_instance,
                 request_body=call.request_body,
-                caller_requested_usage=caller_requested_usage
+                usage_chunk_is_callers=usage_chunk_is_callers
             )
 
     logger.debug("Handling non-streaming response: %s", sanitize_for_logging(response))
@@ -1582,11 +1654,11 @@ def _observing_chunk(process_chunk, chunk):
         logger.warning("Could not meter a chat stream chunk (%s); the stream continues", type(error).__name__)
 
 
-def _is_injected_usage_chunk(chunk, caller_requested_usage):
-    """The final empty-choices usage chunk only exists because the middleware
-    forced stream_options.include_usage; hide it from the caller unless they
-    asked for usage themselves."""
-    if caller_requested_usage:
+def _is_injected_usage_chunk(chunk, usage_chunk_is_callers):
+    """Whether a chunk is the empty-choices usage chunk the middleware asked for
+    on the caller's behalf, to hide from them. When the caller asked for usage
+    themselves, or the middleware did not ask, every chunk is theirs."""
+    if usage_chunk_is_callers:
         return False
     return not getattr(chunk, 'choices', None) and bool(getattr(chunk, 'usage', None))
 
@@ -1597,7 +1669,7 @@ def handle_streaming_response(
     usage_metadata,
     client_instance: Optional[Any] = None,
     request_body: Optional[Dict[str, Any]] = None,
-    caller_requested_usage: bool = False
+    usage_chunk_is_callers: bool = False
 ):
     """
     Handle streaming responses from OpenAI/Azure OpenAI.
@@ -1628,7 +1700,7 @@ def handle_streaming_response(
             # Store for Azure provider detection
             self.client_instance = client_instance
             self.request_body = request_body
-            self.caller_requested_usage = caller_requested_usage
+            self.usage_chunk_is_callers = usage_chunk_is_callers
             self._closed = False
             self._usage_logged = False
             self.failure = None
@@ -1663,7 +1735,7 @@ def handle_streaming_response(
             self._saw_chunk = True
 
         def _injected_usage_chunk(self, chunk):
-            return _is_injected_usage_chunk(chunk, self.caller_requested_usage)
+            return _is_injected_usage_chunk(chunk, self.usage_chunk_is_callers)
 
         def _record_failure(self, error):
             self.failure = self._call_context.run(failure_of, error, self._outer)
@@ -1766,8 +1838,7 @@ def handle_streaming_response(
             reasoning_token_count = 0
             reported_cost = None
             cache_creation_ttl_counts = {}
-            provider = detect_provider(self.client_instance,
-                                       getattr(self.client_instance, 'base_url', None) if self.client_instance else None)
+            provider = detect_provider(self.client_instance)
 
             # First check if we have the final usage data from the special chunk
             if self.final_usage:
@@ -1795,7 +1866,7 @@ def handle_streaming_response(
                 logger.warning("No usage data found in streaming response!")
 
             failure = self.failure
-            stop_reason = ERROR_STOP_REASON if failure else get_stop_reason(self.finish_reason)
+            stop_reason = failure.stop_reason if failure else get_stop_reason(self.finish_reason)
             response_id = self.response_id or (failed_transaction_id() if failure else None)
 
             # Log the token usage
@@ -1810,9 +1881,7 @@ def handle_streaming_response(
                 # Resolve model name for Azure deployments
                 raw_model_name = self.model or (failure and (self.request_body or {}).get("model")) or "unknown"
                 if is_azure_provider(provider) and raw_model_name != "unknown":
-                    base_url = getattr(self.client_instance, 'base_url', None) if self.client_instance else None
-                    headers = {}  # Headers would need to be passed from wrapper context
-                    resolved_model_name = resolve_azure_model_name(raw_model_name, base_url, headers)
+                    resolved_model_name = resolve_azure_model_name(raw_model_name)
                     logger.debug(f"Azure streaming model resolution: {raw_model_name} -> {resolved_model_name}")
                 else:
                     resolved_model_name = raw_model_name
@@ -2078,11 +2147,7 @@ def _meter_non_streamed_response(response, call: _MeteredCall):
             _pending_background_response(call.usage_metadata, call.request_time_dt, call.request_prompts,
                                          current_client()))
         return
-    # The Revenium backend has no separate RESPONSES operation type yet.
-    _meter_owned_response(response, OperationType.CHAT, call.request_time_dt, call.usage_metadata,
-                          client_instance=call.client_instance,
-                          time_to_first_token=_elapsed_ms_since(call.request_time_dt),
-                          provider_metadata=call.provider_metadata, request_prompts=call.request_prompts)
+    _meter_owned_responses_response(response, call)
 
 
 def _meter_finished_background_response(response, response_id, instance):
@@ -2213,10 +2278,33 @@ def async_responses_create_wrapper(wrapped, instance, args, kwargs):
                                                     background=bool(kwargs.get('background')),
                                                     provider_metadata=call.provider_metadata,
                                                     request_prompts=call.request_prompts)
+        if is_async_streaming_response(response):
+            _meter_responses_body_when_read(response, call, metering_client)
+            return response
         _meter_non_streamed_response(response, call)
         return response
 
     return _async_invoke()
+
+
+def _meter_finished_responses_body(parsed, call: _MeteredCall):
+    # A background job read through with_streaming_response is not recorded,
+    # on the sync form as well (README, background responses footnote).
+    if getattr(parsed, "status", None) in _RUNNING_RESPONSE_STATUSES:
+        logger.debug("A background response read through with_streaming_response is not recorded")
+        return
+    _meter_owned_responses_response(parsed, call)
+
+
+def _meter_responses_body_when_read(response, call: _MeteredCall, metering_client):
+    from openai.types.responses import Response
+
+    _meter_when_read(response, Response, lambda parsed: _meter_finished_responses_body(parsed, call),
+                     metering_client)
+
+
+def _meter_chat_body_when_read(response, call: _MeteredCall, metering_client):
+    _meter_when_read(response, ChatCompletion, lambda parsed: _meter_chat_completion(parsed, call), metering_client)
 
 
 async def _await_unmetered_parse(wrapped, args, kwargs):
@@ -2228,13 +2316,15 @@ def _never_defers(_instance):
     return False
 
 
-def _parse_wrappers(begin_call, meter_response, cap_provider_label, defers=_never_defers):
+def _parse_wrappers(begin_call, meter_response, meter_body_when_read, cap_provider_label, defers=_never_defers):
     """The sync and async wraps for a structured-output ``parse()`` method.
 
     ``parse()`` posts its request itself rather than calling the wrapped
     ``create()``, and has no streamed form (structured streaming goes through
     ``stream()``), so each call is metered here from its parsed response,
     unless ``defers(instance)`` leaves it to another integration's wrap.
+    An async ``with_streaming_response.parse()`` returns the body unread, so it
+    goes to ``meter_body_when_read`` instead.
     """
     def parse_wrapper(wrapped, instance, args, kwargs):
         if _parse_call_in_progress.get() or defers(instance):
@@ -2256,10 +2346,15 @@ def _parse_wrappers(begin_call, meter_response, cap_provider_label, defers=_neve
             _check_unmetered_client_call(instance, kwargs, cap_provider_label)
             return _await_unmetered_parse(wrapped, args, kwargs)
         call = begin_call(instance, kwargs)
+        metering_client = current_client()
 
         async def _async_invoke():
-            with _metered_by_parse(), metering_failed_parse(call, meter_response):
+            with _metered_by_parse(), metering_failed_parse(call, meter_response), \
+                    _recording_cancellation(call, kwargs.get("model"), False, metering_client):
                 response = await wrapped(*args, **kwargs)
+            if is_async_streaming_response(response):
+                meter_body_when_read(response, call, metering_client)
+                return response
             meter_response(response, call)
             return response
 
@@ -2279,11 +2374,11 @@ def _perplexity_meters_parse(instance):
 # loaded, and metered here, labelled PERPLEXITY, otherwise. The predicate is
 # looked up per call so tests can pin either configuration.
 chat_parse_wrapper, async_chat_parse_wrapper = _parse_wrappers(
-    _begin_chat_call, _meter_chat_completion, _chat_cap_provider_label,
+    _begin_chat_call, _meter_chat_completion, _meter_chat_body_when_read, _chat_cap_provider_label,
     defers=lambda instance: _perplexity_meters_parse(instance),
 )
 responses_parse_wrapper, async_responses_parse_wrapper = _parse_wrappers(
-    _begin_responses_call, _meter_non_streamed_response, _chat_cap_provider_label
+    _begin_responses_call, _meter_non_streamed_response, _meter_responses_body_when_read, _chat_cap_provider_label
 )
 
 
@@ -2383,6 +2478,12 @@ class _ResponsesStreamMeter:
 
     def record_failure(self, error):
         self.failure = self._call_context.run(failure_of, error, self._outer)
+
+    def record_cancellation(self):
+        """Mark a stream cancelled before its usage arrived; one that already
+        has its usage was answered, and is recorded in full."""
+        if self.usage is None:
+            self.failure = self._call_context.run(cancelled_call)
 
     def meter(self):
         if self._metered or (not self._saw_event and self.failure is None):
@@ -2500,6 +2601,21 @@ class _MeteredResponsesStream:
             logger.debug(f"Error closing stream: {e}")
 
 
+def _is_cancellation(exc_type) -> bool:
+    return exc_type is not None and issubclass(exc_type, asyncio.CancelledError)
+
+
+async def _close_async_stream(stream):
+    """Release the stream's connection without reading on."""
+    closer = getattr(stream, 'aclose', None) or getattr(stream, 'close', None)
+    if closer is None:
+        return
+    try:
+        await closer()
+    except Exception as e:
+        logger.debug(f"Error closing async stream: {e}")
+
+
 class _AsyncMeteredResponsesStream:
     def __init__(self, stream, meter):
         self.stream = stream
@@ -2518,6 +2634,10 @@ class _AsyncMeteredResponsesStream:
         except StopAsyncIteration:
             await self._afinalize()
             raise
+        except asyncio.CancelledError:
+            self._meter.record_cancellation()
+            self._meter.meter()
+            raise
         except Exception as e:
             self._meter.record_failure(e)
             await self._afinalize()
@@ -2530,6 +2650,8 @@ class _AsyncMeteredResponsesStream:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if _is_cancellation(exc_type):
+            self._meter.record_cancellation()
         await self._afinalize()
 
     async def close(self):
@@ -2541,13 +2663,7 @@ class _AsyncMeteredResponsesStream:
         if self._closed:
             return
         self._closed = True
-        closer = getattr(self.stream, 'aclose', None) or getattr(self.stream, 'close', None)
-        if closer is None:
-            return
-        try:
-            await closer()
-        except Exception as e:
-            logger.debug(f"Error closing async stream: {e}")
+        await _close_async_stream(self.stream)
 
     def __del__(self):
         # Last-resort finalize: an abandoned async iterator (break + GC)
@@ -2586,7 +2702,7 @@ def _wrap_async_responses_stream(stream, request_time_dt, usage_metadata,
 
 
 def _wrap_async_stream(stream, request_time_dt, usage_metadata, client_instance=None, request_body=None,
-                       caller_requested_usage=False):
+                       usage_chunk_is_callers=False):
     class AsyncStreamWrapper:
         def __init__(self, stream):
             self.stream = stream
@@ -2600,7 +2716,7 @@ def _wrap_async_stream(stream, request_time_dt, usage_metadata, client_instance=
             self.final_usage = None
             self.first_token_time = None
             self._reply = ReplyCollector() if is_capture_prompts_enabled() else None
-            self.caller_requested_usage = caller_requested_usage
+            self.usage_chunk_is_callers = usage_chunk_is_callers
             self._finalized = False
             self.failure = None
             self._outer = exception_in_flight()
@@ -2613,6 +2729,10 @@ def _wrap_async_stream(stream, request_time_dt, usage_metadata, client_instance=
                 try:
                     chunk = await self.stream.__anext__()
                 except StopAsyncIteration:
+                    self._finalize()
+                    raise
+                except asyncio.CancelledError:
+                    self._record_cancellation()
                     self._finalize()
                     raise
                 except Exception as e:
@@ -2646,15 +2766,25 @@ def _wrap_async_stream(stream, request_time_dt, usage_metadata, client_instance=
             self._saw_chunk = True
 
         def _injected_usage_chunk(self, chunk):
-            return _is_injected_usage_chunk(chunk, self.caller_requested_usage)
+            return _is_injected_usage_chunk(chunk, self.usage_chunk_is_callers)
 
         def _record_failure(self, error):
             self.failure = self._call_context.run(failure_of, error, self._outer)
+
+        def _record_cancellation(self):
+            # A stream that already has its usage was answered, and is recorded in full.
+            if self.final_usage is None:
+                self.failure = self._call_context.run(cancelled_call)
 
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, exc_type, exc_val, exc_tb):
+            if _is_cancellation(exc_type):
+                self._record_cancellation()
+                self._finalize()
+                await _close_async_stream(self.stream)
+                return
             await self._afinish()
 
         async def aclose(self):
@@ -2753,9 +2883,9 @@ def async_create_wrapper(wrapped, instance, args, kwargs):
     call = _begin_chat_call(instance, kwargs)
 
     stream = kwargs.get('stream', False)
-    caller_requested_usage = False
+    usage_chunk_is_callers = False
     if stream:
-        kwargs, caller_requested_usage = _with_forced_usage_reporting(kwargs)
+        kwargs, usage_chunk_is_callers = _streamed_chat_request(instance, kwargs)
 
     metering_client = current_client()
 
@@ -2771,9 +2901,12 @@ def async_create_wrapper(wrapped, instance, args, kwargs):
                     call.usage_metadata,
                     client_instance=call.client_instance,
                     request_body=call.request_body,
-                    caller_requested_usage=caller_requested_usage
+                    usage_chunk_is_callers=usage_chunk_is_callers
                 )
 
+        if is_async_streaming_response(response):
+            _meter_chat_body_when_read(response, call, metering_client)
+            return response
         _meter_chat_completion(response, call)
         return response
 
@@ -2853,15 +2986,8 @@ wrap_once('openai.resources.embeddings.Embeddings.create',
 wrap_once('openai.resources.embeddings.AsyncEmbeddings.create',
           'openai.resources.embeddings', 'AsyncEmbeddings.create', async_embeddings_create_wrapper)
 
-wrap_once('openai.resources.responses.Responses.create',
-          'openai.resources.responses', 'Responses.create', responses_create_wrapper)
-
-wrap_once('openai.resources.responses.AsyncResponses.create',
-          'openai.resources.responses', 'AsyncResponses.create', async_responses_create_wrapper)
-
-# parse() reached chat completions and Responses in later openai releases than
-# the declared ``openai>=1.0.0`` floor; wrapping a missing attribute would fail
-# the whole middleware import.
+# An install without the openai extra can sit on any openai release, so methods
+# added after the oldest one are wrapped only where that release defines them.
 if _openai_defines('openai.resources.chat.completions', 'Completions.parse'):
     wrap_once('openai.resources.chat.completions.Completions.parse',
               'openai.resources.chat.completions', 'Completions.parse', chat_parse_wrapper)
@@ -2880,6 +3006,8 @@ for _module_path, _class_name, _wrapper in (
         wrap_once(f'{_module_path}.{_class_name}.stream', _module_path, f'{_class_name}.stream', _wrapper)
 
 for _class_name, _method, _wrapper in (
+    ('Responses', 'create', responses_create_wrapper),
+    ('AsyncResponses', 'create', async_responses_create_wrapper),
     ('Responses', 'retrieve', responses_retrieve_wrapper),
     ('AsyncResponses', 'retrieve', async_responses_retrieve_wrapper),
     ('Responses', 'cancel', responses_cancel_wrapper),
@@ -2902,3 +3030,49 @@ from .audio import AUDIO_WRAPPERS  # noqa: E402  (audio.py builds on the helpers
 for _module_path, _attribute_path, _audio_wrapper in AUDIO_WRAPPERS:
     if _openai_defines(_module_path, _attribute_path):
         wrap_once(f'{_module_path}.{_attribute_path}', _module_path, _attribute_path, _audio_wrapper)
+
+from revenium_middleware._core.client_address import client_base_url  # noqa: E402
+from revenium_middleware._core.perplexity_usage_metadata import (  # noqa: E402
+    is_perplexity_base_url, model_copy_of, request_to_send,
+)
+
+_openai_model_copy = model_copy_of('openai')
+
+
+def _sends_to_perplexity(client):
+    return is_perplexity_base_url(client_base_url(client))
+
+
+def perplexity_request_strip_wrapper(wrapped, instance, args, kwargs):
+    """No request a Perplexity-bound client sends carries Revenium metadata, whichever method made it."""
+    args, kwargs = request_to_send(instance, args, kwargs, _sends_to_perplexity, _openai_model_copy)
+    return wrapped(*args, **kwargs)
+
+
+for _class_name in ('SyncAPIClient', 'AsyncAPIClient'):
+    try:
+        wrap_once(f'openai._base_client.{_class_name}.request', 'openai._base_client',
+                  f'{_class_name}.request', perplexity_request_strip_wrapper)
+    except (ImportError, AttributeError) as _error:
+        logger.debug("openai._base_client.%s.request is not wrapped: %s", _class_name, _error)
+
+
+_perplexity_model_copy = model_copy_of('perplexity')
+
+
+def _is_a_perplexity_client(client):
+    return True
+
+
+def native_perplexity_request_strip_wrapper(wrapped, instance, args, kwargs):
+    """No request the native Perplexity client sends carries Revenium metadata, even with only this integration imported."""
+    args, kwargs = request_to_send(instance, args, kwargs, _is_a_perplexity_client, _perplexity_model_copy)
+    return wrapped(*args, **kwargs)
+
+
+for _class_name in ('SyncAPIClient', 'AsyncAPIClient'):
+    try:
+        wrap_once(f'openai:perplexity._base_client.{_class_name}.request', 'perplexity._base_client',
+                  f'{_class_name}.request', native_perplexity_request_strip_wrapper)
+    except Exception as _error:
+        logger.debug("perplexity._base_client.%s.request is not wrapped: %s", _class_name, _error)

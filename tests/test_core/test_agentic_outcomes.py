@@ -4,12 +4,16 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import datetime
 import inspect
 import json
+import logging
+import math
 import socket
 import threading
 import time
 import uuid
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -114,6 +118,114 @@ def test_emit_tool_event_uses_single_api_key(monkeypatch):
     (sent,) = _tool_events_sent(monkeypatch, _settings(outcome_api_key="ignored"), {"transactionId": "tx-1"})
     assert sent["headers"]["x-api-key"] == "rev_sk_test_xxx"  # api_key, NOT outcome_api_key
     assert sent["url"].endswith("/meter/v2/tool/events")
+
+
+@pytest.fixture()
+def json_written_tool_events(monkeypatch):
+    from revenium_middleware._core import json_safe
+
+    bodies = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(201, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(tool_event_transport, "_client", http)
+    json_safe._warn_once.cache_clear()
+    json_safe._warn_once_sent_as_given.cache_clear()
+    yield bodies
+    json_safe._warn_once.cache_clear()
+    json_safe._warn_once_sent_as_given.cache_clear()
+    http.close()
+
+
+def _emit_tool_event(payload):
+    with AgenticOutcomeClient(_settings()) as client:
+        client.emit_tool_event(payload)
+        _wait_for_delivery()
+
+
+_TOOL_EVENT = {"transactionId": "tx-odd", "toolId": "demo.tool", "durationMs": 12, "success": True}
+_ABSENT = object()
+
+
+@pytest.mark.usefixtures("isolated_metering")
+@pytest.mark.parametrize("value,expected", [
+    (Decimal("8.5"), 8.5),
+    (Decimal("42"), 42),
+    (uuid.UUID("12345678-1234-5678-1234-567812345678"), "12345678-1234-5678-1234-567812345678"),
+    (datetime.date(2026, 11, 22), "2026-11-22"),
+    (b"abc", "abc"),
+    (float("nan"), _ABSENT),
+], ids=["decimal-fraction", "decimal-whole", "uuid", "date", "bytes", "nan"])
+@pytest.mark.parametrize("where", ["top", "usage_metadata"])
+def test_emit_tool_event_sends_a_payload_holding_values_json_cannot_write(json_written_tool_events, value, expected, where):
+    if where == "top":
+        payload = {**_TOOL_EVENT, "cost": value}
+    else:
+        payload = {**_TOOL_EVENT, "usageMetadata": {"pages": 2, "cost": value}}
+    before = copy.deepcopy(payload)
+
+    _emit_tool_event(payload)
+
+    (sent,) = json_written_tool_events
+    holder = sent if where == "top" else sent["usageMetadata"]
+    if expected is _ABSENT:
+        assert "cost" not in holder
+    else:
+        assert holder["cost"] == expected
+    assert sent["transactionId"] == "tx-odd"
+    if where == "usage_metadata":
+        assert sent["usageMetadata"]["pages"] == 2
+    assert payload.keys() == before.keys()
+    original = payload["cost"] if where == "top" else payload["usageMetadata"]["cost"]
+    if isinstance(value, float):
+        assert math.isnan(original)
+    else:
+        assert payload == before
+
+
+@pytest.mark.usefixtures("isolated_metering")
+def test_emit_tool_event_replaces_half_an_emoji_in_the_error_message(json_written_tool_events):
+    payload = {**_TOOL_EVENT, "success": False, "errorMessage": "bad row Jos\ud83d"}
+    before = copy.deepcopy(payload)
+
+    _emit_tool_event(payload)
+
+    (body,) = json_written_tool_events
+    assert body["errorMessage"] == "bad row Jos�"
+    assert body["transactionId"] == "tx-odd"
+    assert payload == before
+
+
+@pytest.mark.usefixtures("isolated_metering")
+def test_emit_tool_event_warns_by_field_never_by_value_when_a_value_is_left_off(json_written_tool_events, caplog):
+    payload = {
+        **_TOOL_EVENT,
+        "success": False,
+        "errorMessage": "bad row Jos\ud83d",
+        "usageMetadata": {"secret_ratio": float("nan")},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        _emit_tool_event(payload)
+
+    assert len(json_written_tool_events) == 1
+    warnings_logged = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len([line for line in warnings_logged if "usageMetadata.secret_ratio" in line]) == 1
+    assert len([line for line in warnings_logged if "errorMessage" in line]) == 1
+    assert not any("bad row" in line for line in warnings_logged)
+    assert not any("nan" in line for line in warnings_logged)
+
+
+@pytest.mark.usefixtures("isolated_metering")
+def test_emit_tool_event_sends_a_plain_payload_exactly_as_given(json_written_tool_events):
+    payload = {**_TOOL_EVENT, "usageMetadata": {"pages": 3, "tags": ["a", "b"]}, "errorMessage": None}
+
+    _emit_tool_event(payload)
+
+    assert json_written_tool_events == [payload]
 
 
 def test_report_outcome_dry_run(capsys):
@@ -516,6 +628,35 @@ def test_get_team_id_resolves_from_api_key_prefix():
     # Second call uses cache, no extra HTTP
     assert client._get_team_id() == "team-A1"
     client.close()
+
+
+def test_create_job_on_a_two_team_account_warns_once_and_keeps_the_first_team(caplog):
+    team_lookups = []
+    job_teams = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/teams"):
+            team_lookups.append(req.url.path)
+            return httpx.Response(
+                200,
+                json={"_embedded": {"teamResourceList": [{"id": "team-A"}, {"id": "team-B"}]}},
+            )
+        job_teams.append(req.url.params.get("teamId"))
+        return httpx.Response(200, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = AgenticOutcomeClient(_settings(team_id="", api_key="rev_sk_tenantA_xyz"), http_client=http)
+    with caplog.at_level("WARNING"):
+        client.create_job("job-1")
+        client.create_job("job-2")
+        client.report_outcome("job-1", {"executionStatus": "SUCCESS"})
+    client.close()
+
+    assert len(team_lookups) == 1
+    assert job_teams == ["team-A", "team-A", "team-A"]
+    team_warnings = [r.getMessage() for r in caplog.records if "REVENIUM_TEAM_ID" in r.getMessage()]
+    assert len(team_warnings) == 1
+    assert "team-A" not in team_warnings[0] and "team-B" not in team_warnings[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1297,7 +1438,6 @@ def test_settings_trim_padded_keys():
 # BACK-4451: hand-sent records are delivered like automatic ones
 # ---------------------------------------------------------------------------
 WRITE_KEY = "rev_sk_fake_emit_delivery_write_key"
-PROCESS_KEY = "hak_fake_emit_delivery_process_key"
 SCOPED_KEY = "hak_fake_emit_delivery_scoped_key"
 SLOW_ENDPOINT_SECONDS = 1.2
 QUEUE_BOUND_SECONDS = 0.2
@@ -1357,27 +1497,6 @@ def _closed_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
-
-
-@pytest.fixture()
-def process_client(monkeypatch):
-    """Lets a test call initialize_metering(); the process client and its re-exports are restored after."""
-    import revenium_middleware
-    import revenium_middleware._core as core
-
-    monkeypatch.setattr(metering, "client", metering.client)
-    for module in (revenium_middleware, core):
-        if hasattr(module, "client"):
-            monkeypatch.setattr(module, "client", module.client)
-    built = []
-
-    def initialize(base_url):
-        metering.initialize_metering(api_key=PROCESS_KEY, base_url=base_url)
-        built.append(metering.client)
-
-    yield initialize
-    for client in built:
-        client.close()
 
 
 class _ToolEventClientAnswering:

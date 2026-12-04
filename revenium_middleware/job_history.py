@@ -1,9 +1,10 @@
 """Reads of agentic jobs: the job list, one job, job types, ROI, transactions, conversion funnel and outcome history."""
 
 import urllib.parse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 import httpx
 
@@ -125,9 +126,20 @@ def _parse_dt(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
+_JobsRead = Callable[[str, Optional[Mapping[str, Any]]], Any]
+
+
 def _read_jobs_api(
     path: str,
     query: Optional[Mapping[str, Any]] = None,
+    **connection: Any,
+) -> Any:
+    with _jobs_reader(**connection) as read:
+        return read(path, query)
+
+
+@contextmanager
+def _jobs_reader(
     *,
     team_id: Optional[str] = None,
     api_key: Optional[str] = None,
@@ -136,7 +148,7 @@ def _read_jobs_api(
     retry_attempts: Optional[int] = None,
     retry_initial_seconds: Optional[float] = None,
     retry_max_seconds: Optional[float] = None,
-) -> Any:
+) -> Iterator[_JobsRead]:
     key = resolve_write_api_key(api_key)
     if not key:
         raise OutcomeReportingError(
@@ -161,18 +173,22 @@ def _read_jobs_api(
             raise OutcomeReportingError(
                 "Could not resolve team_id: pass team_id= or set REVENIUM_TEAM_ID."
             )
-        params = {"teamId": resolved_team}
-        params.update({name: str(value) for name, value in (query or {}).items() if value is not None})
-        response = _request_with_retry(
-            client,
-            "GET",
-            f"{base_url.rstrip('/')}/profitstream/v2/api/jobs{path}",
-            params=params,
-            body=None,
-            api_key=key,
-            **retry_kwargs,
-        )
-        return response.json() if response is not None and response.content else None
+
+        def read(path: str, query: Optional[Mapping[str, Any]] = None) -> Any:
+            params = {"teamId": resolved_team}
+            params.update({name: str(value) for name, value in (query or {}).items() if value is not None})
+            response = _request_with_retry(
+                client,
+                "GET",
+                f"{base_url.rstrip('/')}/profitstream/v2/api/jobs{path}",
+                params=params,
+                body=None,
+                api_key=key,
+                **retry_kwargs,
+            )
+            return response.json() if response is not None and response.content else None
+
+        yield read
     finally:
         if owns_client:
             client.close()
@@ -319,6 +335,8 @@ def get_job_roi(
 ) -> Dict[str, Any]:
     """Return a job's return on investment (``roi``, ``totalCost``, ``outcomeValue``, tokens).
 
+    ``transactionCount`` is the job's total number of AI calls.
+
     Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
     ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
     fallback) > ``REVENIUM_METERING_API_KEY``.
@@ -342,18 +360,176 @@ def get_job_transactions(
     retry_initial_seconds: Optional[float] = None,
     retry_max_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Return a job's AI calls as ``{"transactions": [...], "totalCount": n}``.
+    """Return every AI call of a job as ``{"transactions": [...], "hasMore": False, "cursor": None}``.
+
+    Reads the job page by page, following the server's ``cursor`` while it
+    answers ``hasMore``. Returns the last page as the API sent it, with
+    ``transactions`` holding the calls of every page in order, so any other
+    top-level field the API sends reaches the caller as it does on the last
+    page. A job of 1,000 calls or fewer takes one request and comes back as
+    sent. For a large job, read it lazily with ``iter_job_transactions`` or
+    page by page with ``get_job_transactions_page``. The job's total number
+    of calls is ``transactionCount`` in ``get_job_roi``.
+
+    Any failed request raises, so a returned list is always the whole job. A
+    page whose ``hasMore`` is not true or false, a page that says ``hasMore``
+    without a new cursor string, a page that says no more but still carries
+    a cursor, or an answer that is not a page of transactions, raises
+    ``OutcomeReportingError`` rather than return part of the job. A first
+    answer with neither ``hasMore`` nor ``cursor`` (a jobs API that does not
+    page yet) is the whole job.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    path = _job_path(job_id, "/transactions")
+    transactions: List[Dict[str, Any]] = []
+    last_page: Dict[str, Any] = {}
+    with _jobs_reader(
+        team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    ) as read:
+        for page in _transaction_pages(read, job_id, path, None):
+            transactions.extend(page["transactions"])
+            last_page = page
+    return {**last_page, "transactions": transactions}
+
+
+def get_job_transactions_page(
+    job_id: str,
+    *,
+    cursor: Optional[str] = None,
+    size: Optional[int] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Return one page of a job's AI calls as ``{"transactions": [...], "hasMore": bool, "cursor": str | None}``.
+
+    Omit ``cursor`` for the first page. While ``hasMore`` is true, pass the
+    returned ``cursor`` back unchanged to read the next page; it is opaque, so
+    do not build or edit it (the server answers 400 ``invalid cursor`` to one
+    it cannot read). ``cursor`` is ``None`` on the last page. ``size`` is the
+    page size; the server defaults it to 1,000 and keeps it within 1..1,000.
+
+    The page is the API's JSON as sent. The job's total number of calls is
+    ``transactionCount`` in ``get_job_roi``.
 
     Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
     ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
     fallback) > ``REVENIUM_METERING_API_KEY``.
     """
     return _read_jobs_api(
-        _job_path(job_id, "/transactions"), team_id=team_id, api_key=api_key,
+        _job_path(job_id, "/transactions"), {"cursor": cursor, "size": size},
+        team_id=team_id, api_key=api_key,
         profitstream_base_url=profitstream_base_url, http_client=http_client,
         retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
         retry_max_seconds=retry_max_seconds,
     )
+
+
+def iter_job_transactions(
+    job_id: str,
+    *,
+    size: Optional[int] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Yield a job's AI calls one at a time, reading the next page only when the last one is used up.
+
+    Nothing is requested until the first item is asked for. ``size`` is the
+    page size; the server defaults it to 1,000 and keeps it within 1..1,000.
+    A failed request raises from the iteration after the calls already
+    yielded, and so does a page whose ``hasMore`` is not true or false, a
+    page that says ``hasMore`` without a new cursor string, a page that says
+    no more but still carries a cursor, or an answer that is not a page of
+    transactions (``OutcomeReportingError``); the calls of a refused page are
+    not yielded. The job's total number of calls is
+    ``transactionCount`` in ``get_job_roi``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    return _iter_transactions(
+        job_id, _job_path(job_id, "/transactions"), size,
+        team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def _iter_transactions(
+    job_id: str, path: str, size: Optional[int], **connection: Any,
+) -> Iterator[Dict[str, Any]]:
+    with _jobs_reader(**connection) as read:
+        for page in _transaction_pages(read, job_id, path, size):
+            yield from page["transactions"]
+
+
+def _transaction_pages(
+    read: _JobsRead, job_id: str, path: str, size: Optional[int],
+) -> Iterator[Dict[str, Any]]:
+    cursor: Optional[str] = None
+    cursors_sent: Set[str] = set()
+    while True:
+        page = read(path, {"cursor": cursor, "size": size})
+        if not isinstance(page, dict) or not isinstance(page.get("transactions"), list):
+            raise OutcomeReportingError(
+                f"The jobs API answered for job {job_id!r} with something other than "
+                "a page of transactions; stopped rather than report the job as "
+                "having no more calls."
+            )
+        next_cursor = _next_cursor(page, job_id, first_page=cursor is None)
+        if next_cursor in cursors_sent:
+            raise OutcomeReportingError(
+                f"The jobs API sent job {job_id!r} a cursor it had already sent; "
+                "stopped rather than read the same transactions again."
+            )
+        yield page
+        if next_cursor is None:
+            return
+        cursors_sent.add(next_cursor)
+        cursor = next_cursor
+
+
+def _next_cursor(page: Dict[str, Any], job_id: str, first_page: bool) -> Optional[str]:
+    """The cursor that reads the page after ``page``, or ``None`` when ``page`` is the last one."""
+    # A jobs API from before cursor paging answers the whole job at once, with neither field.
+    if first_page and "hasMore" not in page and "cursor" not in page:
+        return None
+    has_more, cursor = page.get("hasMore"), page.get("cursor")
+    if not isinstance(has_more, bool):
+        raise OutcomeReportingError(
+            f"The jobs API answered for job {job_id!r} with hasMore={has_more!r}, "
+            "which does not say whether more transactions follow; stopped rather "
+            "than return part of the job."
+        )
+    if has_more and not (isinstance(cursor, str) and cursor):
+        raise OutcomeReportingError(
+            f"The jobs API said job {job_id!r} has more transactions but sent "
+            f"cursor={cursor!r}, which cannot read them; stopped rather than return "
+            "part of the job."
+        )
+    if not has_more and cursor not in (None, ""):
+        raise OutcomeReportingError(
+            f"The jobs API said job {job_id!r} has no more transactions but sent "
+            "a cursor for a next page; stopped rather than return part of the job."
+        )
+    return cursor if has_more else None
 
 
 def get_conversion_funnel(

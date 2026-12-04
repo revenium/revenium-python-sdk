@@ -26,9 +26,10 @@ from revenium_middleware._core.call_ownership import (
 from revenium_middleware._core.patch_registry import register_patch, unregister_patch
 from revenium_middleware._core.perplexity_cost import read_reported_usage, reported_cost_of
 
+from ._patch_keys import CAPTURE_KEY_PREFIX
+
 logger = logging.getLogger("revenium_middleware.langchain")
 
-CAPTURE_KEY_PREFIX = "openai.langchain:"
 ModelCall = Tuple[CallbackMetadata, ...]
 
 

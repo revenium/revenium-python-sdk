@@ -4,10 +4,11 @@ Neither ARN names its model, so the Bedrock transport asks the Bedrock
 control plane (``GetInferenceProfile`` or ``GetProvisionedModelThroughput``)
 once per ARN per process and shares the answer with every caller. The transport
 looks a profile up in the background and never holds a caller's call for it:
-calls made before the lookup answers are neither metered nor capped. A lookup
-that fails never fails the caller's call: the profile is left unmetered and
-one warning says so. A failure is remembered only for the credentials that
-met it, so a caller allowed to look the profile up still makes its own lookup.
+calls made before the lookup answers are recorded once it answers, and are not
+checked against spending caps until then. A lookup that fails never fails the caller's call:
+the profile's calls are recorded under the ARN at no cost and one warning says
+so. A failure is remembered only for the credentials that met it, so a caller
+allowed to look the profile up still makes its own lookup.
 """
 from __future__ import annotations
 
@@ -16,17 +17,16 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from enum import Enum
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Hashable, Optional, Set, Tuple
 
+from revenium_middleware._core.bedrock_arns import (  # noqa: F401 - re-exported for existing imports
+    APPLICATION_PROFILE_ARN, PROVISIONED_MODEL_ARN, is_application_profile_arn, is_routed_arn,
+)
+
 logger = logging.getLogger("revenium_middleware")
 
-APPLICATION_PROFILE_ARN = re.compile(
-    r"^arn:aws[a-z-]*:bedrock:([a-z0-9-]+):(\d{12}):application-inference-profile/[^/\s]+$"
-)
-PROVISIONED_MODEL_ARN = re.compile(
-    r"^arn:aws[a-z-]*:bedrock:([a-z0-9-]+):(\d{12}):provisioned-model/[^/\s]+$"
-)
 _CONTEXT_WINDOW_SUFFIX = re.compile(r":\d+k$")
 
 _TRANSIENT_RETRY_SECONDS = 300
@@ -39,16 +39,6 @@ _US_GEOGRAPHY, _EU_GEOGRAPHY = "us", "eu"
 _LOOKUP_THREAD_NAME = "revenium-bedrock-model-lookup"
 
 
-def is_application_profile_arn(model_id: Any) -> bool:
-    return isinstance(model_id, str) and APPLICATION_PROFILE_ARN.match(model_id) is not None
-
-
-def is_routed_arn(model_id: Any) -> bool:
-    """An application inference profile or Provisioned Throughput ARN: one that does not name its model."""
-    return is_application_profile_arn(model_id) or (
-        isinstance(model_id, str) and PROVISIONED_MODEL_ARN.match(model_id) is not None)
-
-
 @dataclass(frozen=True)
 class UnresolvedProfileEffect:
     """What a failed lookup costs the caller's calls, as the warning words it."""
@@ -56,7 +46,9 @@ class UnresolvedProfileEffect:
     remedy: str
 
 
-UNMETERED = UnresolvedProfileEffect("its calls are neither metered nor capped", "meter them")
+UNMETERED = UnresolvedProfileEffect(
+    "its Claude calls are recorded under the ARN at no cost and are not checked against spending caps",
+    "price and cap them")
 NOT_CAPPED_BY_MODEL = UnresolvedProfileEffect(
     "its AnthropicBedrock calls are metered but cannot be capped by model", "cap them by model")
 
@@ -267,6 +259,20 @@ def _start_lookup_thread(job: Callable[[], None]) -> None:
 _PENDING = _Entry()
 
 
+class RouteState(Enum):
+    PENDING = "pending"
+    FAILED = "failed"
+    NOT_CLAUDE = "not_claude"
+    CLAUDE = "claude"
+
+
+@dataclass(frozen=True)
+class CachedRoute:
+    """What the cache alone says a routed ARN runs."""
+    state: RouteState
+    claude_model_id: Optional[str] = None
+
+
 class InferenceProfileResolver:
     """Resolves each application inference profile or Provisioned Throughput
     ARN (any ARN that does not name its model) once, thread-safely, and
@@ -278,13 +284,19 @@ class InferenceProfileResolver:
 
     def __init__(self, *, is_claude: Callable[[str], bool],
                  client_factory: Callable[[Any, Optional[str]], Any] = _control_plane_client,
-                 start_lookup: Callable[[Callable[[], None]], None] = _start_lookup_thread) -> None:
+                 start_lookup: Callable[[Callable[[], None]], None] = _start_lookup_thread,
+                 on_lookup_finished: Callable[[str], None] = lambda profile_arn: None) -> None:
         self._is_claude = is_claude
         self._client_factory = client_factory
         self._start_lookup = start_lookup
-        self._lock = threading.Lock()
+        self._on_lookup_finished = on_lookup_finished
+        # Reentrant: the exit drain reads it to release held calls, and the
+        # opt-in SIGTERM handler runs that drain on the main thread, possibly
+        # inside this lock.
+        self._lock = threading.RLock()
         self._resolved: Dict[str, _Entry] = {}
         self._failed: Dict[Tuple[str, Hashable], _Entry] = {}
+        self._failure_keys: Dict[str, Set[Tuple[str, Hashable]]] = {}
         self._arn_locks: Dict[str, threading.Lock] = {}
         self._in_flight: Set[Tuple[str, Hashable]] = set()
         self._warned: Set[Tuple[str, UnresolvedProfileEffect]] = set()
@@ -305,14 +317,33 @@ class InferenceProfileResolver:
         """Give a forked child fresh locks and no lookups in flight: the
         parent's lookup threads do not exist in the child, so a profile they
         were resolving would otherwise never be looked up there."""
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._arn_locks = {}
         self._in_flight = set()
 
+    def lookup_in_flight(self, profile_arn: str) -> bool:
+        """Whether a background lookup of ``profile_arn`` is running, under any credentials."""
+        with self._lock:
+            return any(key[0] == profile_arn for key in self._in_flight)
+
     def cached_claude_model_id(self, profile_arn: str) -> Optional[str]:
         """What ``claude_model_id`` would answer from the cache alone, never looking the profile up."""
-        entry = self._shared(profile_arn)
-        return entry.claude_model_id if entry is not None else None
+        return self.cached_route(profile_arn).claude_model_id
+
+    def cached_route(self, profile_arn: str) -> CachedRoute:
+        """What the cache alone says ``profile_arn`` runs, under any
+        credentials, never starting or waiting on a lookup. An expired
+        temporary failure reads as pending: the next call looks it up again."""
+        with self._lock:
+            resolved = self._resolved.get(profile_arn)
+            if resolved is None:
+                now = time.monotonic()
+                failed = any(self._failed[key].is_current(now) for key in self._failure_keys.get(profile_arn, ()))
+        if resolved is None:
+            return CachedRoute(RouteState.FAILED if failed else RouteState.PENDING)
+        if resolved.claude_model_id:
+            return CachedRoute(RouteState.CLAUDE, resolved.claude_model_id)
+        return CachedRoute(RouteState.NOT_CLAUDE)
 
     def _entry(self, runtime_client: Any, profile_arn: str, unresolved: UnresolvedProfileEffect, *,
                wait: bool) -> _Entry:
@@ -370,6 +401,10 @@ class InferenceProfileResolver:
     def _finish_lookup(self, failure_key: Tuple[str, Hashable]) -> None:
         with self._lock:
             self._in_flight.discard(failure_key)
+        try:
+            self._on_lookup_finished(failure_key[0])
+        except Exception as exc:  # noqa: BLE001 - a finished lookup must never raise
+            logger.debug("Bedrock inference profile lookup hook error: %s", type(exc).__name__)
 
     def _shared(self, profile_arn: str) -> Optional[_Entry]:
         with self._lock:
@@ -391,6 +426,7 @@ class InferenceProfileResolver:
         with self._lock:
             if entry.failed:
                 self._failed[failure_key] = entry
+                self._failure_keys.setdefault(failure_key[0], set()).add(failure_key)
             else:
                 self._resolved[failure_key[0]] = entry
 
@@ -432,7 +468,7 @@ class InferenceProfileResolver:
             self._pending_noted.add(profile_arn)
         kind = _kind(profile_arn)
         logger.info("Revenium is looking up which model the Bedrock %s %s %s; "
-                    "%sits calls are neither metered nor capped until the lookup answers",
+                    "%sits calls are recorded once the lookup answers and are not checked against spending caps until then",
                     kind.subject, profile_arn, kind.verb, kind.caveat)
 
     def _note_recovery(self, kind: _RoutedArnKind, profile_arn: str, model_id: str) -> None:

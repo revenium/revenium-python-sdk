@@ -459,3 +459,104 @@ def test_economics_calls_go_to_the_usage_address_when_only_that_is_set(monkeypat
     assert urls == [
         "https://usage.example.test/profitstream/v2/api/jobs/types/claim/economics?teamId=team-1"
     ]
+
+
+ENV_USAGE_ADDRESS = "https://env.example.test/meter"
+CODE_USAGE_ADDRESS = "https://code.example.test/meter"
+BLOCK_USAGE_ADDRESS = "https://block.example.test/meter"
+SCOPED_KEY = "hak_fake_economics_scoped_key"
+ECONOMICS_CALLS = {
+    "report_period_facts": lambda **kwargs: report_period_facts("claim", [], **kwargs),
+    "get_job_type_economics": lambda **kwargs: get_job_type_economics("claim", **kwargs),
+    "upsert_job_type_economics": lambda **kwargs: upsert_job_type_economics("claim", {}, **kwargs),
+    "create_baseline": lambda **kwargs: create_baseline("claim", {}, **kwargs),
+    "list_baselines": lambda **kwargs: list_baselines("claim", **kwargs),
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_process_client_unless_the_test_builds_one(no_process_client):
+    """Env-only tests must not pick up a process client left by another test or built from the CI key."""
+
+
+def _economics_env(monkeypatch, *, team_id="team-1"):
+    monkeypatch.delenv(Config.ENV_REVENIUM_PROFITSTREAM_BASE_URL, raising=False)
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", ENV_USAGE_ADDRESS)
+    monkeypatch.setenv(Config.ENV_REVENIUM_WRITE_API_KEY, WRITE_KEY)
+    if team_id:
+        monkeypatch.setenv("REVENIUM_TEAM_ID", team_id)
+    else:
+        monkeypatch.delenv("REVENIUM_TEAM_ID", raising=False)
+
+
+def _host_recorder():
+    hosts = []
+
+    def handler(request):
+        hosts.append(request.url.host)
+        return httpx.Response(200, json={})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), hosts
+
+
+@pytest.mark.usefixtures("isolated_metering")
+@pytest.mark.parametrize("call", list(ECONOMICS_CALLS.values()), ids=list(ECONOMICS_CALLS))
+def test_economics_calls_go_to_the_address_set_by_initialize_metering(call, monkeypatch, process_client):
+    _economics_env(monkeypatch)
+    process_client(CODE_USAGE_ADDRESS)
+    http, hosts = _host_recorder()
+
+    call(http_client=http)
+
+    assert hosts == ["code.example.test"]
+
+
+@pytest.mark.usefixtures("isolated_metering")
+def test_economics_calls_go_to_the_address_of_a_metering_key_block(monkeypatch):
+    from revenium_middleware._core.metering import metering_key
+
+    _economics_env(monkeypatch)
+    http, hosts = _host_recorder()
+
+    with metering_key(SCOPED_KEY, base_url=BLOCK_USAGE_ADDRESS):
+        get_job_type_economics("claim", http_client=http)
+
+    assert hosts == ["block.example.test"]
+
+
+@pytest.mark.usefixtures("isolated_metering")
+def test_an_outcome_address_still_wins_over_the_address_set_in_code(monkeypatch, process_client):
+    """Guard: passes before and after the fix."""
+    _economics_env(monkeypatch)
+    process_client(CODE_USAGE_ADDRESS)
+    http, hosts = _host_recorder()
+
+    get_job_type_economics("claim", http_client=http, profitstream_base_url="https://argument.example.test")
+    monkeypatch.setenv(Config.ENV_REVENIUM_PROFITSTREAM_BASE_URL, "https://outcomes.example.test")
+    get_job_type_economics("claim", http_client=http)
+
+    assert hosts == ["argument.example.test", "outcomes.example.test"]
+
+
+@pytest.mark.usefixtures("isolated_metering")
+def test_a_team_found_at_one_address_is_looked_up_again_at_another(monkeypatch, process_client):
+    from revenium_middleware._core.metering import metering_key
+
+    _economics_env(monkeypatch, team_id=None)
+    process_client(CODE_USAGE_ADDRESS)
+    team_by_host = {"code.example.test": "TEAM-A", "block.example.test": "TEAM-B"}
+    economics_requests = []
+
+    def handler(request):
+        team = team_by_host.get(request.url.host, "TEAM-ENV")
+        if request.url.path.endswith("/teams"):
+            return httpx.Response(200, json={"_embedded": {"teamResourceList": [{"id": team}]}})
+        economics_requests.append((request.url.host, request.url.params.get("teamId")))
+        return httpx.Response(200, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    get_job_type_economics("claim", http_client=http)
+    with metering_key(SCOPED_KEY, base_url=BLOCK_USAGE_ADDRESS):
+        get_job_type_economics("claim", http_client=http)
+
+    assert economics_requests == [("code.example.test", "TEAM-A"), ("block.example.test", "TEAM-B")]

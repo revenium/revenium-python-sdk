@@ -7,12 +7,18 @@ wrapper remains that path's sole emitter).
 """
 import asyncio
 import contextvars
+import dataclasses
 import datetime
+import functools
 import io
 import json
 import logging
+import os
+import subprocess
+import sys
 import threading
 import time
+import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -109,6 +115,12 @@ def transport_on(monkeypatch):
 def emissions():
     with patch.object(bt, "_emit_completion") as mock_emit:
         yield mock_emit
+
+
+@pytest.fixture(autouse=True)
+def no_held_calls(monkeypatch):
+    """Each test starts with no Bedrock calls held for a routed ARN and leaves none behind."""
+    monkeypatch.setattr(bt, "_held_records", bt._new_held_records())
 
 
 def call(operation, response, params=None, instance=None):
@@ -450,6 +462,7 @@ class TestReviewRegressions:
         assert emissions.call_count == 1
         kwargs = emissions.call_args[1]
         assert kwargs["input_tokens"] == 15  # from message_start before the error
+        assert kwargs["broke_off"] is True
 
     def test_abandoned_stream_meters_on_garbage_collection(self, transport_on, emissions):
         import gc
@@ -1192,8 +1205,10 @@ class TestApplicationInferenceProfiles:
         assert profiles.lookups == [PROFILE_ARN]
         assert profile_warnings(caplog) == []
 
-    def test_a_denied_profile_lookup_passes_the_call_through_with_one_warning(
+    def test_a_denied_profile_lookup_records_its_claude_calls_under_the_profile_with_one_warning(
             self, transport_on, emissions, profiles, monkeypatch, caplog):
+        """The Converse call is recorded under the profile; the InvokeModel
+        call, whose body does not show it is for Claude, is not."""
         caplog.set_level(logging.WARNING, logger="revenium_middleware")
         profiles.errors[PROFILE_ARN] = ["AccessDeniedException"]
         seed_rules(monkeypatch, breached_rule("r1"))
@@ -1203,14 +1218,14 @@ class TestApplicationInferenceProfiles:
 
         converse.assert_called_once()
         invoke.assert_called_once()
-        assert emissions.call_count == 0
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN]
         assert profiles.lookups == [PROFILE_ARN]
         warnings = profile_warnings(caplog)
         assert len(warnings) == 1
         message = warnings[0].getMessage()
         assert "bedrock:GetInferenceProfile" in message
         assert PROFILE_ARN in message
-        assert "neither metered nor capped" in message
+        assert "recorded under the ARN at no cost and are not checked against spending caps" in message
         assert "AccessDeniedException" in message
         assert "denied" not in message.replace("AccessDeniedException", "")
 
@@ -1227,7 +1242,7 @@ class TestApplicationInferenceProfiles:
         assert profiles.lookups == [PROFILE_ARN, OTHER_PROFILE_ARN]
         assert emissions.call_count == 8
 
-    def test_a_throttled_lookup_is_retried_after_the_backoff_and_warns_once(
+    def test_a_throttled_profile_is_recorded_under_its_arn_until_the_retry_after_the_backoff_names_its_model(
             self, transport_on, emissions, profiles, monkeypatch, caplog):
         from revenium_middleware.anthropic import inference_profiles
 
@@ -1239,14 +1254,13 @@ class TestApplicationInferenceProfiles:
         profile_call("Converse")
         profile_call("Converse")
         assert profiles.lookups == [PROFILE_ARN]
-        assert emissions.call_count == 0
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN, PROFILE_ARN]
 
         now[0] += 301
         profile_call("Converse")
 
         assert profiles.lookups == [PROFILE_ARN, PROFILE_ARN]
-        assert emissions.call_count == 1
-        assert emissions.call_args.kwargs["model_id"] == CLAUDE_MODEL
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN, PROFILE_ARN, CLAUDE_MODEL]
         warnings = profile_warnings(caplog)
         assert len(warnings) == 1
         message = warnings[0].getMessage()
@@ -1260,7 +1274,8 @@ class TestApplicationInferenceProfiles:
             "its calls are metered and capped"
         ]
 
-    def test_a_resolver_error_never_fails_the_call(self, transport_on, emissions, monkeypatch, caplog):
+    def test_a_resolver_error_never_fails_the_call_and_records_it_under_the_profile(
+            self, transport_on, emissions, monkeypatch, caplog):
         caplog.set_level(logging.WARNING, logger="revenium_middleware")
 
         def broken_factory(runtime, region):
@@ -1274,7 +1289,7 @@ class TestApplicationInferenceProfiles:
 
         assert result is response
         sends.assert_called_once()
-        assert emissions.call_count == 0
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN]
         warnings = profile_warnings(caplog)
         assert len(warnings) == 1
         assert "GetInferenceProfile" not in warnings[0].getMessage()
@@ -1453,24 +1468,25 @@ class TestProfileLookupFailures:
         pytest.param("ExpiredTokenException", id="expired-token"),
         pytest.param(connection_closed, id="connection-closed"),
     ])
-    def test_a_temporary_lookup_failure_is_retried_after_the_backoff(
+    def test_a_temporary_lookup_failure_is_recorded_under_the_profile_and_retried_after_the_backoff(
             self, error, transport_on, emissions, profiles, frozen_clock, caplog):
         caplog.set_level(logging.WARNING, logger="revenium_middleware")
         profiles.errors[PROFILE_ARN] = [error() if callable(error) else error]
 
         profile_call("Converse")
-        assert emissions.call_count == 0
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN]
 
         frozen_clock[0] += 301
         profile_call("Converse")
 
         assert profiles.lookups == [PROFILE_ARN, PROFILE_ARN]
-        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL]
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN, CLAUDE_MODEL]
         warnings = profile_warnings(caplog)
         assert len(warnings) == 1
         assert "every 5 minutes" in warnings[0].getMessage()
 
-    def test_a_missing_profile_is_not_looked_up_again(self, transport_on, emissions, profiles, frozen_clock):
+    def test_a_missing_profile_is_not_looked_up_again_and_its_calls_are_recorded_under_it(
+            self, transport_on, emissions, profiles, frozen_clock):
         profiles.errors[PROFILE_ARN] = ["ResourceNotFoundException"]
 
         profile_call("Converse")
@@ -1478,9 +1494,9 @@ class TestProfileLookupFailures:
         profile_call("Converse")
 
         assert profiles.lookups == [PROFILE_ARN]
-        assert emissions.call_count == 0
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN, PROFILE_ARN]
 
-    def test_a_denied_profile_is_not_looked_up_again(
+    def test_a_denied_profile_is_not_looked_up_again_and_its_calls_are_recorded_under_it(
             self, transport_on, emissions, profiles, frozen_clock, caplog):
         caplog.set_level(logging.WARNING, logger="revenium_middleware")
         profiles.errors[PROFILE_ARN] = ["AccessDeniedException"]
@@ -1490,7 +1506,7 @@ class TestProfileLookupFailures:
         profile_call("Converse")
 
         assert profiles.lookups == [PROFILE_ARN]
-        assert emissions.call_count == 0
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROFILE_ARN, PROFILE_ARN]
         warnings = profile_warnings(caplog)
         assert len(warnings) == 1
         assert "bedrock:GetInferenceProfile" in warnings[0].getMessage()
@@ -1566,7 +1582,8 @@ def unanswered_profiles(monkeypatch):
     fake = FakeControlPlane()
     fake.hold = threading.Event()
     monkeypatch.setattr(bt, "_profile_resolver", InferenceProfileResolver(
-        is_claude=bt.intercepts_model, client_factory=lambda runtime, region: fake))
+        is_claude=bt.intercepts_model, client_factory=lambda runtime, region: fake,
+        on_lookup_finished=bt._release_held_records))
     yield fake
     fake.hold.set()
     for thread in lookup_threads():
@@ -1622,7 +1639,7 @@ class TestBackgroundProfileLookups:
 
         assert unanswered_profiles.lookups == [PROFILE_ARN]
 
-    def test_a_profile_is_recorded_and_capped_once_its_background_lookup_answers(
+    def test_a_call_before_the_background_lookup_answers_is_recorded_and_later_calls_capped_once_it_does(
             self, transport_on, emissions, unanswered_profiles, monkeypatch):
         profile_call("Converse")
         threads = lookup_threads()
@@ -1639,7 +1656,7 @@ class TestBackgroundProfileLookups:
         seed_rules(monkeypatch, breached_rule("r1", scoped("AGENT", "IS", "nobody")))
         profile_call("Converse")
 
-        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL]
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL, CLAUDE_MODEL]
         assert unanswered_profiles.lookups == [PROFILE_ARN]
 
     def test_the_default_lookup_runner_starts_a_named_daemon_thread(
@@ -1659,9 +1676,8 @@ class TestBackgroundProfileLookups:
         assert bt.resolve_application_profile(make_instance(), PROFILE_ARN) == CLAUDE_MODEL
         assert fake.lookups == [PROFILE_ARN]
 
-    def test_a_lookup_that_cannot_start_is_tried_again(self, transport_on, emissions, monkeypatch):
-        from revenium_middleware.anthropic.inference_profiles import InferenceProfileResolver
-
+    def test_a_lookup_that_cannot_start_is_tried_again_and_the_held_call_recorded_once_it_answers(
+            self, transport_on, emissions, monkeypatch):
         fake = FakeControlPlane()
         attempts = []
 
@@ -1671,24 +1687,21 @@ class TestBackgroundProfileLookups:
                 raise RuntimeError("can't create new thread at interpreter shutdown")
             job()
 
-        monkeypatch.setattr(bt, "_profile_resolver", InferenceProfileResolver(
-            is_claude=bt.intercepts_model, client_factory=lambda runtime, region: fake, start_lookup=start_lookup))
+        install_releasing_resolver(monkeypatch, fake, start_lookup)
 
         profile_call("Converse").assert_called_once()
         profile_call("Converse").assert_called_once()
 
         assert len(attempts) == 2
         assert fake.lookups == [PROFILE_ARN]
-        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL]
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL, CLAUDE_MODEL]
 
-    def test_a_forked_child_starts_its_own_lookup(self, transport_on, emissions, monkeypatch):
-        """The parent's lookup thread does not exist in a forked child."""
-        from revenium_middleware.anthropic.inference_profiles import InferenceProfileResolver
-
+    def test_a_forked_child_starts_its_own_lookup_and_records_only_its_own_calls(
+            self, transport_on, emissions, monkeypatch):
+        """The parent's lookup thread does not exist in a forked child, and the parent sends its own held calls."""
         fake = FakeControlPlane()
         jobs = []
-        monkeypatch.setattr(bt, "_profile_resolver", InferenceProfileResolver(
-            is_claude=bt.intercepts_model, client_factory=lambda runtime, region: fake, start_lookup=jobs.append))
+        install_releasing_resolver(monkeypatch, fake, jobs.append)
 
         profile_call("Converse")
         profile_call("Converse")
@@ -1702,16 +1715,13 @@ class TestBackgroundProfileLookups:
         profile_call("Converse")
 
         assert fake.lookups == [PROFILE_ARN]
-        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL]
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL, CLAUDE_MODEL]
 
-    def test_a_call_before_the_lookup_answers_logs_one_notice(self, transport_on, emissions, monkeypatch, caplog):
-        from revenium_middleware.anthropic.inference_profiles import InferenceProfileResolver
-
+    def test_a_call_before_the_lookup_answers_logs_one_notice_and_is_recorded_once_it_answers(
+            self, transport_on, emissions, monkeypatch, caplog):
         caplog.set_level(logging.INFO, logger="revenium_middleware")
         jobs = []
-        monkeypatch.setattr(bt, "_profile_resolver", InferenceProfileResolver(
-            is_claude=bt.intercepts_model, client_factory=lambda runtime, region: FakeControlPlane(),
-            start_lookup=jobs.append))
+        install_releasing_resolver(monkeypatch, FakeControlPlane(), jobs.append)
 
         profile_call("Converse")
         profile_call("Converse")
@@ -1721,9 +1731,9 @@ class TestBackgroundProfileLookups:
         notices = [r.getMessage() for r in caplog.records if "is looking up which model" in r.getMessage()]
         assert len(notices) == 1
         assert PROFILE_ARN in notices[0]
-        assert "neither metered nor capped until the lookup answers" in notices[0]
+        assert "recorded once the lookup answers and are not checked against spending caps until then" in notices[0]
         assert not [r for r in caplog.records if "now resolves to" in r.getMessage()]
-        assert emissions.call_count == 1
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [CLAUDE_MODEL] * 3
 
 
 # ---- BACK-4327: Claude behind a Provisioned Throughput ARN ----
@@ -1761,7 +1771,7 @@ class TestProvisionedThroughput:
         sends.assert_not_called()
         assert emissions.call_count == 0
 
-    def test_a_denied_provisioned_model_lookup_warns_once_naming_its_permission(
+    def test_a_denied_provisioned_model_lookup_warns_once_naming_its_permission_and_records_claude_calls_under_it(
             self, transport_on, emissions, profiles, monkeypatch, caplog):
         caplog.set_level(logging.WARNING, logger="revenium_middleware")
         profiles.errors[PROVISIONED_ARN] = ["AccessDeniedException"]
@@ -1770,14 +1780,14 @@ class TestProvisionedThroughput:
         profile_call("Converse", model_id=PROVISIONED_ARN).assert_called_once()
         profile_call("InvokeModel", model_id=PROVISIONED_ARN).assert_called_once()
 
-        assert emissions.call_count == 0
+        assert [c.kwargs["model_id"] for c in emissions.call_args_list] == [PROVISIONED_ARN]
         assert profiles.lookups == [PROVISIONED_ARN]
         warnings = provisioned_warnings(caplog)
         assert len(warnings) == 1
         message = warnings[0].getMessage()
         assert PROVISIONED_ARN in message
         assert "bedrock:GetProvisionedModelThroughput" in message
-        assert "neither metered nor capped" in message
+        assert "recorded under the ARN at no cost and are not checked against spending caps" in message
 
     def test_a_provisioned_model_routed_to_a_non_claude_model_is_neither_recorded_nor_capped(
             self, transport_on, emissions, profiles, monkeypatch, caplog):
@@ -1878,6 +1888,114 @@ def converse_stream_reply():
     }
 
 
+TOOL_ID = "toolu_1"
+TEXT_THEN_TOOL = [("text", "Let me check."), ("tool", {"city": "Paris"})]
+THINKING_THEN_TEXT = [("thinking", ("Let me think.", "sig")), ("text", "Answer.")]
+REDACTED_THINKING_THEN_TEXT = [("redacted", b"\x00secret"), ("text", "Answer.")]
+
+
+def _half_json(value):
+    """Two partial-JSON deltas of ``value``; a string is taken as the streamed JSON text itself."""
+    whole = value if isinstance(value, str) else json.dumps(value)
+    middle = len(whole) // 2
+    return whole[:middle], whole[middle:]
+
+
+def _invoke_block_events(index, kind, value):
+    if kind == "text":
+        return [{"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": value}}]
+    if kind == "tool":
+        start = {"type": "content_block_start", "index": index,
+                 "content_block": {"type": "tool_use", "id": TOOL_ID, "name": "get_weather", "input": {}}}
+        return [start] + [{"type": "content_block_delta", "index": index,
+                           "delta": {"type": "input_json_delta", "partial_json": half}} for half in _half_json(value)]
+    if kind == "thinking":
+        thinking, signature = value
+        return [{"type": "content_block_start", "index": index,
+                 "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+                {"type": "content_block_delta", "index": index,
+                 "delta": {"type": "thinking_delta", "thinking": thinking[:4]}},
+                {"type": "content_block_delta", "index": index,
+                 "delta": {"type": "thinking_delta", "thinking": thinking[4:]}},
+                {"type": "content_block_delta", "index": index,
+                 "delta": {"type": "signature_delta", "signature": signature}}]
+    return [{"type": "content_block_start", "index": index,
+             "content_block": {"type": "redacted_thinking", "data": value.hex()}}]
+
+
+def _invoke_block(kind, value):
+    if kind == "text":
+        return {"type": "text", "text": value}
+    if kind == "tool":
+        return {"type": "tool_use", "id": TOOL_ID, "name": "get_weather", "input": value}
+    if kind == "thinking":
+        return {"type": "thinking", "thinking": value[0], "signature": value[1]}
+    return {"type": "redacted_thinking", "data": value.hex()}
+
+
+def invoke_stream_of(blocks):
+    events = [{"type": "message_start", "message": {"usage": {"input_tokens": 15}}}]
+    for index, (kind, value) in enumerate(blocks):
+        events += _invoke_block_events(index, kind, value)
+        events.append({"type": "content_block_stop", "index": index})
+    events += [{"type": "message_delta", "usage": {"output_tokens": 6}, "delta": {"stop_reason": "tool_use"}},
+               {"type": "message_stop"}]
+    return {"ResponseMetadata": {"RequestId": "req-capture-istream"}, "body": iter(_event_chunks(events))}
+
+
+def _converse_block_events(index, kind, value):
+    def delta(body):
+        return {"contentBlockDelta": {"contentBlockIndex": index, "delta": body}}
+
+    if kind == "text":
+        return [delta({"text": value})]
+    if kind == "tool":
+        start = {"contentBlockStart": {"contentBlockIndex": index,
+                                       "start": {"toolUse": {"toolUseId": TOOL_ID, "name": "get_weather"}}}}
+        return [start] + [delta({"toolUse": {"input": half}}) for half in _half_json(value)]
+    if kind == "thinking":
+        thinking, signature = value
+        return [delta({"reasoningContent": {"text": thinking[:4]}}), delta({"reasoningContent": {"text": thinking[4:]}}),
+                delta({"reasoningContent": {"signature": signature}})]
+    return [delta({"reasoningContent": {"redactedContent": value}})]
+
+
+def _converse_block(kind, value):
+    if kind == "text":
+        return {"text": value}
+    if kind == "tool":
+        return {"toolUse": {"toolUseId": TOOL_ID, "name": "get_weather", "input": value}}
+    if kind == "thinking":
+        return {"reasoningContent": {"reasoningText": {"text": value[0], "signature": value[1]}}}
+    return {"reasoningContent": {"redactedContent": value}}
+
+
+def converse_stream_of(blocks):
+    events = [{"messageStart": {"role": "assistant"}}]
+    for index, (kind, value) in enumerate(blocks):
+        events += _converse_block_events(index, kind, value)
+        events.append({"contentBlockStop": {"contentBlockIndex": index}})
+    events += [{"messageStop": {"stopReason": "tool_use"}},
+               {"metadata": {"usage": {"inputTokens": 15, "outputTokens": 6, "totalTokens": 21}}}]
+    return {"ResponseMetadata": {"RequestId": "req-capture-cstream"}, "stream": iter(events)}
+
+
+def streamed_and_non_streamed_replies(streamed, non_streamed, blocks):
+    """The output_response each operation stores for the same reply blocks."""
+    if non_streamed == "InvokeModel":
+        replies = {streamed: invoke_stream_of(blocks),
+                   non_streamed: invoke_reply([_invoke_block(*block) for block in blocks])}
+    else:
+        replies = {streamed: converse_stream_of(blocks),
+                   non_streamed: converse_reply([_converse_block(*block) for block in blocks])}
+    stored = {}
+    for operation, reply in replies.items():
+        _, payloads = sent_payloads(operation, reply, capture_params(operation))
+        stored[operation] = only_payload(payloads).get("output_response")
+    return stored
+
+
 CAPTURE_OPERATIONS = [
     pytest.param("InvokeModel", invoke_reply, id="InvokeModel"),
     pytest.param("Converse", converse_reply, id="Converse"),
@@ -1905,6 +2023,36 @@ def prompt_fields(payload):
 def only_payload(payloads):
     assert len(payloads) == 1, payloads
     return payloads[0]
+
+
+RAW_STREAM_BUILDERS = [
+    pytest.param("InvokeModelWithResponseStream", invoke_stream_of, "body", id="InvokeModelWithResponseStream"),
+    pytest.param("ConverseStream", converse_stream_of, "stream", id="ConverseStream"),
+]
+
+
+def broken_after(reply, key, kept, error):
+    """``reply`` with its stream cut to its first ``kept`` events, then ``error`` raised by the stream itself."""
+    events = list(reply[key])[:kept]
+
+    def break_mid_stream():
+        yield from events
+        raise error
+
+    return dict(reply, **{key: break_mid_stream()})
+
+
+def reset_after(reply, key, kept):
+    """``reply`` with its stream cut to its first ``kept`` events, then a connection reset."""
+    return broken_after(reply, key, kept, ConnectionError("reset mid-stream"))
+
+
+def read_until_it_raises(key, error_type=ConnectionError):
+    def consume(result):
+        with pytest.raises(error_type):
+            list(result[key])
+
+    return consume
 
 
 class TestPromptCapture:
@@ -2037,10 +2185,84 @@ class TestPromptCapture:
 
         usage = bt._StreamUsage(keep_text=True)
 
-        usage.add_reply_text("C" * (Config.MAX_PROMPT_LENGTH * 3))
+        usage.reply.add_text(0, "C" * (Config.MAX_PROMPT_LENGTH * 3))
 
-        assert len("".join(usage.reply_text)) == Config.MAX_PROMPT_LENGTH + 1
-        assert usage.reply_length == Config.MAX_PROMPT_LENGTH + 1
+        assert len(usage.reply.text()) == Config.MAX_PROMPT_LENGTH + 1
+
+    @pytest.mark.parametrize("streamed, non_streamed", [
+        pytest.param("InvokeModelWithResponseStream", "InvokeModel", id="InvokeModelWithResponseStream"),
+        pytest.param("ConverseStream", "Converse", id="ConverseStream"),
+    ])
+    def test_a_streamed_tool_call_is_recorded_as_the_non_streamed_call_is(self, streamed, non_streamed):
+        """BACK-4479: text then a tool call whose input arrives over two partial-JSON deltas."""
+        stored = streamed_and_non_streamed_replies(streamed, non_streamed, TEXT_THEN_TOOL)
+
+        assert stored[streamed] == stored[non_streamed]
+        assert json.loads(stored[streamed].split("\n")[1])
+
+    @pytest.mark.parametrize("streamed, non_streamed, blocks", [
+        pytest.param("InvokeModelWithResponseStream", "InvokeModel", THINKING_THEN_TEXT, id="InvokeModel-thinking"),
+        pytest.param("InvokeModelWithResponseStream", "InvokeModel", REDACTED_THINKING_THEN_TEXT,
+                     id="InvokeModel-redacted-thinking"),
+        pytest.param("ConverseStream", "Converse", THINKING_THEN_TEXT, id="Converse-reasoning"),
+        pytest.param("ConverseStream", "Converse", REDACTED_THINKING_THEN_TEXT, id="Converse-redacted-reasoning"),
+    ])
+    def test_a_streamed_thinking_block_is_recorded_as_the_non_streamed_call_is(self, streamed, non_streamed, blocks):
+        """BACK-4479: streamed thinking is stored as JSON, as the non-streamed reply stores it."""
+        stored = streamed_and_non_streamed_replies(streamed, non_streamed, blocks)
+
+        assert stored[streamed] == stored[non_streamed]
+        assert stored[streamed].endswith("\nAnswer.")
+
+    def test_a_streamed_tool_input_over_the_cap_is_cut_and_flagged(self, monkeypatch):
+        monkeypatch.setattr("revenium_middleware._core.config.Config.MAX_PROMPT_LENGTH", 200)
+        blocks = [("tool", {"q": "x" * 1_000})]
+
+        _, payloads = sent_payloads("InvokeModelWithResponseStream", invoke_stream_of(blocks),
+                                    capture_params("InvokeModelWithResponseStream"))
+
+        payload = only_payload(payloads)
+        assert len(payload["output_response"]) == 200
+        assert payload["output_response"].endswith("...[TRUNCATED]")
+        assert '"name": "get_weather"' in payload["output_response"]
+        assert payload["prompts_truncated"] is True
+
+    @pytest.mark.parametrize("operation, build", [
+        pytest.param("InvokeModelWithResponseStream", invoke_stream_of, id="InvokeModelWithResponseStream"),
+        pytest.param("ConverseStream", converse_stream_of, id="ConverseStream"),
+    ])
+    def test_a_reply_cut_before_it_renders_shorter_than_the_cap_is_flagged(self, monkeypatch, operation, build):
+        """BACK-4479: tool input that streamed long but renders short still flags the text left out after it."""
+        monkeypatch.setattr("revenium_middleware._core.config.Config.MAX_PROMPT_LENGTH", 200)
+        streamed_long_rendered_short = '{"q":' + " " * 150 + '"x"}'
+        blocks = [("tool", streamed_long_rendered_short), ("text", "Left out: the cap was used up.")]
+
+        _, payloads = sent_payloads(operation, build(blocks), capture_params(operation))
+
+        payload = only_payload(payloads)
+        assert len(payload["output_response"]) < 200
+        assert payload["prompts_truncated"] is True
+
+    def test_converse_text_blocks_around_a_tool_call_keep_their_own_places(self):
+        """BACK-4479: ConverseStream sends no start event for text, only its contentBlockIndex."""
+        _, payloads = sent_payloads("ConverseStream", converse_stream_of(
+            [("text", "text0"), ("tool", {"city": "Paris"}), ("text", "text2")]), capture_params("ConverseStream"))
+
+        text0, tool, text2 = only_payload(payloads)["output_response"].split("\n")
+        assert (text0, json.loads(tool)["toolUse"]["name"], text2) == ("text0", "get_weather", "text2")
+
+    @pytest.mark.parametrize("operation, build", [
+        pytest.param("InvokeModelWithResponseStream", invoke_stream_of, id="InvokeModelWithResponseStream"),
+        pytest.param("ConverseStream", converse_stream_of, id="ConverseStream"),
+    ])
+    def test_a_reply_that_cannot_be_rendered_still_sends_its_usage_record(self, operation, build):
+        """BACK-4479: a failure rendering the streamed reply loses the captured reply only."""
+        with patch("revenium_middleware._core.streamed_reply._Block.render", side_effect=RuntimeError("render")):
+            _, payloads = sent_payloads(operation, build([("tool", {"city": "Paris"})]), capture_params(operation))
+
+        payload = only_payload(payloads)
+        assert (payload["input_token_count"], payload["output_token_count"]) == (15, 6)
+        assert "output_response" not in payload
 
     def test_a_real_boto3_converse_call_records_the_prompt(self):
         boto3 = pytest.importorskip("boto3")
@@ -2080,3 +2302,1344 @@ class TestPromptCapture:
         stored = sent[0].get("input_messages") or ""
         assert "sk-ant-***REDACTED***" in stored
         assert fake_key not in stored
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_a_stream_that_breaks_mid_tool_input_is_flagged_and_not_a_normal_finish(self, operation, build, key):
+        broken = reset_after(build([("tool", {"city": "Paris"})]), key, kept=3)
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation), read_until_it_raises(key))
+
+        payload = only_payload(payloads)
+        assert payload["prompts_truncated"] is True
+        assert payload["stop_reason"] == "ERROR"
+        tool_use = json.loads(payload["output_response"])
+        tool_input = tool_use["toolUse"]["input"] if operation == "ConverseStream" else tool_use["input"]
+        assert tool_input == _half_json({"city": "Paris"})[0]
+        if operation.startswith("Invoke"):
+            assert payload["input_token_count"] == 15
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_a_broken_stream_with_capture_off_still_records_an_error_stop(self, monkeypatch, operation, build, key):
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+        broken = reset_after(build([("tool", {"city": "Paris"})]), key, kept=3)
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation), read_until_it_raises(key))
+
+        payload = only_payload(payloads)
+        assert payload["stop_reason"] == "ERROR"
+        assert prompt_fields(payload) == {}
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_an_error_the_caller_throws_into_the_stream_is_not_a_broken_stream(self, operation, build, key):
+        def read_three_events_then_throw_in(result):
+            events = iter(result[key])
+            for _ in range(3):
+                next(events)
+            with pytest.raises(ValueError):
+                events.throw(ValueError("caller"))
+
+        _, payloads = sent_payloads(operation, build([("tool", {"city": "Paris"})]), capture_params(operation),
+                                    read_three_events_then_throw_in)
+
+        payload = only_payload(payloads)
+        assert payload["stop_reason"] == "END"
+        assert payload.get("prompts_truncated") is not True
+
+    def test_a_converse_stream_that_resets_after_message_stop_is_still_an_error(self):
+        through_message_stop = 4
+        broken = reset_after(converse_stream_of([("text", "Hello")]), "stream", kept=through_message_stop)
+
+        _, payloads = sent_payloads("ConverseStream", broken, capture_params("ConverseStream"),
+                                    read_until_it_raises("stream"))
+
+        payload = only_payload(payloads)
+        assert payload["stop_reason"] == "ERROR"
+        assert payload["prompts_truncated"] is True
+        assert (payload["input_token_count"], payload["output_token_count"]) == (0, 0)
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_a_stream_that_breaks_before_any_reply_text_is_an_error_without_the_truncated_flag(
+            self, operation, build, key):
+        broken = reset_after(build([("text", "Hello")]), key, kept=1)
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation), read_until_it_raises(key))
+
+        payload = only_payload(payloads)
+        assert payload["stop_reason"] == "ERROR"
+        assert "output_response" not in payload
+        assert payload.get("prompts_truncated") is not True
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_a_stream_closed_early_by_the_caller_is_not_an_error(self, operation, build, key):
+        def read_one_event_then_close(result):
+            next(iter(result[key]))
+            result[key].close()
+
+        _, payloads = sent_payloads(operation, build([("text", "Hello")]), capture_params(operation),
+                                    read_one_event_then_close)
+
+        payload = only_payload(payloads)
+        assert payload["stop_reason"] == "END"
+        assert payload.get("prompts_truncated") is not True
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_a_stream_the_caller_breaks_out_of_is_not_an_error(self, operation, build, key):
+        import gc
+
+        def break_out_of_the_loop(result):
+            for _ in result[key]:
+                break
+            gc.collect()
+
+        _, payloads = sent_payloads(operation, build([("text", "Hello")]), capture_params(operation),
+                                    break_out_of_the_loop)
+
+        payload = only_payload(payloads)
+        assert payload["stop_reason"] == "END"
+        assert payload.get("prompts_truncated") is not True
+
+
+THROUGH_THE_FIRST_TEXT_BLOCK = {"InvokeModelWithResponseStream": 4, "ConverseStream": 3}
+TOKENS_BEFORE_THE_BREAK = {"InvokeModelWithResponseStream": (15, 0), "ConverseStream": (0, 0)}
+
+
+def broken_after_hello(operation, build, key, error):
+    return broken_after(build([("text", "Hello")]), key, THROUGH_THE_FIRST_TEXT_BLOCK[operation], error)
+
+
+def throttled_mid_stream(operation):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"},
+                        "ResponseMetadata": {"HTTPStatusCode": 429}}, operation)
+
+
+class TestBrokenStreamErrorReason:
+    """BACK-6252: a raw boto3 Claude stream that breaks mid-reply carries an
+    error reason, built by the rule the direct Anthropic and Bedrock adapter
+    paths use, and keeps its AWS request id, prompt, partial reply and tokens."""
+
+    @pytest.fixture(autouse=True)
+    def _capture_prompts_but_not_error_messages(self, monkeypatch, transport_on):
+        monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
+        monkeypatch.delenv("REVENIUM_CAPTURE_ERROR_MESSAGES", raising=False)
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_a_broken_stream_is_recorded_with_the_class_of_the_error_that_broke_it(self, operation, build, key):
+        broken = broken_after_hello(operation, build, key, ConnectionError("reset mid-stream"))
+        request_id = broken["ResponseMetadata"]["RequestId"]
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation), read_until_it_raises(key))
+
+        payload = only_payload(payloads)
+        assert payload["stop_reason"] == "ERROR"
+        assert payload["error_reason"] == "ConnectionError"
+        assert "error_code" not in payload
+        assert payload["transaction_id"] == request_id
+        assert (payload["system_prompt"], payload["output_response"], payload["prompts_truncated"]) == (
+            "Be brief.", "Hello", True)
+        assert "hi" in payload["input_messages"]
+        assert (payload["input_token_count"], payload["output_token_count"]) == TOKENS_BEFORE_THE_BREAK[operation]
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_with_error_messages_captured_the_reason_carries_the_message(self, monkeypatch, operation, build, key):
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        broken = broken_after_hello(operation, build, key, ConnectionError("reset mid-stream"))
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation), read_until_it_raises(key))
+
+        assert only_payload(payloads)["error_reason"] == "ConnectionError: reset mid-stream"
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_a_broken_stream_with_prompt_capture_off_still_names_its_error(self, monkeypatch, operation, build, key):
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+        broken = broken_after_hello(operation, build, key, ConnectionError("reset mid-stream"))
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation), read_until_it_raises(key))
+
+        payload = only_payload(payloads)
+        assert payload["error_reason"] == "ConnectionError"
+        assert prompt_fields(payload) == {}
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_an_aws_stream_error_that_quotes_the_prompt_is_named_by_class_alone_with_prompt_capture_off(
+            self, monkeypatch, operation, build, key):
+        from botocore.exceptions import EventStreamError
+        from provider_refusals import QUOTED_PROMPT, aws_stream_refusal_quoting_the_prompt
+
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        broken = broken_after_hello(operation, build, key, aws_stream_refusal_quoting_the_prompt())
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation),
+                                    read_until_it_raises(key, EventStreamError))
+
+        payload = only_payload(payloads)
+        assert payload["error_reason"] == "EventStreamError"
+        assert "error_code" not in payload
+        assert QUOTED_PROMPT not in json.dumps(payload, default=str)
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_an_aws_error_with_an_http_status_is_named_and_coded_as_the_bedrock_adapter_names_it(
+            self, operation, build, key):
+        from botocore.exceptions import ClientError
+
+        broken = broken_after_hello(operation, build, key, throttled_mid_stream(operation))
+        request_id = broken["ResponseMetadata"]["RequestId"]
+
+        _, payloads = sent_payloads(operation, broken, capture_params(operation), read_until_it_raises(key, ClientError))
+
+        payload = only_payload(payloads)
+        assert (payload["error_reason"], payload["error_code"]) == ("ClientError (HTTP 429)", 429)
+        assert payload["transaction_id"] == request_id
+
+    @pytest.mark.parametrize("operation, build, key", RAW_STREAM_BUILDERS)
+    def test_an_error_the_caller_throws_into_the_stream_carries_no_error_reason(self, operation, build, key):
+        def read_two_events_then_throw_in(result):
+            events = iter(result[key])
+            next(events)
+            next(events)
+            with pytest.raises(ValueError):
+                events.throw(ValueError("caller"))
+
+        _, payloads = sent_payloads(operation, build([("text", "Hello")]), capture_params(operation),
+                                    read_two_events_then_throw_in)
+
+        assert "error_reason" not in only_payload(payloads)
+
+    def test_a_broken_stream_held_until_its_profile_is_looked_up_keeps_its_error_reason(self, lookups_on_demand):
+        import revenium_middleware
+
+        broken = broken_after_hello("ConverseStream", converse_stream_of, "stream", ConnectionError("reset"))
+        payloads = []
+        with patch("revenium_middleware._core.submit_ai_event", side_effect=lambda op, args: payloads.append(args)), \
+                patch.object(revenium_middleware, "run_async_in_thread", side_effect=TestPayloadContract._run_inline):
+            result = bt._make_api_call_wrapper(
+                lambda *a, **k: broken, make_instance(),
+                ("ConverseStream", {"modelId": PROFILE_ARN, **CONVERSE_PARAMS}), {})
+            read_until_it_raises("stream")(result)
+            assert payloads == []
+            lookups_on_demand.answer()
+
+        payload = only_payload(payloads)
+        assert (payload["model"], payload["stop_reason"], payload["error_reason"]) == (
+            CLAUDE_MODEL, "ERROR", "ConnectionError")
+
+
+ROUTED_REQUEST_ID = "req-routed-arn"
+ROUTED_ARNS = [
+    pytest.param(PROFILE_ARN, id="application-profile"),
+    pytest.param(PROVISIONED_ARN, id="provisioned-throughput"),
+]
+LANGCHAIN_BEDROCK_CLASSES = ["ChatBedrock", "ChatBedrockConverse"]
+ARN_RECORD_CELLS = [
+    pytest.param(PROFILE_ARN, "ChatBedrock", id="application-profile-ChatBedrock"),
+    pytest.param(PROVISIONED_ARN, "ChatBedrock", id="provisioned-throughput-ChatBedrock"),
+    pytest.param(PROVISIONED_ARN, "ChatBedrockConverse", id="provisioned-throughput-ChatBedrockConverse"),
+]
+ROUTED_ARN_PERMISSIONS = {
+    PROFILE_ARN: "bedrock:GetInferenceProfile",
+    PROVISIONED_ARN: "bedrock:GetProvisionedModelThroughput",
+}
+
+
+def _routed_invoke_reply():
+    body = {
+        "id": "msg_routed", "type": "message", "role": "assistant", "model": CLAUDE_MODEL,
+        "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "stop_sequence": None,
+        "usage": {"input_tokens": 12, "output_tokens": 7},
+    }
+    headers = {"x-amzn-bedrock-input-token-count": "12", "x-amzn-bedrock-output-token-count": "7"}
+    return {"ResponseMetadata": {"RequestId": ROUTED_REQUEST_ID, "HTTPHeaders": headers}, "body": streaming_body(body)}
+
+
+def _routed_invoke_stream_reply():
+    events = [
+        {"type": "message_start",
+         "message": {"id": "msg_routed", "type": "message", "role": "assistant", "model": CLAUDE_MODEL,
+                     "content": [], "usage": {"input_tokens": 15, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 6}},
+        {"type": "message_stop",
+         "amazon-bedrock-invocationMetrics": {"inputTokenCount": 15, "outputTokenCount": 6}},
+    ]
+    return {"ResponseMetadata": {"RequestId": ROUTED_REQUEST_ID, "HTTPHeaders": {}},
+            "body": iter(_event_chunks(events))}
+
+
+def _routed_converse_stream_reply():
+    return {
+        "ResponseMetadata": {"RequestId": ROUTED_REQUEST_ID, "HTTPHeaders": {}},
+        "stream": iter([
+            {"messageStart": {"role": "assistant"}},
+            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},
+            {"contentBlockStop": {"contentBlockIndex": 0}},
+            {"messageStop": {"stopReason": "end_turn"}},
+            {"metadata": {"usage": {"inputTokens": 18, "outputTokens": 5, "totalTokens": 23},
+                          "metrics": {"latencyMs": 1}}},
+        ]),
+    }
+
+
+_ROUTED_REPLIES = {
+    "InvokeModel": _routed_invoke_reply,
+    "InvokeModelWithResponseStream": _routed_invoke_stream_reply,
+    "Converse": lambda: _converse_stub_response(ROUTED_REQUEST_ID),
+    "ConverseStream": _routed_converse_stream_reply,
+}
+
+
+def answering_runtime_client(after_reply=None):
+    """A real boto3 bedrock-runtime client whose calls go through botocore's
+    ``_make_api_call``, and so through the transport wrap, but are answered
+    from ``_ROUTED_REPLIES`` instead of AWS. botocore's Stubber cannot answer
+    a streamed operation, so the reply is handed over on ``before-call``, the
+    hook Stubber itself answers on. ``after_reply`` runs once Bedrock has
+    answered, before LangChain reads the reply."""
+    import boto3
+
+    client = boto3.client("bedrock-runtime", region_name="us-east-1",
+                          aws_access_key_id="stub", aws_secret_access_key="stub")
+
+    def reply(model, **kwargs):
+        return SimpleNamespace(status_code=200, headers={}), _ROUTED_REPLIES[model.name]()
+
+    def answered(**kwargs):
+        if after_reply is not None:
+            after_reply()
+
+    for operation in _ROUTED_REPLIES:
+        client.meta.events.register(f"before-call.bedrock-runtime.{operation}", reply)
+        client.meta.events.register(f"after-call.bedrock-runtime.{operation}", answered)
+    return client
+
+
+def routed_langchain_model(model_class, arn, runtime, control_plane=None):
+    """A real langchain-aws chat model on ``arn``. Its own control-plane
+    client answers from a separate table: ``ChatBedrockConverse`` names an
+    application profile's base model from it, which no Revenium lookup sees."""
+    import langchain_aws
+    from revenium_middleware.openai.langchain.unified_handler import UnifiedReveniumCallbackHandler
+
+    handler = UnifiedReveniumCallbackHandler(usage_metadata=CALLBACK_METADATA)
+    model_field = "model_id" if model_class == "ChatBedrock" else "model"
+    return getattr(langchain_aws, model_class)(
+        **{model_field: arn}, provider="anthropic", region_name="us-east-1", client=runtime,
+        bedrock_client=control_plane or FakeControlPlane(), callbacks=[handler])
+
+
+@pytest.fixture()
+def held_lookups(monkeypatch):
+    """A resolver whose background lookups wait in ``jobs`` until the test runs them."""
+    from revenium_middleware.anthropic.inference_profiles import InferenceProfileResolver
+
+    control_plane = FakeControlPlane()
+    jobs = []
+    monkeypatch.setattr(bt, "_profile_resolver", InferenceProfileResolver(
+        is_claude=bt.intercepts_model, client_factory=lambda runtime, region: control_plane,
+        start_lookup=jobs.append))
+    return SimpleNamespace(control_plane=control_plane, jobs=jobs)
+
+
+class TestLangChainOnRoutedArns:
+    """BACK-4435: a LangChain Bedrock call by an application inference profile
+    or Provisioned Throughput ARN is never recorded under the whole ARN."""
+
+    @pytest.fixture(autouse=True)
+    def _langchain(self):
+        pytest.importorskip("langchain_aws")
+        from revenium_middleware._core.call_ownership import _published_in_context, reset_claimed_response_ids
+
+        bt.activate_bedrock_transport()
+        reset_claimed_response_ids()
+        publications = _published_in_context.set(())
+        yield
+        _published_in_context.reset(publications)
+        reset_claimed_response_ids()
+
+    @pytest.fixture
+    def records(self, monkeypatch):
+        from revenium_middleware._core.metering_pool import wait_until_idle
+
+        monkeypatch.setenv("REVENIUM_METERING_API_KEY", "hak_test_bedrock_langchain")
+        recording_client = MagicMock()
+
+        def recorded():
+            wait_until_idle(10.0)
+            return [entry.kwargs for entry in recording_client.ai.create_completion.call_args_list]
+
+        with patch("revenium_middleware._core.metering.client", recording_client):
+            yield recorded
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    @pytest.mark.parametrize("model_class", LANGCHAIN_BEDROCK_CLASSES)
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_a_call_after_the_lookup_answers_is_recorded_once_by_the_transport(
+            self, transport_on, records, held_lookups, arn, model_class, run):
+        runtime = answering_runtime_client()
+        assert bt._profile_resolver.claude_model_id(runtime, arn) == CLAUDE_MODEL
+
+        assert run(routed_langchain_model(model_class, arn, runtime)) == "hi"
+
+        sent = records()
+        assert [(record["transaction_id"], record["model"]) for record in sent] == [
+            (ROUTED_REQUEST_ID, CLAUDE_MODEL)]
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_call_by_a_us_profile_after_the_lookup_answers_is_recorded_once_by_the_transport(
+            self, transport_on, records, held_lookups, run):
+        held_lookups.control_plane.regions[PROFILE_ARN] = US_REGIONS
+        runtime = answering_runtime_client()
+        assert bt._profile_resolver.claude_model_id(runtime, PROFILE_ARN) == "us." + CLAUDE_MODEL
+
+        assert run(routed_langchain_model("ChatBedrockConverse", PROFILE_ARN, runtime)) == "hi"
+
+        assert [(record["transaction_id"], record["model"]) for record in records()] == [
+            (ROUTED_REQUEST_ID, "us." + CLAUDE_MODEL)]
+
+    @pytest.mark.parametrize("arn, model_class, run", [
+        pytest.param(PROFILE_ARN, "ChatBedrock", _invoke_text, id="application-profile-ChatBedrock-invoke"),
+        pytest.param(PROFILE_ARN, "ChatBedrock", _stream_text, id="application-profile-ChatBedrock-stream"),
+        pytest.param(PROVISIONED_ARN, "ChatBedrock", _invoke_text, id="provisioned-throughput-ChatBedrock-invoke"),
+        pytest.param(PROVISIONED_ARN, "ChatBedrockConverse", _invoke_text,
+                     id="provisioned-throughput-ChatBedrockConverse-invoke"),
+    ])
+    def test_a_call_before_the_lookup_answers_is_recorded_under_the_claude_model_not_the_arn(
+            self, transport_on, records, lookups_on_demand, arn, model_class, run):
+        assert run(routed_langchain_model(model_class, arn, answering_runtime_client())) == "hi"
+
+        assert records() == []
+        assert len(lookups_on_demand.jobs) == 1
+        lookups_on_demand.answer()
+        assert [record["model"] for record in records()] == [CLAUDE_MODEL]
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_call_by_an_application_profile_before_the_lookup_answers_is_held_then_recorded_once(
+            self, transport_on, records, lookups_on_demand, run):
+        """A one-region profile has no geography, so the call is recorded under the bare Claude model."""
+        assert run(routed_langchain_model("ChatBedrockConverse", PROFILE_ARN, answering_runtime_client())) == "hi"
+        assert records() == []
+
+        lookups_on_demand.answer()
+
+        sent = records()
+        assert [record["model"] for record in sent] == [CLAUDE_MODEL]
+        assert sent[0]["transaction_id"] != ROUTED_REQUEST_ID
+
+    @pytest.mark.parametrize("arn, model_class", ARN_RECORD_CELLS)
+    def test_a_call_whose_lookup_answers_during_it_is_recorded_once_under_the_claude_model(
+            self, transport_on, records, held_lookups, arn, model_class):
+        def run_the_lookup():
+            while held_lookups.jobs:
+                held_lookups.jobs.pop(0)()
+
+        model = routed_langchain_model(model_class, arn, answering_runtime_client(after_reply=run_the_lookup))
+
+        assert model.invoke("hi").text == "hi"
+
+        sent = records()
+        assert [(r["model"], r["provider"], r["model_source"]) for r in sent] == [
+            (CLAUDE_MODEL, "Bedrock", "ANTHROPIC")]
+        assert sent[0]["organization_name"] == "org-callback"
+        assert sent[0]["input_token_count"] > 0
+
+    @pytest.mark.parametrize("arn, model_class", ARN_RECORD_CELLS)
+    def test_a_call_whose_lookup_is_denied_is_recorded_under_the_arn(
+            self, transport_on, records, held_lookups, caplog, arn, model_class):
+        caplog.set_level(logging.WARNING, logger="revenium_middleware")
+        held_lookups.control_plane.errors[arn] = ["AccessDeniedException"]
+        runtime = answering_runtime_client()
+        assert bt._profile_resolver.claude_model_id(runtime, arn) is None
+
+        assert routed_langchain_model(model_class, arn, runtime).invoke("hi").text == "hi"
+
+        assert [record["model"] for record in records()] == [arn]
+        warnings = [r.getMessage() for r in caplog.records
+                    if r.levelno == logging.WARNING and "Revenium cannot tell which model" in r.getMessage()]
+        assert len(warnings) == 1
+        assert ROUTED_ARN_PERMISSIONS[arn] in warnings[0]
+
+    @pytest.mark.parametrize("arn, model_class", ARN_RECORD_CELLS)
+    def test_a_call_by_an_arn_that_runs_a_model_other_than_claude_keeps_its_record(
+            self, transport_on, records, held_lookups, arn, model_class):
+        held_lookups.control_plane.routes[PROFILE_ARN] = NOVA_MODEL
+        held_lookups.control_plane.provisioned[PROVISIONED_ARN] = NOVA_MODEL
+        runtime = answering_runtime_client()
+        assert bt._profile_resolver.claude_model_id(runtime, arn) is None
+
+        assert routed_langchain_model(model_class, arn, runtime).invoke("hi").text == "hi"
+
+        assert [record["model"] for record in records()] == [arn]
+
+    @pytest.mark.parametrize("model_class", LANGCHAIN_BEDROCK_CLASSES)
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_a_call_never_waits_for_the_lookup(self, transport_on, records, unanswered_profiles, arn, model_class):
+        assert routed_langchain_model(model_class, arn, answering_runtime_client()).invoke("hi").text == "hi"
+
+        assert not unanswered_profiles.hold.is_set()
+
+
+class TestCachedRoute:
+    """BACK-4435: what the cache alone says an ARN routes to, read without a lookup."""
+
+    @pytest.fixture
+    def resolver(self):
+        from revenium_middleware.anthropic.inference_profiles import InferenceProfileResolver
+
+        control_plane = FakeControlPlane()
+        started = []
+        resolver = InferenceProfileResolver(
+            is_claude=bt.intercepts_model, client_factory=lambda runtime, region: control_plane,
+            start_lookup=started.append)
+        return SimpleNamespace(resolver=resolver, control_plane=control_plane, started=started)
+
+    @staticmethod
+    def _read_without_a_lookup(setup, arn):
+        lookups = list(setup.control_plane.lookups)
+        route = setup.resolver.cached_route(arn)
+        assert setup.control_plane.lookups == lookups
+        assert setup.started == []
+        return route
+
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_an_arn_never_looked_up_is_pending(self, resolver, arn):
+        from revenium_middleware.anthropic.inference_profiles import RouteState
+
+        route = self._read_without_a_lookup(resolver, arn)
+
+        assert (route.state, route.claude_model_id) == (RouteState.PENDING, None)
+
+    def test_an_arn_whose_temporary_failure_has_expired_is_pending(self, resolver, frozen_clock):
+        from revenium_middleware.anthropic.inference_profiles import RouteState
+
+        resolver.control_plane.errors[PROFILE_ARN] = ["ServiceUnavailableException"]
+        resolver.resolver.claude_model_id(runtime_client(), PROFILE_ARN)
+        assert self._read_without_a_lookup(resolver, PROFILE_ARN).state is RouteState.FAILED
+
+        frozen_clock[0] += 301
+
+        assert self._read_without_a_lookup(resolver, PROFILE_ARN).state is RouteState.PENDING
+
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_an_arn_whose_lookup_was_denied_has_failed(self, resolver, arn):
+        from revenium_middleware.anthropic.inference_profiles import RouteState
+
+        resolver.control_plane.errors[arn] = ["AccessDeniedException"]
+        resolver.resolver.claude_model_id(runtime_client(), arn)
+
+        route = self._read_without_a_lookup(resolver, arn)
+
+        assert (route.state, route.claude_model_id) == (RouteState.FAILED, None)
+
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_an_arn_that_runs_a_model_other_than_claude_is_not_claude(self, resolver, arn):
+        from revenium_middleware.anthropic.inference_profiles import RouteState
+
+        resolver.control_plane.routes[PROFILE_ARN] = NOVA_MODEL
+        resolver.control_plane.provisioned[PROVISIONED_ARN] = NOVA_MODEL
+        resolver.resolver.claude_model_id(runtime_client(), arn)
+
+        route = self._read_without_a_lookup(resolver, arn)
+
+        assert (route.state, route.claude_model_id) == (RouteState.NOT_CLAUDE, None)
+
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_an_arn_that_runs_claude_names_the_claude_model(self, resolver, arn):
+        from revenium_middleware.anthropic.inference_profiles import RouteState
+
+        resolver.resolver.claude_model_id(runtime_client(), arn)
+
+        route = self._read_without_a_lookup(resolver, arn)
+
+        assert (route.state, route.claude_model_id) == (RouteState.CLAUDE, CLAUDE_MODEL)
+
+    def test_the_transport_reads_the_route_from_its_shared_resolver(self, resolver, monkeypatch):
+        from revenium_middleware.anthropic.inference_profiles import RouteState
+
+        monkeypatch.setattr(bt, "_profile_resolver", resolver.resolver)
+        resolver.resolver.claude_model_id(runtime_client(), PROFILE_ARN)
+
+        assert bt.cached_route(PROFILE_ARN).state is RouteState.CLAUDE
+
+
+_REQUEST_IDS = {
+    "InvokeModel": "req-invoke-1",
+    "Converse": "req-converse-1",
+    "InvokeModelWithResponseStream": "req-stream-1",
+    "ConverseStream": "req-cstream-1",
+}
+NOT_CLAUDE_INVOKE_PARAMS = {"body": json.dumps({"inputText": "hi"})}
+# The token counts each LangChain class reports for the stubbed Bedrock reply.
+LANGCHAIN_REPLY_TOKENS = {"ChatBedrock": (12, 7), "ChatBedrockConverse": (20, 9)}
+HELD_LIMIT_WARNING = "whose model is not known yet"
+ZERO_USAGE_WARNING = "The provider sent no usage for a streamed call although it was requested"
+
+
+def routed_call(operation, model_id, params=None, instance=None, sends=None):
+    """One raw boto3 call through the transport by ``model_id``, its stream read to the end."""
+    sends = sends or bedrock_sends(operation)
+    result = bt._make_api_call_wrapper(
+        sends, instance or make_instance(), (operation, {"modelId": model_id, **(params or {})}), {})
+    if operation in _STREAM_KEYS:
+        list(result[_STREAM_KEYS[operation]])
+    return sends
+
+
+def recorded_models(emissions):
+    return [entry.kwargs["model_id"] for entry in emissions.call_args_list]
+
+
+def signed_with(access_key):
+    """A runtime client whose lookups sign with ``access_key``."""
+    return SimpleNamespace(meta=make_instance().meta,
+                           _get_credentials=lambda: SimpleNamespace(access_key=access_key))
+
+
+def lookup_that_cannot_start(job):
+    raise RuntimeError("can't start new thread")
+
+
+def install_releasing_resolver(monkeypatch, control_plane, start_lookup):
+    from revenium_middleware.anthropic.inference_profiles import InferenceProfileResolver
+
+    monkeypatch.setattr(bt, "_profile_resolver", InferenceProfileResolver(
+        is_claude=bt.intercepts_model, client_factory=lambda runtime, region: control_plane,
+        start_lookup=start_lookup, on_lookup_finished=bt._release_held_records))
+
+
+@pytest.fixture()
+def lookups_on_demand(monkeypatch):
+    """A resolver whose background lookups wait in ``jobs`` until the test
+    answers them, and which releases the calls held for an ARN when its
+    lookup finishes, as the transport's own resolver does."""
+    control_plane = FakeControlPlane()
+    jobs = []
+    install_releasing_resolver(monkeypatch, control_plane, jobs.append)
+
+    def answer():
+        while jobs:
+            jobs.pop(0)()
+
+    return SimpleNamespace(control_plane=control_plane, jobs=jobs, answer=answer)
+
+
+@pytest.fixture()
+def lookups_that_cannot_start(monkeypatch):
+    install_releasing_resolver(monkeypatch, FakeControlPlane(), lookup_that_cannot_start)
+
+
+@pytest.fixture()
+def bedrock_langchain():
+    pytest.importorskip("langchain_aws")
+    from revenium_middleware._core.call_ownership import _published_in_context, reset_claimed_response_ids
+
+    bt.activate_bedrock_transport()
+    reset_claimed_response_ids()
+    publications = _published_in_context.set(())
+    yield
+    _published_in_context.reset(publications)
+    reset_claimed_response_ids()
+
+
+@pytest.fixture()
+def langchain_records(monkeypatch, bedrock_langchain):
+    from revenium_middleware._core.metering_pool import wait_until_idle
+
+    monkeypatch.setenv("REVENIUM_METERING_API_KEY", "hak_test_bedrock_langchain")
+    recording_client = MagicMock()
+
+    def recorded():
+        wait_until_idle(10.0)
+        return [entry.kwargs for entry in recording_client.ai.create_completion.call_args_list]
+
+    with patch("revenium_middleware._core.metering.client", recording_client):
+        yield recorded
+
+
+@pytest.fixture()
+def isolated_exit_drain(monkeypatch):
+    """The real exit drain, over a worker pool and buffer of the test's own."""
+    from revenium_middleware._core import metering, metering_buffer, metering_pool
+
+    monkeypatch.setattr(metering_buffer, "_buffer", None)
+    monkeypatch.setattr(metering_pool, "_pool", None)
+    metering.shutdown_event.clear()
+    yield metering
+    metering.shutdown_event.clear()
+    if metering_pool._pool is not None:
+        metering_pool._pool.stop(timeout=5)
+
+
+def _values_kept_by(root, depth=8):
+    """Every value ``root`` keeps through its fields, containers and partials, without entering other objects."""
+    kept, stack = {}, [(root, 0)]
+    while stack:
+        value, level = stack.pop()
+        if id(value) in kept or level > depth:
+            continue
+        kept[id(value)] = value
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            children = [getattr(value, field.name) for field in dataclasses.fields(value)]
+        elif isinstance(value, dict):
+            children = [*value.keys(), *value.values()]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            children = list(value)
+        elif isinstance(value, functools.partial):
+            children = [*value.args, *value.keywords.values()]
+        else:
+            children = []
+        stack.extend((child, level + 1) for child in children)
+    return list(kept.values())
+
+
+class TestNoRoutedArnCallIsLost:
+    """BACK-6227: a Bedrock call by an application inference profile or
+    Provisioned Throughput ARN is held while the SDK does not know its model,
+    recorded once the lookup names it, and recorded under the ARN at no cost
+    when the lookup cannot. It is never dropped and never recorded twice."""
+
+    @pytest.mark.parametrize("operation", PROFILE_OPERATIONS)
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_a_raw_call_before_the_lookup_answers_is_recorded_once_it_answers(
+            self, operation, arn, transport_on, emissions, lookups_on_demand):
+        routed_call(operation, arn).assert_called_once()
+        assert emissions.call_count == 0
+
+        lookups_on_demand.answer()
+
+        assert [(entry.kwargs["model_id"], entry.kwargs["transaction_id"]) for entry in emissions.call_args_list] == [
+            (CLAUDE_MODEL, _REQUEST_IDS[operation])]
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    @pytest.mark.parametrize("arn, model_class", ARN_RECORD_CELLS)
+    def test_a_langchain_call_before_the_lookup_answers_is_recorded_once_it_answers(
+            self, transport_on, langchain_records, lookups_on_demand, arn, model_class, run):
+        assert run(routed_langchain_model(model_class, arn, answering_runtime_client())) == "hi"
+        assert langchain_records() == []
+
+        lookups_on_demand.answer()
+
+        sent = langchain_records()
+        assert [(record["model"], record["provider"], record["model_source"]) for record in sent] == [
+            (CLAUDE_MODEL, "Bedrock", "ANTHROPIC")]
+        assert sent[0]["organization_name"] == "org-callback"
+
+    @pytest.mark.parametrize("operation", ["InvokeModel", "Converse"])
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_a_denied_claude_raw_call_is_recorded_under_the_address(
+            self, operation, arn, transport_on, emissions, profiles, caplog):
+        caplog.set_level(logging.WARNING, logger="revenium_middleware")
+        profiles.errors[arn] = ["AccessDeniedException"]
+
+        routed_call(operation, arn, capture_params(operation)).assert_called_once()
+        routed_call(operation, arn, capture_params(operation)).assert_called_once()
+
+        assert recorded_models(emissions) == [arn, arn]
+        warnings = [r.getMessage() for r in caplog.records
+                    if r.levelno == logging.WARNING and "Revenium cannot tell which model" in r.getMessage()]
+        assert len(warnings) == 1
+        assert ROUTED_ARN_PERMISSIONS[arn] in warnings[0]
+        assert "recorded under the ARN at no cost" in warnings[0]
+
+    def test_a_denied_raw_call_that_is_not_claude_shaped_stays_unrecorded(
+            self, transport_on, emissions, profiles, caplog):
+        """A denied lookup cannot tell Claude from another model, so only a
+        request in Anthropic's shape is recorded under the ARN. A file object
+        body is never read (the call has consumed it), so it counts as not
+        showing that shape even when it would."""
+        caplog.set_level(logging.WARNING, logger="revenium_middleware")
+        profiles.errors[PROFILE_ARN] = ["AccessDeniedException"]
+
+        routed_call("InvokeModel", PROFILE_ARN, NOT_CLAUDE_INVOKE_PARAMS).assert_called_once()
+        routed_call("InvokeModel", PROFILE_ARN, {"body": io.BytesIO(json.dumps(INVOKE_BODY).encode())})
+        assert emissions.call_count == 0
+
+        routed_call("InvokeModel", PROFILE_ARN, capture_params("InvokeModel"))
+
+        assert recorded_models(emissions) == [PROFILE_ARN]
+        assert len(profile_warnings(caplog)) == 1
+
+    @pytest.mark.parametrize("arn, model_class", ARN_RECORD_CELLS)
+    def test_a_denied_langchain_call_is_recorded_under_the_address(
+            self, transport_on, langchain_records, lookups_on_demand, arn, model_class):
+        lookups_on_demand.control_plane.errors[arn] = ["AccessDeniedException"]
+        runtime = answering_runtime_client()
+        assert bt._profile_resolver.claude_model_id(runtime, arn) is None
+
+        assert routed_langchain_model(model_class, arn, runtime).invoke("hi").text == "hi"
+
+        sent = langchain_records()
+        assert [(record["model"], record["model_source"]) for record in sent] == [(arn, "AWS")]
+        assert (sent[0]["input_token_count"], sent[0]["output_token_count"]) == LANGCHAIN_REPLY_TOKENS[model_class]
+
+    def test_a_call_in_a_lookup_back_off_is_recorded_under_the_address(
+            self, transport_on, emissions, lookups_on_demand, frozen_clock):
+        lookups_on_demand.control_plane.errors[PROFILE_ARN] = ["ThrottlingException"]
+        routed_call("Converse", PROFILE_ARN)
+        lookups_on_demand.answer()
+        assert recorded_models(emissions) == [PROFILE_ARN]
+
+        routed_call("Converse", PROFILE_ARN)
+        routed_call("InvokeModel", PROFILE_ARN, NOT_CLAUDE_INVOKE_PARAMS)
+        assert recorded_models(emissions) == [PROFILE_ARN, PROFILE_ARN]
+
+        frozen_clock[0] += 301
+        routed_call("Converse", PROFILE_ARN)
+        assert recorded_models(emissions) == [PROFILE_ARN, PROFILE_ARN]
+        lookups_on_demand.answer()
+
+        assert recorded_models(emissions) == [PROFILE_ARN, PROFILE_ARN, CLAUDE_MODEL]
+        assert lookups_on_demand.control_plane.lookups == [PROFILE_ARN, PROFILE_ARN]
+
+    @pytest.mark.parametrize("arn, model_class", ARN_RECORD_CELLS)
+    def test_a_langchain_call_by_a_non_claude_address_keeps_its_token_counts(
+            self, transport_on, emissions, langchain_records, lookups_on_demand, arn, model_class):
+        lookups_on_demand.control_plane.routes[PROFILE_ARN] = NOVA_MODEL
+        lookups_on_demand.control_plane.provisioned[PROVISIONED_ARN] = NOVA_MODEL
+
+        assert routed_langchain_model(model_class, arn, answering_runtime_client()).invoke("hi").text == "hi"
+        routed_call("Converse", arn)
+        assert langchain_records() == []
+        lookups_on_demand.answer()
+
+        sent = langchain_records()
+        assert [(record["model"], record["input_token_count"], record["output_token_count"]) for record in sent] == [
+            (arn, *LANGCHAIN_REPLY_TOKENS[model_class])]
+        assert emissions.call_count == 0
+
+    @pytest.mark.parametrize("operation", PROFILE_OPERATIONS)
+    def test_a_call_is_recorded_once_when_the_lookup_lands_during_it(
+            self, operation, transport_on, emissions, lookups_on_demand):
+        def answered_during_the_call(*args, **kwargs):
+            lookups_on_demand.answer()
+            return _RESPONSES[operation]()
+
+        routed_call(operation, PROFILE_ARN, sends=MagicMock(side_effect=answered_during_the_call))
+
+        assert recorded_models(emissions) == [CLAUDE_MODEL]
+
+    def test_a_route_that_changes_between_two_reads_still_gives_one_record(
+            self, transport_on, emissions, lookups_on_demand, monkeypatch):
+        from revenium_middleware.anthropic.inference_profiles import CachedRoute, RouteState
+
+        answered = CachedRoute(RouteState.CLAUDE, CLAUDE_MODEL)
+        answers = iter([CachedRoute(RouteState.PENDING), answered])
+        monkeypatch.setattr(bt._profile_resolver, "cached_route", lambda arn: next(answers, answered))
+        monkeypatch.setattr(bt._profile_resolver, "lookup_in_flight", lambda arn: False)
+
+        routed_call("Converse", PROFILE_ARN)
+
+        assert recorded_models(emissions) == [CLAUDE_MODEL]
+
+    def test_a_call_is_held_while_another_identity_lookup_is_in_flight(
+            self, transport_on, emissions, lookups_on_demand):
+        from revenium_middleware.anthropic.inference_profiles import RouteState
+
+        lookups_on_demand.control_plane.errors[PROFILE_ARN] = ["AccessDeniedException"]
+        assert bt._profile_resolver.claude_model_id(signed_with("AKIADENIED"), PROFILE_ARN) is None
+        assert bt.cached_route(PROFILE_ARN).state is RouteState.FAILED
+
+        routed_call("Converse", PROFILE_ARN, instance=signed_with("AKIAALLOWED"))
+        assert emissions.call_count == 0
+        lookups_on_demand.answer()
+
+        assert recorded_models(emissions) == [CLAUDE_MODEL]
+
+    def test_a_lookup_that_could_not_start_keeps_its_records_held(
+            self, transport_on, emissions, lookups_that_cannot_start, monkeypatch):
+        from revenium_middleware._core.metering import flush_metering
+        from revenium_middleware.anthropic import held_records
+
+        now = [5000.0]
+        monkeypatch.setattr(held_records, "time", SimpleNamespace(monotonic=lambda: now[0]))
+        routed_call("Converse", PROFILE_ARN)
+        bt._release_held_records(PROFILE_ARN)
+        assert emissions.call_count == 0
+
+        now[0] += held_records._LONGEST_HOLD_SECONDS + 1
+        routed_call("Converse", PROFILE_ARN)
+        assert recorded_models(emissions) == [PROFILE_ARN]
+
+        flush_metering(0)
+
+        assert recorded_models(emissions) == [PROFILE_ARN, PROFILE_ARN]
+
+    def test_a_callback_the_transport_cannot_see_is_still_recorded_once(
+            self, transport_on, langchain_records, lookups_on_demand, monkeypatch):
+        monkeypatch.setattr(bt, "has_open_callback", lambda provider: False)
+
+        assert routed_langchain_model("ChatBedrock", PROFILE_ARN, answering_runtime_client()).invoke("hi").text == "hi"
+        assert langchain_records() == []
+        lookups_on_demand.answer()
+
+        assert [(record["transaction_id"], record["model"]) for record in langchain_records()] == [
+            (ROUTED_REQUEST_ID, CLAUDE_MODEL)]
+
+    @pytest.mark.parametrize("capture, calls, sent_at_once", [
+        pytest.param(False, 5, 2, id="capture-off"),
+        pytest.param(True, 4, 2, id="capture-on"),
+    ])
+    def test_held_records_beyond_the_limit_are_sent_under_the_address(
+            self, capture, calls, sent_at_once, transport_on, emissions, lookups_on_demand, monkeypatch, caplog):
+        from revenium_middleware.anthropic import held_records
+
+        caplog.set_level(logging.WARNING, logger="revenium_middleware")
+        monkeypatch.setattr(held_records, "_HELD_RECORD_LIMIT", 3)
+        monkeypatch.setattr(held_records, "_HELD_RECORD_LIMIT_WITH_CAPTURE", 2)
+        if capture:
+            monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
+
+        for _ in range(calls):
+            routed_call("Converse", PROFILE_ARN)
+
+        assert recorded_models(emissions) == [PROFILE_ARN] * sent_at_once
+        assert len([r for r in caplog.records if HELD_LIMIT_WARNING in r.getMessage()]) == 1
+        lookups_on_demand.answer()
+
+        assert recorded_models(emissions) == [PROFILE_ARN] * sent_at_once + [CLAUDE_MODEL] * (calls - sent_at_once)
+
+    def test_a_held_langchain_record_keeps_no_response_or_raw_messages(
+            self, transport_on, langchain_records, lookups_on_demand, monkeypatch):
+        from langchain_core.messages import BaseMessage
+        from revenium_middleware.openai.langchain.unified_handler import UnifiedReveniumCallbackHandler
+
+        seen = {}
+        on_start, on_end = UnifiedReveniumCallbackHandler.on_chat_model_start, UnifiedReveniumCallbackHandler.on_llm_end
+
+        def watched_start(handler, serialized, messages, **kwargs):
+            seen.update(serialized=serialized, messages=messages)
+            return on_start(handler, serialized, messages, **kwargs)
+
+        def watched_end(handler, response, **kwargs):
+            seen["response"] = response
+            return on_end(handler, response, **kwargs)
+
+        monkeypatch.setattr(UnifiedReveniumCallbackHandler, "on_chat_model_start", watched_start)
+        monkeypatch.setattr(UnifiedReveniumCallbackHandler, "on_llm_end", watched_end)
+
+        routed_langchain_model("ChatBedrock", PROFILE_ARN, answering_runtime_client()).invoke("hi")
+
+        held = bt.held_records()._held
+        assert len(held) == 1
+        kept = _values_kept_by(held[0])
+        forbidden = (seen["response"], seen["serialized"], seen["messages"], *seen["messages"])
+        assert not [value for value in kept if any(value is each for each in forbidden)]
+        assert not [value for value in kept if isinstance(value, BaseMessage)]
+
+    def test_held_records_are_submitted_by_the_real_exit_drain(
+            self, transport_on, isolated_exit_drain, lookups_that_cannot_start):
+        with patch("revenium_middleware._core.submit_ai_event") as submitted:
+            routed_call("Converse", PROFILE_ARN)
+            isolated_exit_drain._drain_within(2.0, time.monotonic() + 2.0)
+
+            assert [entry.args[1]["model"] for entry in submitted.call_args_list] == [PROFILE_ARN]
+
+    def test_a_held_langchain_record_is_sent_by_the_real_exit_drain(
+            self, transport_on, isolated_exit_drain, lookups_that_cannot_start, langchain_records):
+        routed_langchain_model("ChatBedrock", PROFILE_ARN, answering_runtime_client()).invoke("hi")
+
+        isolated_exit_drain._drain_within(2.0, time.monotonic() + 2.0)
+
+        assert [record["model"] for record in langchain_records()] == [PROFILE_ARN]
+
+    def test_an_unrelated_queued_record_is_still_delivered_when_a_lookup_is_in_flight_at_exit(
+            self, transport_on, isolated_exit_drain, lookups_on_demand, monkeypatch):
+        budget = 1.0
+        delivered = []
+
+        async def unrelated_record():
+            delivered.append("unrelated")
+
+        waits = []
+        held = bt.held_records()
+        release_all = held.release_all
+        monkeypatch.setattr(held, "release_all", lambda wait: waits.append(wait) or release_all(wait))
+
+        with patch("revenium_middleware._core.submit_ai_event") as submitted:
+            routed_call("Converse", PROFILE_ARN)
+            isolated_exit_drain.run_async_in_thread(unrelated_record())
+            started = time.monotonic()
+            isolated_exit_drain._drain_within(budget, started + budget)
+            elapsed = time.monotonic() - started
+
+            assert [entry.args[1]["model"] for entry in submitted.call_args_list] == [PROFILE_ARN]
+        assert delivered == ["unrelated"]
+        assert len(waits) == 1 and 0 < waits[0] <= min(2.0, budget / 2)
+        assert elapsed < budget
+
+    def test_release_all_waits_for_records_another_thread_is_still_handing_off(self):
+        from revenium_middleware.anthropic.held_records import HeldRecords
+        from revenium_middleware.anthropic.inference_profiles import CachedRoute, RouteState
+
+        lookup_running = threading.Event()
+        lookup_running.set()
+        sent = []
+
+        def slow_send(model_id):
+            # Another release mid-send wakes release_all while this record is still being handed off.
+            threading.Thread(target=held.release, args=(OTHER_PROFILE_ARN,)).start()
+            time.sleep(0.3)
+            sent.append(model_id)
+            return True
+
+        held = HeldRecords(route_of=lambda arn: CachedRoute(RouteState.CLAUDE, CLAUDE_MODEL),
+                           in_flight=lambda arn: lookup_running.is_set())
+        held.hold(PROFILE_ARN, SimpleNamespace(sends_when_not_claude=False, sends_when_unresolved=True,
+                                               send=slow_send))
+
+        def lookup_finishes():
+            lookup_running.clear()
+            held.release(PROFILE_ARN)
+
+        finishing = threading.Timer(0.05, lookup_finishes)
+        finishing.start()
+        held.release_all(2.0)
+        sent_when_release_all_returned = list(sent)
+        finishing.join(5)
+
+        assert sent_when_release_all_returned == [CLAUDE_MODEL]
+
+    def test_a_hold_nested_inside_a_release_on_the_same_thread_is_kept_and_removes_nothing(self, monkeypatch):
+        """The garbage collector can record an abandoned stream on a thread already inside the lock."""
+        from revenium_middleware.anthropic import held_records
+        from revenium_middleware.anthropic.inference_profiles import CachedRoute, RouteState
+
+        now = [100.0]
+        monkeypatch.setattr(held_records, "time", SimpleNamespace(monotonic=lambda: now[0]))
+        routes = {PROFILE_ARN: CachedRoute(RouteState.PENDING), OTHER_PROFILE_ARN: CachedRoute(RouteState.PENDING)}
+        sent = []
+
+        def record(name):
+            return SimpleNamespace(sends_when_not_claude=False, sends_when_unresolved=True,
+                                   send=lambda model_id: sent.append((name, model_id)) or True)
+
+        nested = []
+
+        def in_flight(arn):
+            if nested == ["armed"]:
+                nested.append("held")
+                held.hold(OTHER_PROFILE_ARN, record("nested"))
+            return False
+
+        held = held_records.HeldRecords(route_of=routes.__getitem__, in_flight=in_flight)
+        held.hold(PROFILE_ARN, record("first"))
+        held.hold(OTHER_PROFILE_ARN, record("aged"))
+        now[0] += held_records._LONGEST_HOLD_SECONDS + 1
+        routes[PROFILE_ARN] = CachedRoute(RouteState.CLAUDE, CLAUDE_MODEL)
+        nested.append("armed")
+
+        held.release(PROFILE_ARN)
+
+        assert sorted(sent) == [("aged", OTHER_PROFILE_ARN), ("first", CLAUDE_MODEL)]
+        assert [(h.arn, h.record.send is not None) for h in held._held] == [(OTHER_PROFILE_ARN, True)]
+
+    @pytest.mark.parametrize("owner", ["raw", "langchain"])
+    def test_holding_a_record_arms_the_child_process_exit_flush(
+            self, owner, transport_on, emissions, lookups_on_demand, request, monkeypatch):
+        from revenium_middleware._core import metering
+
+        armed = []
+        monkeypatch.setattr(metering, "arm_child_exit_flush", lambda: armed.append(True))
+        if owner == "raw":
+            routed_call("Converse", PROFILE_ARN)
+        else:
+            request.getfixturevalue("langchain_records")
+            routed_langchain_model("ChatBedrock", PROFILE_ARN, answering_runtime_client()).invoke("hi")
+
+        assert len(bt.held_records()._held) == 1
+        assert armed
+
+    def test_flush_metering_waits_for_a_lookup_in_flight(self, transport_on, emissions, lookups_on_demand):
+        from revenium_middleware._core.metering import flush_metering
+
+        routed_call("Converse", PROFILE_ARN)
+        answering = threading.Timer(0.2, lookups_on_demand.answer)
+        answering.start()
+        try:
+            flush_metering(2)
+        finally:
+            answering.join(5)
+
+        assert recorded_models(emissions) == [CLAUDE_MODEL]
+
+    def test_a_forked_child_does_not_send_the_parents_held_records(self, transport_on, emissions, lookups_on_demand):
+        routed_call("Converse", PROFILE_ARN)
+        bt._forget_profile_lookups_in_flight()
+        routed_call("Converse", PROFILE_ARN)
+        assert len(lookups_on_demand.jobs) == 2
+
+        lookups_on_demand.answer()
+
+        assert recorded_models(emissions) == [CLAUDE_MODEL]
+
+    def test_forget_does_not_take_the_held_records_lock(self):
+        held = bt.held_records()
+        taken, done = threading.Event(), threading.Event()
+
+        def hold_the_lock():
+            with held._lock:
+                taken.set()
+                done.wait(5)
+
+        holder = threading.Thread(target=hold_the_lock)
+        holder.start()
+        assert taken.wait(5)
+        forgetting = threading.Thread(target=held.forget)
+        forgetting.start()
+        forgetting.join(2)
+        try:
+            assert not forgetting.is_alive()
+        finally:
+            done.set()
+            holder.join(5)
+            forgetting.join(5)
+
+    def test_a_held_langchain_record_keeps_its_stop_reason_and_reply(
+            self, transport_on, langchain_records, lookups_on_demand, monkeypatch):
+        monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
+
+        routed_langchain_model("ChatBedrock", PROFILE_ARN, answering_runtime_client()).invoke("hi")
+        lookups_on_demand.answer()
+
+        sent = langchain_records()
+        assert [(record["model"], record["stop_reason"], record["output_response"]) for record in sent] == [
+            (CLAUDE_MODEL, "END", "hi")]
+
+    def test_a_held_langchain_record_keeps_the_zero_usage_warning(
+            self, transport_on, langchain_records, lookups_on_demand, caplog):
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.outputs import ChatGeneration, LLMResult
+        from revenium_middleware.openai.langchain.unified_handler import UnifiedReveniumCallbackHandler
+
+        caplog.set_level(logging.WARNING)
+        assert bt._profile_resolver.claude_model_id(make_instance(), PROFILE_ARN, wait=False) is None
+        handler = UnifiedReveniumCallbackHandler(usage_metadata=CALLBACK_METADATA)
+        run_id = uuid.uuid4()
+        handler.on_chat_model_start(
+            {"id": ["langchain_aws", "chat_models", "ChatBedrock"], "kwargs": {"model_id": PROFILE_ARN}},
+            [[HumanMessage("hi")]], run_id=run_id, invocation_params={"model_id": PROFILE_ARN, "stream": True},
+            metadata={"ls_provider": "amazon_bedrock", "ls_model_name": PROFILE_ARN})
+        handler._active_runs[run_id]["published_metadata"].usage_requested = True
+        reply = AIMessage("hi", response_metadata={"model_name": PROFILE_ARN})
+        handler.on_llm_end(LLMResult(generations=[[ChatGeneration(message=reply)]]), run_id=run_id)
+        assert langchain_records() == []
+
+        lookups_on_demand.answer()
+
+        sent = langchain_records()
+        assert [(record["model"], record["input_token_count"], record["output_token_count"]) for record in sent] == [
+            (CLAUDE_MODEL, 0, 0)]
+        assert len([r for r in caplog.records if ZERO_USAGE_WARNING in r.getMessage()]) == 1
+
+    @pytest.mark.parametrize("owner", ["raw", "langchain"])
+    def test_a_failed_held_send_logs_a_warning(
+            self, owner, transport_on, emissions, lookups_on_demand, request, monkeypatch, caplog):
+        caplog.set_level(logging.WARNING)
+        if owner == "raw":
+            emissions.side_effect = RuntimeError("metering is down")
+            routed_call("Converse", PROFILE_ARN)
+        else:
+            request.getfixturevalue("langchain_records")
+            monkeypatch.setattr("revenium_middleware.openai.middleware.create_metering_call", lambda *a, **k: None)
+            routed_langchain_model("ChatBedrock", PROFILE_ARN, answering_runtime_client()).invoke("hi")
+
+        lookups_on_demand.answer()
+
+        warnings = [r for r in caplog.records
+                    if r.levelno == logging.WARNING and "could not send a held Bedrock call record" in r.getMessage()]
+        assert len(warnings) == 1
+
+    def test_a_held_record_keeps_the_calls_response_time(self, transport_on, emissions, lookups_on_demand):
+        import freezegun
+
+        ended = datetime.datetime(2026, 11, 22, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        with freezegun.freeze_time(ended) as clock:
+            routed_call("Converse", PROFILE_ARN)
+            clock.tick(4)
+            lookups_on_demand.answer()
+
+        assert [entry.kwargs.get("response_time_dt") for entry in emissions.call_args_list] == [ended]
+
+    @pytest.mark.parametrize("operation", PROFILE_OPERATIONS)
+    def test_a_call_never_waits_for_the_lookup(self, operation, transport_on, emissions, unanswered_profiles):
+        routed_call(operation, PROFILE_ARN).assert_called_once()
+
+        assert not unanswered_profiles.hold.is_set()
+        assert emissions.call_count == 0
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_call_by_a_us_profile_before_the_lookup_answers_is_recorded_with_its_geography(
+            self, transport_on, langchain_records, lookups_on_demand, run):
+        lookups_on_demand.control_plane.regions[PROFILE_ARN] = US_REGIONS
+
+        assert run(routed_langchain_model("ChatBedrockConverse", PROFILE_ARN, answering_runtime_client())) == "hi"
+        assert langchain_records() == []
+
+        lookups_on_demand.answer()
+
+        sent = langchain_records()
+        assert [(record["model"], record["provider"], record["model_source"]) for record in sent] == [
+            ("us." + CLAUDE_MODEL, "Bedrock", "ANTHROPIC")]
+        assert sent[0]["organization_name"] == "org-callback"
+        assert sent[0]["input_token_count"] > 0
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_call_by_a_profile_whose_lookup_is_denied_is_recorded_under_its_base_model(
+            self, transport_on, langchain_records, lookups_on_demand, run):
+        lookups_on_demand.control_plane.errors[PROFILE_ARN] = ["AccessDeniedException"]
+
+        assert run(routed_langchain_model("ChatBedrockConverse", PROFILE_ARN, answering_runtime_client())) == "hi"
+        lookups_on_demand.answer()
+
+        assert [record["model"] for record in langchain_records()] == [CLAUDE_MODEL]
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_call_by_a_profile_still_looked_up_at_flush_is_recorded_under_its_base_model(
+            self, transport_on, langchain_records, lookups_on_demand, run):
+        from revenium_middleware._core.metering import flush_metering
+
+        assert run(routed_langchain_model("ChatBedrockConverse", PROFILE_ARN, answering_runtime_client())) == "hi"
+        flush_metering(0)
+
+        assert [record["model"] for record in langchain_records()] == [CLAUDE_MODEL]
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_call_by_a_profile_held_too_long_is_recorded_under_its_base_model(
+            self, transport_on, langchain_records, lookups_on_demand, monkeypatch, run):
+        from revenium_middleware.anthropic import held_records
+
+        now = [5000.0]
+        monkeypatch.setattr(held_records, "time", SimpleNamespace(monotonic=lambda: now[0]))
+        model = routed_langchain_model("ChatBedrockConverse", PROFILE_ARN, answering_runtime_client())
+        assert run(model) == "hi"
+
+        now[0] += held_records._LONGEST_HOLD_SECONDS + 1
+        assert run(model) == "hi"
+        assert langchain_records()[0]["model"] == CLAUDE_MODEL
+        lookups_on_demand.answer()
+
+        assert [record["model"] for record in langchain_records()] == [CLAUDE_MODEL, CLAUDE_MODEL]
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_call_by_a_profile_that_runs_another_model_is_recorded_under_that_base_model(
+            self, transport_on, langchain_records, lookups_on_demand, run):
+        lookups_on_demand.control_plane.routes[PROFILE_ARN] = NOVA_MODEL
+        its_own_control_plane = FakeControlPlane()
+        its_own_control_plane.routes[PROFILE_ARN] = NOVA_MODEL
+        model = routed_langchain_model(
+            "ChatBedrockConverse", PROFILE_ARN, answering_runtime_client(), its_own_control_plane)
+
+        assert run(model) == "hi"
+        lookups_on_demand.answer()
+
+        assert [record["model"] for record in langchain_records()] == [NOVA_MODEL]
+
+    @pytest.mark.parametrize("run", LANGCHAIN_RUNS)
+    def test_a_converse_profile_result_still_names_its_profile_when_the_run_ends(
+            self, transport_on, langchain_records, lookups_on_demand, monkeypatch, run):
+        from revenium_middleware.openai.langchain.unified_handler import UnifiedReveniumCallbackHandler
+
+        ended = []
+        handle_end = UnifiedReveniumCallbackHandler._handle_llm_end
+
+        def watched_end(handler, response, *args, **kwargs):
+            ended.append(response)
+            return handle_end(handler, response, *args, **kwargs)
+
+        monkeypatch.setattr(UnifiedReveniumCallbackHandler, "_handle_llm_end", watched_end)
+
+        assert run(routed_langchain_model("ChatBedrockConverse", PROFILE_ARN, answering_runtime_client())) == "hi"
+
+        assert [generation.message.response_metadata.get("inference_profile_id")
+                for response in ended for group in response.generations for generation in group] == [PROFILE_ARN]
+
+
+TRANSPORT_OFF_WARNING = "because the Bedrock transport is off"
+TRANSPORT_OFF_CELLS = [
+    pytest.param(True, id="transport-patched-flag-unset"),
+    pytest.param(False, id="transport-not-patched"),
+]
+_ROUTED_ARN_CALL_WITH_THE_TRANSPORT_UNPATCHED = """
+import logging, sys
+logging.basicConfig(level=logging.WARNING, stream=sys.stdout)
+from revenium_middleware.openai.langchain._model_call import bedrock_transport_held_arn
+arn = sys.argv[1]
+held = bedrock_transport_held_arn({}, {"model_id": arn}, {"ls_provider": "amazon_bedrock"}, arn, None)
+print("held", held)
+print("anthropic imported", "revenium_middleware.anthropic" in sys.modules)
+"""
+
+
+class TestRoutedArnCallsWithTheTransportOff:
+    """With the Bedrock transport off, the default, a LangChain call by a
+    routed ARN is still recorded under the ARN at zero cost, and one warning
+    per process says how to record it under its Claude model."""
+
+    @pytest.fixture(autouse=True)
+    def _first_warning_of_the_process(self, monkeypatch):
+        from revenium_middleware.openai.langchain import _model_call
+
+        monkeypatch.delenv("REVENIUM_BEDROCK_TRANSPORT", raising=False)
+        monkeypatch.setattr(_model_call, "_transport_off_warned", threading.Event(), raising=False)
+
+    @staticmethod
+    def _transport_off_warnings(caplog):
+        return [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING and TRANSPORT_OFF_WARNING in r.getMessage()]
+
+    @pytest.mark.parametrize("patched", TRANSPORT_OFF_CELLS)
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_a_chat_bedrock_call_by_a_routed_arn_with_the_transport_off_warns_once_how_to_record_it(
+            self, langchain_records, monkeypatch, caplog, arn, patched):
+        from revenium_middleware.openai.langchain import _model_call
+
+        caplog.set_level(logging.WARNING)
+        if not patched:
+            is_patched = _model_call.is_patched
+            monkeypatch.setattr(_model_call, "is_patched",
+                                lambda key: key != _model_call._BEDROCK_TRANSPORT_WRAP and is_patched(key))
+        model = routed_langchain_model("ChatBedrock", arn, answering_runtime_client())
+
+        assert model.invoke("hi").text == "hi"
+        assert model.invoke("hi").text == "hi"
+
+        assert [record["model"] for record in langchain_records()] == [arn, arn]
+        warnings = self._transport_off_warnings(caplog)
+        assert len(warnings) == 1
+        assert "REVENIUM_BEDROCK_TRANSPORT=1" in warnings[0]
+        assert "import revenium_middleware.anthropic" in warnings[0]
+        assert arn not in warnings[0]
+
+    def test_a_chat_bedrock_call_by_a_model_id_with_the_transport_off_does_not_warn(
+            self, langchain_records, caplog):
+        caplog.set_level(logging.WARNING)
+
+        assert routed_langchain_model("ChatBedrock", CLAUDE_MODEL, answering_runtime_client()).invoke("hi").text == "hi"
+
+        assert [record["model"] for record in langchain_records()] == [CLAUDE_MODEL]
+        assert self._transport_off_warnings(caplog) == []
+
+    def test_a_converse_call_by_a_profile_with_the_transport_off_keeps_its_base_model_and_does_not_warn(
+            self, langchain_records, caplog):
+        caplog.set_level(logging.WARNING)
+
+        assert routed_langchain_model(
+            "ChatBedrockConverse", PROFILE_ARN, answering_runtime_client()).invoke("hi").text == "hi"
+
+        assert [record["model"] for record in langchain_records()] == [CLAUDE_MODEL]
+        assert self._transport_off_warnings(caplog) == []
+
+    @pytest.mark.parametrize("arn", ROUTED_ARNS)
+    def test_the_transport_off_warning_does_not_load_the_anthropic_integration(self, arn):
+        environment = {key: value for key, value in os.environ.items() if key != "REVENIUM_BEDROCK_TRANSPORT"}
+
+        finished = subprocess.run(
+            [sys.executable, "-c", _ROUTED_ARN_CALL_WITH_THE_TRANSPORT_UNPATCHED, arn],
+            capture_output=True, text=True, env=environment, timeout=120)
+
+        assert finished.returncode == 0, finished.stderr
+        assert "held None" in finished.stdout
+        assert "anthropic imported False" in finished.stdout
+        assert finished.stdout.count(TRANSPORT_OFF_WARNING) == 1

@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from revenium_middleware._core.cache_tokens import _get, extract_cache_creation_ttl_counts, get_usage_field
 from revenium_middleware._core.context import _MAX_IDEMPOTENCY_KEY_LENGTH
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
+from revenium_middleware._core.perplexity_cost import REPORTED_COST_FIELD_NAMES
 
 logger = logging.getLogger("revenium_middleware")
 
@@ -107,6 +109,27 @@ def iteration_totals_shape(prompt_tokens: int, completion_tokens: int, usage_or_
     return TOTALS_UNRECOGNISED
 
 
+def passes_billed_apart(prompt_tokens: int, completion_tokens: int,
+                        usage_or_iterations: Any) -> Tuple[Optional[List[Any]], IterationUsage]:
+    """The passes to send as records of their own, and the tokens to take out of the reported totals.
+
+    ``prompt_tokens`` is the gross prompt: input plus both cache buckets. No
+    passes come back when there is no billed entry, or when the totals match
+    neither shape ``iteration_totals_shape`` knows, so a pass is never billed
+    twice.
+    """
+    iterations = _iterations(usage_or_iterations)
+    if not billed_iterations(iterations):
+        return None, IterationUsage()
+    shape = iteration_totals_shape(prompt_tokens, completion_tokens, iterations)
+    if shape == TOTALS_UNRECOGNISED:
+        logger.debug("Usage totals match none of the %d iterations' sums; sending one record", len(iterations))
+        return None, IterationUsage()
+    if shape == TOTALS_ARE_EXECUTOR_ONLY:
+        return iterations, IterationUsage()
+    return iterations, billed_iteration_usage(iterations)
+
+
 def executor_cache_creation_ttl_counts(usage_or_iterations: Any) -> Dict[str, int]:
     """The 5m/1h cache-write split of the executor's passes, or {} when no pass reports one.
 
@@ -144,6 +167,8 @@ def iteration_record(main_args: Dict[str, Any], index: int, entry: Any,
     output_tokens = get_usage_field(entry, "output_tokens")
     record = {key: value for key, value in main_args.items() if key not in _CACHE_TTL_KEYS}
     record.update(_PROMPT_CAPTURE_CLEARED)
+    # A cost the provider reported is the whole call's, so the main record alone carries it.
+    record.update({key: None for key in REPORTED_COST_FIELD_NAMES if key in record})
     record.update({
         "transaction_id": iteration_id(main_args["transaction_id"], index),
         "parent_transaction_id": main_args["transaction_id"],
@@ -180,5 +205,7 @@ def submit_iteration_records(submit: Callable[..., Any], main_args: Optional[Dic
         key = iteration_idempotency_key(main_idempotency_key, index) if main_idempotency_key else transaction_id
         try:
             submit("completion", iteration_record(main_args, index, entry, request_kwargs), idempotency_key=key)
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             logger.warning("Metering call for %s failed: %s", transaction_id, e)

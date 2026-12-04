@@ -152,6 +152,8 @@ class Config:
     # than the caller's organization header. Off by default.
     ENV_REVENIUM_LITELLM_PIN_ORGANIZATION_TO_KEY_TEAM: str = "REVENIUM_LITELLM_PIN_ORGANIZATION_TO_KEY_TEAM"
 
+    ENV_REVENIUM_OPENAI_OMIT_STREAM_OPTIONS: str = "REVENIUM_OPENAI_OMIT_STREAM_OPTIONS"
+
     # Process shutdown -- see _core/metering.py and _core/shutdown_signals.py.
     ENV_REVENIUM_SHUTDOWN_TIMEOUT_SECONDS: str = "REVENIUM_SHUTDOWN_TIMEOUT_SECONDS"
     ENV_REVENIUM_INSTALL_SIGNAL_HANDLERS: str = "REVENIUM_INSTALL_SIGNAL_HANDLERS"
@@ -282,6 +284,15 @@ def organization_pin_setting_unrecognised() -> bool:
     return value not in _FLAG_FALSE_VALUES
 
 
+def is_openai_stream_options_omitted() -> bool:
+    """Whether the OpenAI integration leaves ``stream_options`` off every streamed request it would add it to.
+
+    Off by default. For an OpenAI-compatible server that refuses the field. Read per call, like
+    ``is_shared_call_id_enabled``.
+    """
+    return env_flag_enabled(Config.ENV_REVENIUM_OPENAI_OMIT_STREAM_OPTIONS)
+
+
 def is_selective_metering_enabled() -> bool:
     """
     Check if selective metering is enabled.
@@ -367,6 +378,12 @@ def get_profitstream_base_url(
     return revenium_address_from_usage_address(
         metering_base_url or os.getenv(Config.ENV_REVENIUM_BASE_URL)
     )
+
+
+def outcome_address_is_configured() -> bool:
+    """Whether ``REVENIUM_PROFITSTREAM_BASE_URL`` names an outcome address of its own."""
+    configured = os.getenv(Config.ENV_REVENIUM_PROFITSTREAM_BASE_URL)
+    return bool(configured and configured.strip())
 
 
 def _env_key(name: str) -> str:

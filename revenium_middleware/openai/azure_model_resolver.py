@@ -2,18 +2,18 @@
 Azure OpenAI model name resolution.
 
 This module maps Azure deployment names to LiteLLM-compatible model names
-for accurate pricing. Uses heuristic pattern matching with optional API fallback.
+for accurate pricing. Uses heuristic pattern matching.
 
-The resolution is fire-and-forget - failures cannot break primary AI calls.
+Failures cannot break primary AI calls.
 """
 
 import logging
 import threading
 import time
+from collections import OrderedDict
 from typing import Optional, Dict, Any
 import re
 
-from .config import Config
 from .exceptions import ModelResolutionError, handle_exception_safely
 
 logger = logging.getLogger("revenium_middleware.extension")
@@ -21,6 +21,9 @@ logger = logging.getLogger("revenium_middleware.extension")
 # Global model name cache - deployment_name -> litellm_model_name
 _azure_model_cache: Dict[str, str] = {}
 _cache_lock = threading.Lock()
+
+_MAX_WARNED_DEPLOYMENT_NAMES = 1024
+_warned_deployment_names: "OrderedDict[str, None]" = OrderedDict()
 
 # Real OpenAI model ids only: a custom deployment name must reach the family
 # heuristics so it is recorded under a priced id.
@@ -44,20 +47,14 @@ def _is_openai_model_id(name: str) -> bool:
     return name in _OPENAI_MODEL_IDS or _SNAPSHOT_DATE.sub('', name) in _OPENAI_MODEL_IDS
 
 
-def resolve_azure_model_name(deployment_name: str, base_url: Optional[str] = None, 
-                           headers: Optional[Dict[str, str]] = None, 
-                           use_api_fallback: bool = True) -> str:
+def resolve_azure_model_name(deployment_name: str) -> str:
     """
     Resolve Azure deployment name to LiteLLM-compatible model name.
     
-    This function is fire-and-forget - it will never raise exceptions that
-    could break the primary AI call.
+    Never raises; on any failure it returns deployment_name.
     
     Args:
         deployment_name: Azure deployment name from API response
-        base_url: Azure endpoint URL (for API fallback)
-        headers: Request headers (for API fallback) 
-        use_api_fallback: Whether to attempt API resolution after heuristics
         
     Returns:
         LiteLLM model name or original deployment_name if no match found
@@ -80,18 +77,7 @@ def resolve_azure_model_name(deployment_name: str, base_url: Optional[str] = Non
                 _azure_model_cache[deployment_name] = heuristic_name
             return heuristic_name
         
-        # 3. Log warning - heuristics failed
-        logger.warning(f"No heuristic match found for Azure deployment '{deployment_name}'. "
-                      f"This may result in pricing lookup failures on Revenium backend.")
-        
-        # 4. Try Azure API fallback if enabled
-        if use_api_fallback and base_url and headers:
-            logger.debug(f"Attempting Azure API resolution for deployment: {deployment_name}")
-            _async_resolve_model_name(deployment_name, base_url, headers)
-        
-        # 5. Return deployment name as fallback
-        logger.warning(f"Using deployment name '{deployment_name}' as model name. "
-                      f"Verify this matches LiteLLM pricing tables to ensure accurate cost calculation.")
+        _log_unmatched_deployment(deployment_name)
         return deployment_name
         
     except Exception as e:
@@ -99,6 +85,44 @@ def resolve_azure_model_name(deployment_name: str, base_url: Optional[str] = Non
         logger.warning(f"Azure model resolution failed for '{deployment_name}': {str(e)}. "
                       f"Using deployment name as fallback.")
         return deployment_name
+
+
+def _first_unmatched_sighting(deployment_name: str) -> bool:
+    with _cache_lock:
+        if deployment_name in _warned_deployment_names:
+            return False
+        if len(_warned_deployment_names) >= _MAX_WARNED_DEPLOYMENT_NAMES:
+            _warned_deployment_names.popitem(last=False)
+        _warned_deployment_names[deployment_name] = None
+        return True
+
+
+def _log_unmatched_deployment(deployment_name: str) -> None:
+    if _first_unmatched_sighting(deployment_name):
+        logger.warning(f"Azure deployment '{deployment_name}' names no model Revenium recognises, so calls on it "
+                       f"are recorded under that name and may show $0 until it is mapped to its model in "
+                       f"Revenium. Logged once per deployment name.")
+    else:
+        logger.debug(f"Azure deployment '{deployment_name}' recorded under its own name")
+
+
+def recognised_azure_model_name(deployment_name: str) -> Optional[str]:
+    """The model name ``resolve_azure_model_name`` maps ``deployment_name`` to,
+    from its cache or its heuristics, or None when neither recognises it.
+    Logs nothing."""
+    try:
+        with _cache_lock:
+            cached_name = _azure_model_cache.get(deployment_name)
+        if cached_name:
+            return cached_name
+        heuristic_name = _heuristic_model_mapping(deployment_name)
+        if heuristic_name:
+            with _cache_lock:
+                _azure_model_cache[deployment_name] = heuristic_name
+        return heuristic_name
+    except Exception as error:
+        logger.debug(f"Azure model recognition failed for '{deployment_name}': {error}")
+        return None
 
 
 def _gpt4o_audio_model(name_lower: str) -> Optional[str]:
@@ -111,6 +135,20 @@ def _gpt4o_audio_model(name_lower: str) -> Optional[str]:
     if 'tts' in name_lower:
         return 'gpt-4o-mini-tts'
     return None
+
+
+def _dashed_model_spelling(name_lower: str) -> str:
+    dashed = re.sub(r'gpt4o', 'gpt-4o', name_lower)
+    return re.sub(r'(?<![a-z0-9])(o[1-9])(mini|pro)(?![a-z0-9])', r'\1-\2', dashed)
+
+
+def _longest_listed_id_in(name_lower: str, prefix: str) -> Optional[str]:
+    dashed = _dashed_model_spelling(name_lower)
+    named = [
+        model_id for model_id in _OPENAI_MODEL_IDS
+        if model_id.startswith(prefix) and re.search(rf'(?:^|-){re.escape(model_id)}(?:-|$)', dashed)
+    ]
+    return max(named, key=len, default=None)
 
 
 def _heuristic_model_mapping(deployment_name: str) -> Optional[str]:
@@ -138,26 +176,33 @@ def _heuristic_model_mapping(deployment_name: str) -> Optional[str]:
 
     # GPT-4o family patterns (highest priority - newest models)
     if re.search(r'gpt-?4o', name_lower):
+        named_model = _longest_listed_id_in(name_lower, 'gpt-4o')
+        if named_model is not None and named_model != 'gpt-4o':
+            return named_model
         if 'mini' in name_lower:
             return 'gpt-4o-mini'
         return 'gpt-4o'
 
     o_series = re.search(r'(?<![a-z0-9])o([1-9])-?(mini|pro)?(?![a-z0-9])', name_lower)
     if o_series:
-        if o_series[2]:
-            return f'o{o_series[1]}-{o_series[2]}'
-        return f'o{o_series[1]}'
+        o_model = f'o{o_series[1]}-{o_series[2]}' if o_series[2] else f'o{o_series[1]}'
+        if o_model not in _OPENAI_MODEL_IDS:
+            return None
+        return _longest_listed_id_in(name_lower, o_model) or o_model
 
     if re.search(r'gpt-?4-?1(?!\d)', name_lower):
         for size in ('mini', 'nano'):
             if size in name_lower:
                 return f'gpt-4.1-{size}'
         return 'gpt-4.1'
-    
+
+    if re.search(r'gpt-?4-?5(?!\d)', name_lower):
+        return 'gpt-4.5-preview'
+
     # GPT-4 family patterns
     if re.search(r'gpt-?4', name_lower):
         # Check for specific variants first
-        if any(variant in name_lower for variant in ['turbo', '1106', '0125', '0613']):
+        if any(variant in name_lower for variant in ['turbo', '1106', '0125']):
             return 'gpt-4-turbo'
         if any(variant in name_lower for variant in ['vision', 'preview']):
             return 'gpt-4-vision-preview'
@@ -205,51 +250,6 @@ def _heuristic_model_mapping(deployment_name: str) -> Optional[str]:
     return None
 
 
-def _async_resolve_model_name(deployment_name: str, base_url: str, headers: Dict[str, str]):
-    """
-    Background Azure API resolution - never blocks main thread.
-    Updates cache if successful, silent failure otherwise.
-    
-    Args:
-        deployment_name: Azure deployment name
-        base_url: Azure endpoint URL
-        headers: Request headers for authentication
-    """
-    def background_resolve():
-        try:
-            # Import here to avoid dependency issues for non-Azure users
-            import requests
-            
-            # Construct Azure model info endpoint
-            # Format: https://resource.openai.azure.com/openai/deployments/{deployment}?api-version=2024-10-21
-            api_url = f"{base_url.rstrip('/')}/openai/deployments/{deployment_name}?api-version={Config.AZURE_API_VERSION_DEFAULT}"
-            
-            logger.debug(f"Attempting Azure API model resolution: {api_url}")
-            
-            # Make API call with timeout
-            response = requests.get(api_url, headers=headers, timeout=Config.AZURE_MODEL_RESOLUTION_TIMEOUT)
-            
-            if response.status_code == 200:
-                model_info = response.json()
-                actual_model = model_info.get('id', deployment_name)
-                
-                # Update cache
-                with _cache_lock:
-                    _azure_model_cache[deployment_name] = actual_model
-                
-                logger.debug(f"Azure API resolved: {deployment_name} -> {actual_model}")
-            else:
-                logger.debug(f"Azure API resolution failed for {deployment_name}: HTTP {response.status_code}")
-                
-        except Exception as e:
-            # Silent failure - heuristic result already used
-            logger.debug(f"Background Azure API resolution failed for {deployment_name}: {str(e)}")
-    
-    # Fire and forget - daemon thread won't block shutdown
-    thread = threading.Thread(target=background_resolve, daemon=True)
-    thread.start()
-
-
 def get_model_cache_stats() -> Dict[str, Any]:
     """
     Get statistics about the model name cache.
@@ -269,4 +269,5 @@ def clear_model_cache():
     """Clear the model name cache. Useful for testing."""
     with _cache_lock:
         _azure_model_cache.clear()
+        _warned_deployment_names.clear()
     logger.debug("Azure model cache cleared")

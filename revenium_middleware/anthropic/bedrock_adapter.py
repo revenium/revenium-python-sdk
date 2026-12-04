@@ -20,9 +20,12 @@ import threading
 from typing import Dict, Any, Optional, Tuple, Generator, Iterator, Union, List
 
 from revenium_middleware.anthropic.bedrock_model_names import anthropic_model_name, bedrock_reported_model_id  # noqa: F401
+from revenium_middleware.anthropic.bedrock_failed_calls import bedrock_failure_of
 from revenium_middleware.anthropic.bedrock_transport import suppress_transport_metering
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_context import CallContext
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
+from revenium_middleware._core.failed_calls import ERROR_STOP_REASON, exception_in_flight, failed_transaction_id
 from revenium_middleware._core.metering import current_client, recorded_under
 
 logger = logging.getLogger("revenium_middleware.extension")
@@ -688,6 +691,9 @@ class BedrockStreamWrapper:
         self.request_time = request_time or self.request_time_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         self.metering_client = current_client()
         self._call_context = CallContext()
+        self._outer = exception_in_flight()
+        self.failure = None
+        self._error = None
 
         # Stream state
         self.stream_iterator = None
@@ -741,14 +747,7 @@ class BedrockStreamWrapper:
 
             def __next__(self):
                 try:
-                    chunk = next(wrapper_self.stream_iterator)
-                    # Record the time of the first token
-                    if wrapper_self.first_token_time is None and chunk:
-                        wrapper_self.first_token_time = time.time() * 1000  # Convert to milliseconds
-
-                    # Accumulate text for final message
-                    wrapper_self.accumulated_text += chunk
-                    return chunk
+                    return wrapper_self._take_chunk(wrapper_self._pull_chunk(wrapper_self.stream_iterator))
                 except StopIteration:
                     # Stream is complete, create final message
                     wrapper_self._create_final_message()
@@ -756,15 +755,49 @@ class BedrockStreamWrapper:
 
         return TextStreamWrapper()
 
+    def _pull_chunk(self, chunks):
+        """The next text chunk from Bedrock; an error that ends the call is
+        kept, so the call is recorded as failed and never sent twice.
+        StopIteration is caught first because it subclasses Exception: it is
+        the normal end of the stream, never a failure."""
+        if self._error is not None:
+            raise self._error
+        try:
+            return next(chunks)
+        except StopIteration:
+            raise
+        except Exception as error:
+            self._error = error
+            self.failure = self._call_context.run(bedrock_failure_of, error, self._outer)
+            raise
+
+    def _take_chunk(self, chunk):
+        if self.first_token_time is None and chunk:
+            self.first_token_time = time.time() * 1000  # Convert to milliseconds
+        self.accumulated_text += chunk
+        return chunk
+
+    def _read_rest_of_stream(self):
+        if self.stream_iterator is None:
+            return
+        chunks = iter(self.stream_iterator)
+        while True:
+            try:
+                self._take_chunk(self._pull_chunk(chunks))
+            except StopIteration:
+                return
+
     def get_final_message(self):
         """
-        Get the final message with usage information.
-        Compatible with Anthropic's get_final_message interface.
+        Get the final message with usage information, reading whatever the
+        caller has not yet read of the stream first, as Anthropic's does.
         """
+        if self._error is not None:
+            raise self._error
         if self.final_message:
             return self.final_message
 
-        # If final message not created yet, create it now
+        self._read_rest_of_stream()
         self._create_final_message()
         return self.final_message
 
@@ -841,7 +874,10 @@ class BedrockStreamWrapper:
             if has_vision_content:
                 extra_body['hasVisionContent'] = True
             extra_body = merge_extra_body(extra_body, extract_agentic_job_fields(self.usage_metadata or {}))
-            prompt_fields = captured_prompt_fields(self.payload, accumulated_content=self.accumulated_text)
+            failure = self.failure
+            prompt_fields = captured_prompt_fields(None if failure else self.payload,
+                                                   accumulated_content=self.accumulated_text)
+            transaction_id = failed_transaction_id() if failure else self.response_id
 
             async def metering_call():
                 try:
@@ -878,9 +914,9 @@ class BedrockStreamWrapper:
                         "request_duration": int(request_duration),
                         "time_to_first_token": int(
                             self.first_token_time - self.request_start_time) if self.first_token_time else 0,
-                        "stop_reason": "END",
+                        "stop_reason": ERROR_STOP_REASON if failure else "END",
                         "total_token_count": prompt_tokens + completion_tokens,
-                        "transaction_id": self.response_id,
+                        "transaction_id": transaction_id,
                         "trace_id": meta["trace_id"],
                         "task_type": meta["task_type"],
                         "subscriber": subscriber if subscriber else None,
@@ -915,8 +951,11 @@ class BedrockStreamWrapper:
                         **({"agent_version": agent_version} if agent_version is not None else {}),
                         **prompt_fields,
                         "extra_body": extra_body if extra_body else None,
-                    })
+                        **(failure.record_fields() if failure else {}),
+                    }, **({"idempotency_key": failure.idempotency_key} if failure else {}))
                     logger.debug("Metering call result for Bedrock stream: %s", result)
+                except RedirectedRecordDropped:
+                    pass
                 except Exception as e:
                     if not shutdown_event.is_set():
                         logger.warning(f"Error in metering call for Bedrock stream: {str(e)}")

@@ -14,7 +14,9 @@ from typing import Any, Dict, Optional
 
 from revenium_middleware import client, run_async_in_thread, shutdown_event
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
+from revenium_middleware._core.metering_submission import is_refused_repeat
 from revenium_middleware._core.metering import current_client
 from revenium_middleware._core.subscriber import extract_subscriber_from_metadata
 from revenium_middleware._core.fields import (
@@ -42,11 +44,9 @@ from .trace_fields import (
     get_agent_version,
     detect_media_type,
     normalize_model_name,
-    INPUT_TOKEN_KEYS,
-    OUTPUT_TOKEN_KEYS,
-    TOTAL_TOKEN_KEY,
 )
-from .config import Config, get_middleware_source
+from ._chat_usage import chat_stop_reason, extract_completion_fields
+from .config import Config
 
 logger = logging.getLogger("revenium_middleware.fal")
 
@@ -254,43 +254,6 @@ def _read_requested_duration(value: Any, fields: Dict[str, Any]) -> None:
         )
 
 
-def _whole_token_count(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0
-    if not math.isfinite(value) or value < 0:
-        return 0
-    return int(value)
-
-
-def _first_reported(usage: Dict[str, Any], keys) -> Any:
-    for key in keys:
-        if key in usage:
-            return usage[key]
-    return None
-
-
-def extract_completion_fields(result: Any) -> Dict[str, int]:
-    """
-    Extract the token counts a fal.ai language model result reports in ``usage``.
-
-    Returns:
-        Dict with: input_token_count, output_token_count, total_token_count
-    """
-    usage = result.get("usage") if isinstance(result, dict) else None
-    if not isinstance(usage, dict):
-        usage = {}
-
-    input_tokens = _whole_token_count(_first_reported(usage, INPUT_TOKEN_KEYS))
-    output_tokens = _whole_token_count(_first_reported(usage, OUTPUT_TOKEN_KEYS))
-    reported_total = _whole_token_count(usage.get(TOTAL_TOKEN_KEY))
-
-    return {
-        "input_token_count": input_tokens,
-        "output_token_count": output_tokens,
-        "total_token_count": reported_total if reported_total > 0 else input_tokens + output_tokens,
-    }
-
-
 # =============================================================================
 # Metering dispatcher
 # =============================================================================
@@ -330,7 +293,7 @@ def _build_common_args(
         "subscription_id": meta["subscription_id"],
         "product_name": product_name,
         "agent": meta["agent"],
-        "middleware_source": get_middleware_source(),
+        "middleware_source": "PYTHON",
         "environment": get_environment(usage_metadata),
         "region": get_region(usage_metadata),
         "credential_alias": get_credential_alias(usage_metadata),
@@ -350,6 +313,7 @@ def handle_metering(
     usage_metadata: Dict[str, Any],
     transaction_id: str,
     is_streamed: bool = False,
+    job_request_id: Optional[str] = None,
 ) -> None:
     """
     Handle metering for a fal.ai API call.
@@ -359,10 +323,15 @@ def handle_metering(
     - video -> client.ai.create_video
     - audio -> client.ai.create_audio
     - chat/generation -> client.ai.create_completion
+
+    ``job_request_id`` is the fal request id of a queued job's record. Another
+    fetch of the job may have recorded it already, so Revenium refusing this
+    record as a repeat is logged as one warning naming the request id.
     """
     if current_client() is None:
         return  # metering disabled (no API key configured)
     response_time_dt = datetime.datetime.now(datetime.timezone.utc)
+    refusal_expected = job_request_id is not None
 
     async def metering_call():
         try:
@@ -409,7 +378,7 @@ def handle_metering(
                 image_args.update(
                     extract_service_tier_fields(usage_metadata, "image")
                 )
-                metering_result = submit_ai_event("image", image_args)
+                metering_result = submit_ai_event("image", image_args, refused_repeat_expected=refusal_expected)
             elif media_type == "video":
                 video_fields = extract_video_fields(result, arguments)
                 video_args = {
@@ -430,7 +399,7 @@ def handle_metering(
                 video_args.update(
                     extract_service_tier_fields(usage_metadata, "video")
                 )
-                metering_result = submit_ai_event("video", video_args)
+                metering_result = submit_ai_event("video", video_args, refused_repeat_expected=refusal_expected)
             elif media_type == "audio":
                 audio_fields = extract_audio_fields(result, arguments)
                 audio_args = {
@@ -447,7 +416,7 @@ def handle_metering(
                 audio_args.update(
                     extract_service_tier_fields(usage_metadata, "audio")
                 )
-                metering_result = submit_ai_event("audio", audio_args)
+                metering_result = submit_ai_event("audio", audio_args, refused_repeat_expected=refusal_expected)
             else:
                 completion_fields = extract_completion_fields(result)
                 completion_args = {
@@ -456,12 +425,12 @@ def handle_metering(
                     "output_token_count": completion_fields["output_token_count"],
                     "total_token_count": completion_fields["total_token_count"],
                     "cost_type": "AI",
-                    "stop_reason": "END",
+                    "stop_reason": chat_stop_reason(result),
                     "is_streamed": is_streamed,
                     "completion_start_time": common["response_time"],
-                    "reasoning_token_count": 0,
+                    "reasoning_token_count": completion_fields["reasoning_token_count"],
                     "cache_creation_token_count": 0,
-                    "cache_read_token_count": 0,
+                    "cache_read_token_count": completion_fields["cache_read_token_count"],
                     "extra_body": extra_body,
                 }
                 if ticket_id:
@@ -474,11 +443,19 @@ def handle_metering(
                 completion_args.update(extract_effort_field(usage_metadata))
                 completion_args.update(extract_prompt_context_fields(usage_metadata))
                 completion_args.update(extract_skill_fields(usage_metadata))
-                metering_result = submit_ai_event("completion", completion_args)
+                metering_result = submit_ai_event("completion", completion_args, refused_repeat_expected=refusal_expected)
 
             logger.debug("Metering call result: %s", metering_result)
 
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
+            if refusal_expected and is_refused_repeat(e):
+                logger.warning(
+                    "fal job %s was already recorded; Revenium refused this repeat and kept the first record",
+                    job_request_id,
+                )
+                return
             if not shutdown_event.is_set():
                 logger.error("Error in metering call: %s", str(e), exc_info=True)
 

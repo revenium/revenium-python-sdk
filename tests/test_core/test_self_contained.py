@@ -26,6 +26,8 @@ EXPECTED_ALL = {
     # BACK-4033: job reads
     "list_jobs", "get_job", "get_job_types", "get_job_roi",
     "get_job_transactions", "get_conversion_funnel",
+    # FRONT-4528: a large job's transactions, page by page
+    "get_job_transactions_page", "iter_job_transactions",
     # BACK-2746: job-type economics, baselines and period facts
     "OutcomeMetricProvenance", "PeriodFactEntry", "Baseline",
     "BaselineProvenance", "JobTypeEconomics", "JobTypeMetricDirection",
@@ -186,3 +188,30 @@ def test_every_extra_whose_readme_example_loads_a_dotenv_file_installs_python_do
         and not any(requirement.startswith("python-dotenv") for requirement in extras[extra])
     })
     assert without_dotenv == []
+
+
+LATEST_OPENAI_RELEASE = "3.57.0"
+
+
+@pytest.mark.parametrize("extra, package, last_broken, first_working", [
+    ("anthropic", "anthropic", "0.40.0", "0.41.0"),
+    ("griptape", "griptape", "1.2.1", "1.3.0"),
+    ("griptape", "openai", "1.65.5", "1.66.0"),
+    ("openai", "openai", "1.65.5", "1.66.0"),
+    ("perplexity-native", "perplexityai", "0.6.0", "0.7.0"),
+])
+def test_each_provider_extra_refuses_the_last_release_its_integration_cannot_run_on(
+        extra, package, last_broken, first_working):
+    """BACK-4267: pip keeps a customer's pinned provider SDK when the extra allows it,
+    so an extra that allows a release its integration cannot run on leaves an install
+    that records nothing or crashes at import."""
+    from packaging.requirements import Requirement
+
+    requirements = [Requirement(line) for line in _project()["optional-dependencies"][extra]]
+    named = [req for req in requirements if req.name == package]
+
+    assert len(named) == 1
+    assert not named[0].specifier.contains(last_broken)
+    assert named[0].specifier.contains(first_working)
+    if extra == "openai":
+        assert named[0].specifier.contains(LATEST_OPENAI_RELEASE)

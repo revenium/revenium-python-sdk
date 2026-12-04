@@ -30,6 +30,7 @@ from langchain_openai.chat_models.base import (  # noqa: E402
 )
 from openai.types.responses import Response  # noqa: E402
 
+from revenium_middleware._core.call_context import CallContext  # noqa: E402
 from revenium_middleware._core.metering import current_client  # noqa: E402
 from revenium_middleware.openai.langchain.unified_handler import UnifiedReveniumCallbackHandler  # noqa: E402
 
@@ -45,6 +46,7 @@ def _run_info(ls_provider, class_name="ChatOpenAI", is_streaming=False, model=LA
         "usage_metadata": {},
         "start_time": time.time(),
         "metering_client": current_client(),
+        "call_context": CallContext(),
         "is_streaming": is_streaming,
     }
 

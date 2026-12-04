@@ -3,6 +3,7 @@ Middleware for native Perplexity SDK.
 
 This module provides metering support for the native perplexity-py SDK.
 """
+import asyncio
 import contextlib
 import datetime
 import logging
@@ -18,10 +19,11 @@ from revenium_middleware import (
     merge_metadata,
 )
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
-from revenium_middleware._core.call_ownership import PERPLEXITY, with_callback_metadata
+from revenium_middleware._core.call_ownership import PERPLEXITY, claim_call_for_transport, with_callback_metadata
 from revenium_middleware._core.enforcement import check_enforcement, check_unmetered_call
-from revenium_middleware._core.failed_calls import ERROR_STOP_REASON, exception_in_flight, failure_of
+from revenium_middleware._core.failed_calls import cancelled_call, exception_in_flight, failure_of
 from revenium_middleware._core.metering import current_client
 from revenium_middleware._core.fields import (
     extract_org_and_product,
@@ -99,20 +101,29 @@ class _NativeCall:
         )
 
 
+def _record_unanswered_call(call: _NativeCall, failure) -> None:
+    if failure is None:
+        return
+    try:
+        call.meter(_REFUSED_RESPONSE, failure)
+    except Exception as metering_error:
+        logger.warning("Could not record an unanswered Perplexity call: %s", metering_error)
+
+
 @contextlib.contextmanager
 def _recording_failure(call: _NativeCall):
-    """Send one ERROR record for a call Perplexity refused, then let the
+    """Send one ERROR record for a call Perplexity refused, or one CANCELLED
+    record for a call cancelled before Perplexity answered, then let the
     caller's exception through unchanged."""
     outer = exception_in_flight()
     try:
         yield
+    except asyncio.CancelledError:
+        claim_call_for_transport(PERPLEXITY)
+        _record_unanswered_call(call, cancelled_call())
+        raise
     except Exception as error:
-        failure = failure_of(error, outer)
-        if failure is not None:
-            try:
-                call.meter(_REFUSED_RESPONSE, failure)
-            except Exception as metering_error:
-                logger.warning("Could not record a failed Perplexity call: %s", metering_error)
+        _record_unanswered_call(call, failure_of(error, outer))
         raise
 
 
@@ -207,7 +218,7 @@ async def send_perplexity_metering_data(
             finish_reason = getattr(response.choices[0], 'finish_reason', None)
 
         # Map to Revenium stop reason
-        stop_reason = ERROR_STOP_REASON if failure else get_stop_reason(finish_reason)
+        stop_reason = failure.stop_reason if failure else get_stop_reason(finish_reason)
 
         duration_ms = int((response_time_dt - request_time_dt).total_seconds() * 1000)
 
@@ -290,6 +301,8 @@ async def send_perplexity_metering_data(
                                  idempotency_key=failure.idempotency_key if failure else None)
         logger.debug(f"Metering call result: {result}")
 
+    except RedirectedRecordDropped:
+        pass
     except Exception as e:
         if not shutdown_event.is_set():
             logger.warning(f"Error in metering call: {str(e)}")
@@ -331,3 +344,7 @@ def patch_native_client() -> None:
 
 
 patch_native_client()
+
+from .patching import wrap_client_requests  # noqa: E402
+
+wrap_client_requests("", "perplexity", lambda api_client: True)

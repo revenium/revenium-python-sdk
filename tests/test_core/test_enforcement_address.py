@@ -9,8 +9,10 @@ DEBUG line said why.
 import logging
 
 import httpx
+import pytest
 
 from revenium_middleware._core import enforcement
+from revenium_middleware._core.exceptions import BudgetExceededError
 
 from .conftest import stub_get
 
@@ -215,6 +217,22 @@ class TestWhatRecoveryAcceptsAndLogs:
         assert sleeps == [15.0]
         assert stub.calls == 3
 
+    def test_the_sibling_read_logs_what_is_left_of_the_budget_and_no_total(self, fetch_env, caplog):
+        monkeypatch, _ = fetch_env
+        monkeypatch.setenv("REVENIUM_ENFORCEMENT_BASE_URL", "https://api.revenium.ai")
+        stub_get(monkeypatch, [
+            httpx.Response(429, headers={"Retry-After": "15"}, json={}, request=httpx.Request("GET", ORIGIN_RULES)),
+            _response(ORIGIN_RULES, 404),
+            httpx.Response(429, headers={"Retry-After": "10"}, json={}, request=httpx.Request("GET", HOSTED_RULES)),
+        ])
+        caplog.set_level(logging.WARNING, logger="revenium_middleware")
+
+        enforcement.fetch_enforcement_rule("7")
+
+        gave_up = [r.getMessage() for r in caplog.records if "Retry-After budget" in r.getMessage()]
+        assert gave_up == ["Enforcement rule fetch got HTTP 429 asking for 10s with 5s of the Retry-After "
+                           "budget left; failing open and not making inspection reads again for 10s"]
+
     def test_a_roster_read_recovers_the_address_through_a_rules_read(self, fetch_env):
         monkeypatch, _ = fetch_env
         _no_metering_client(monkeypatch)
@@ -227,3 +245,123 @@ class TestWhatRecoveryAcceptsAndLogs:
         assert enforcement.fetch_enforcement_rule_roster("7") == {"ruleId": "7", "rows": []}
         assert [url for url, _ in stub.requests] == [under + "/roster", root, root + "/roster"]
         assert enforcement._recovered_enforcement_addresses == {"http://localhost:8080/profitstream": "http://localhost:8080"}
+
+
+BREACHED_BLOCK_RULE = {
+    "ruleId": 4440,
+    "name": "Team daily cap",
+    "metricType": "TOTAL_COST",
+    "threshold": 1.0,
+    "currentValue": 2.5,
+    "windowType": "DAILY",
+    "windowEnd": "2999-01-01T00:00:00Z",
+    "action": "BLOCK",
+    "breached": True,
+    "shadowMode": False,
+}
+
+
+class _RulesOnlyAtTheHostedAddress:
+    def __init__(self):
+        self.urls = []
+
+    def __call__(self, url, *args, **kwargs):
+        self.urls.append(url)
+        if url == HOSTED_RULES:
+            return _response(url, 200, body={"rules": [BREACHED_BLOCK_RULE]})
+        return _response(url, 404)
+
+
+def _breaker_on_with_an_empty_cache(monkeypatch):
+    monkeypatch.setenv("REVENIUM_CIRCUIT_BREAKER_ENABLED", "true")
+    for name in ("REVENIUM_BYPASS", "REVENIUM_CB_FAIL_MODE", "REVENIUM_CACHE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(enforcement, "_ensure_poller_running", lambda: None)
+    monkeypatch.setattr(enforcement, "_cached_rules", [])
+    monkeypatch.setattr(enforcement, "_cached_org_unit_blocks", {})
+    monkeypatch.setattr(enforcement, "_cached_org_unit_block_balances", {})
+    monkeypatch.setattr(enforcement, "_cached_org_unit_warnings", {})
+    monkeypatch.setattr(enforcement, "_cache_timestamp", 0.0)
+    monkeypatch.setattr(enforcement, "_cache_initialized", False)
+    monkeypatch.setattr(enforcement, "_cache_owner", None)
+    monkeypatch.setattr(enforcement, "_disk_load_attempted", True)
+
+
+class TestPaddedConfiguration:
+    @pytest.mark.parametrize("pad", ["\n", " ", "\r\n", "\t"])
+    def test_a_padded_team_id_reads_that_teams_rules(self, fetch_env, pad):
+        monkeypatch, _ = fetch_env
+        _no_metering_client(monkeypatch)
+        monkeypatch.setenv("REVENIUM_TEAM_ID", "team-1" + pad)
+        stub = stub_get(monkeypatch, [_response(HOSTED_RULES, 200)])
+
+        rules = enforcement._fetch_rules()
+
+        assert [url for url, _ in stub.requests] == [HOSTED_RULES]
+        assert rules is not None
+
+    def test_a_breached_block_cap_refuses_a_call_under_a_padded_team_id(self, fetch_env):
+        monkeypatch, _ = fetch_env
+        _no_metering_client(monkeypatch)
+        _breaker_on_with_an_empty_cache(monkeypatch)
+        monkeypatch.setenv("REVENIUM_TEAM_ID", "team-1\n")
+        get = _RulesOnlyAtTheHostedAddress()
+        monkeypatch.setattr(enforcement.httpx, "get", get)
+
+        enforcement._refresh_cache()
+
+        with pytest.raises(BudgetExceededError):
+            enforcement.check_enforcement({"subscriber": {"email": "bob@example.com"}},
+                                          model="gpt-4o-mini", provider="OPENAI")
+        assert get.urls == [HOSTED_RULES]
+
+    def test_a_padded_and_a_clean_team_id_share_one_cache_scope(self, fetch_env):
+        monkeypatch, _ = fetch_env
+        _no_metering_client(monkeypatch)
+        clean_scope, clean_owner = enforcement._snapshot_scope(), enforcement._current_owner()
+        monkeypatch.setenv("REVENIUM_TEAM_ID", "team-1\n")
+
+        assert enforcement._snapshot_scope() == clean_scope
+        assert enforcement._current_owner() == clean_owner
+
+    def test_a_whitespace_only_team_id_is_unset_and_warns_once(self, fetch_env, caplog):
+        monkeypatch, _ = fetch_env
+        _no_metering_client(monkeypatch)
+        monkeypatch.setenv("REVENIUM_TEAM_ID", "  \n")
+        monkeypatch.setattr(enforcement, "_team_id_warned", False)
+        stub = stub_get(monkeypatch, [_response(HOSTED_RULES, 200)])
+        caplog.set_level(logging.WARNING, logger="revenium_middleware")
+
+        assert enforcement._fetch_rules() is None
+        assert enforcement._fetch_rules() is None
+        assert stub.calls == 0
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert warnings[0].startswith("REVENIUM_TEAM_ID is not set")
+
+    @pytest.mark.parametrize("pad", ["\n", " ", "/\n"])
+    def test_a_padded_enforcement_address_is_trimmed(self, fetch_env, pad):
+        monkeypatch, _ = fetch_env
+        _no_metering_client(monkeypatch)
+        monkeypatch.setenv("REVENIUM_ENFORCEMENT_BASE_URL", "https://api.revenium.ai/profitstream" + pad)
+        stub = stub_get(monkeypatch, [_response(HOSTED_RULES, 200)])
+
+        assert enforcement._get_enforcement_base_url() == "https://api.revenium.ai/profitstream"
+        assert enforcement._fetch_rules() is not None
+        assert [url for url, _ in stub.requests] == [HOSTED_RULES]
+
+    @pytest.mark.parametrize("pad", ["\n", " ", "/\n"])
+    def test_a_padded_outcome_address_gives_a_trimmed_enforcement_address(self, fetch_env, pad):
+        monkeypatch, _ = fetch_env
+        _no_metering_client(monkeypatch)
+        monkeypatch.setenv("REVENIUM_PROFITSTREAM_BASE_URL", "https://outcomes.example" + pad)
+
+        assert enforcement._get_enforcement_base_url() == "https://outcomes.example/profitstream"
+
+    def test_a_whitespace_only_enforcement_address_uses_the_default_address(self, fetch_env):
+        monkeypatch, _ = fetch_env
+        _no_metering_client(monkeypatch)
+        default_address = enforcement._get_enforcement_base_url()
+        monkeypatch.setenv("REVENIUM_ENFORCEMENT_BASE_URL", "  \n")
+
+        assert enforcement._get_enforcement_base_url() == default_address

@@ -603,6 +603,55 @@ def sent_ids(payloads):
     return recorded
 
 
+class ReveniumStub:
+    """The real metering client on a MockTransport: answers ``statuses`` in order, the last one from then on,
+    and keeps each request's Idempotency-Key."""
+
+    def __init__(self, statuses):
+        self.statuses = list(statuses)
+        self.keys = []
+        self.client = fal_metering_client(self._answer)
+
+    def _answer(self, request):
+        self.keys.append(request.headers.get("idempotency-key"))
+        status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        if status == 201:
+            return httpx.Response(201, json={"id": "evt-1", "resourceType": "metered-event"})
+        return httpx.Response(status, json={"error": "idempotency_key_mismatch"})
+
+
+def fal_metering_client(answer):
+    from revenium_middleware._metering import ReveniumMetering
+    return ReveniumMetering(api_key="hak_test_dummy_key_for_ci_testing_only", base_url="http://revenium.test/meter/",
+                            http_client=httpx.Client(transport=httpx.MockTransport(answer)), max_retries=2)
+
+
+@pytest.fixture
+def revenium(monkeypatch):
+    """Install a ReveniumStub as the metering client; it must be installed before the fal call starts."""
+    stubs = []
+
+    def install(*statuses):
+        stub_ = ReveniumStub(statuses)
+        stubs.append(stub_)
+        monkeypatch.setattr("revenium_middleware._core.metering.client", stub_.client)
+        return stub_
+
+    yield install
+    for stub_ in stubs:
+        stub_.client.close()
+
+
+def _sdk_records(caplog, level):
+    return [record for record in caplog.records
+            if record.name.startswith("revenium_middleware") and record.levelno == level]
+
+
+def _sdk_records_at_or_above(caplog, level):
+    return [record for record in caplog.records
+            if record.name.startswith("revenium_middleware") and record.levelno >= level]
+
+
 class TestOneIdPerJob:
     """Every fetch of one queued job is sent under one id, so Revenium stores it once (BACK-4380)."""
 
@@ -674,6 +723,69 @@ class TestOneIdPerJob:
         assert sent_ids() == [(job_id, job_id), (job_id, job_id)]
         assert buffer.stats()["size"] == 0
         assert circuit_failures == []
+
+    def test_a_refused_repeat_is_sent_once_and_logs_one_warning_naming_the_job(
+            self, sync_client, fresh_process, revenium, caplog):
+        """BACK-4438: a tagged repeat fetch in another process is refused once, with one quiet warning."""
+        meter = revenium(201, 409)
+        with caplog.at_level(logging.WARNING):
+            handle = sync_client.submit(APP, arguments=ARGUMENTS, usage_metadata=TAGS)
+            handle.get()
+            assert wait_until_idle(10)
+            fresh_process()
+            assert sync_client.result(APP, handle.request_id, usage_metadata=TAGS) == RESULT
+            assert wait_until_idle(10)
+
+        assert meter.keys == ["fal-" + handle.request_id] * 2
+        warnings = _sdk_records(caplog, logging.WARNING)
+        assert len(warnings) == 1, [record.getMessage() for record in warnings]
+        assert handle.request_id in warnings[0].getMessage()
+        assert _sdk_records_at_or_above(caplog, logging.ERROR) == []
+        assert [record for record in caplog.records if record.exc_info] == []
+
+    def test_an_untagged_repeat_in_another_process_logs_no_error(self, sync_client, fresh_process, revenium, caplog):
+        """BACK-4438: the untagged-job warning and the refusal report different facts, so both are kept."""
+        meter = revenium(201, 409)
+        with caplog.at_level(logging.WARNING):
+            handle = sync_client.submit(APP, arguments=ARGUMENTS)
+            handle.get()
+            assert wait_until_idle(10)
+            fresh_process()
+            sync_client.result(APP, handle.request_id)
+            assert wait_until_idle(10)
+
+        assert len(meter.keys) == 2
+        assert _sdk_records_at_or_above(caplog, logging.ERROR) == []
+        warnings = [record.getMessage() for record in _sdk_records(caplog, logging.WARNING)]
+        assert len(warnings) <= 2, warnings
+        assert any(handle.request_id in message and UNTAGGED_JOB_WARNING not in message for message in warnings)
+
+    def test_a_refused_non_job_record_still_logs_an_error(self, sync_client, revenium, caplog):
+        """BACK-4438: only a fal job repeat is expected to be refused; any other refused record is an error."""
+        meter = revenium(409)
+        with caplog.at_level(logging.WARNING):
+            assert sync_client.run(APP, arguments=ARGUMENTS) == RESULT
+            assert wait_until_idle(10)
+
+        assert len(meter.keys) == 1
+        assert len(_sdk_records(caplog, logging.ERROR)) == 2
+
+    def test_a_first_fetch_answered_503_then_201_is_sent_twice_without_an_error(self, sync_client, revenium, caplog):
+        """BACK-4438: a job record still retries a failure that is not a refusal."""
+        meter = revenium(503, 201)
+        with caplog.at_level(logging.WARNING):
+            handle = sync_client.submit(APP, arguments=ARGUMENTS)
+            handle.get()
+            assert wait_until_idle(10)
+
+        assert meter.keys == ["fal-" + handle.request_id] * 2
+        assert _sdk_records_at_or_above(caplog, logging.ERROR) == []
+
+    def test_a_queue_fetch_names_its_source_python(self, sync_client, payloads):
+        """BACK-4473: a queued job's record names the same source as the rest of the Python SDK."""
+        sync_client.submit(APP, arguments=ARGUMENTS).get()
+
+        assert payloads()[0]["middleware_source"] == "PYTHON"
 
 
 def _assert_tagged(payload, tags):

@@ -8,7 +8,8 @@ while its body runs, one step at a time, and not while the caller handles each
 yielded item; an argument error surfaces at the first iteration rather than when
 the generator is created. A function that returns a generator, including a
 generator function behind another decorator such as a retry, runs when called,
-and the generator it returns carries the tags the same way.
+and the generator it returns carries the tags the same way. So does the coroutine
+of an async function behind a plain (sync) decorator, when it is awaited.
 
 Available decorators:
     - track_agent: Set agent metadata

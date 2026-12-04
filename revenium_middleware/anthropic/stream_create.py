@@ -17,9 +17,15 @@ import logging
 
 from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts
 from revenium_middleware._core.call_context import CallContext
+from revenium_middleware._core.config import is_capture_prompts_enabled
 from revenium_middleware._core.failed_calls import exception_in_flight, failure_of
+from revenium_middleware._core.streamed_reply import StreamedReply
 
 logger = logging.getLogger("revenium_middleware.anthropic")
+
+
+def _attribute_reader(node):
+    return lambda name, default: getattr(node, name, default)
 
 
 class StreamUsageState:
@@ -50,7 +56,7 @@ class StreamUsageState:
         self.stop_reason = None
         self.first_event_time_dt = None
         self.saw_message_start = False
-        self.accumulated_text = []
+        self.reply = StreamedReply(is_capture_prompts_enabled())
         self.failure = None
         self._outer = exception_in_flight()
         self._call_context = CallContext()
@@ -83,11 +89,12 @@ class StreamUsageState:
                 stop_reason = getattr(delta, "stop_reason", None) if delta is not None else None
                 if stop_reason:
                     self.stop_reason = stop_reason
+            elif keep_text and event_type == "content_block_start":
+                self.reply.start_messages_block(getattr(event, "index", None),
+                                                _attribute_reader(getattr(event, "content_block", None)))
             elif keep_text and event_type == "content_block_delta":
-                delta = getattr(event, "delta", None)
-                text = getattr(delta, "text", None) if delta is not None else None
-                if text:
-                    self.accumulated_text.append(text)
+                self.reply.add_messages_delta(getattr(event, "index", None),
+                                              _attribute_reader(getattr(event, "delta", None)))
         except Exception as e:
             logger.debug("Error ingesting stream event for metering: %s", e)
 

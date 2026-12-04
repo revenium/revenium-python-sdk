@@ -75,6 +75,9 @@ class StubOpenAI:
         self.content = "hi"
         self.omit_null_fields = False
         self.ignore_include_usage = False
+        self.text_model = TEXT_MODEL
+        self.usage_chunk_model = None
+        self.text_answers_by_prompt = {}
         self.bodies = []
         self.closed_streams = 0
         self._lock = threading.Lock()
@@ -118,16 +121,23 @@ class StubOpenAI:
         return not self.ignore_include_usage and bool((body.get("stream_options") or {}).get("include_usage"))
 
     def _text_completion(self, response_id, body, usage, http):
-        base = {"id": response_id, "object": "text_completion", "created": 1, "model": TEXT_MODEL}
+        prompts = body.get("prompt")
+        prompt_count = len(prompts) if isinstance(prompts, list) else 1
+        single_prompt = prompts[0] if isinstance(prompts, list) and prompt_count == 1 else prompts
+        text_model, usage = (self.text_answers_by_prompt.get(single_prompt, (self.text_model, usage))
+                             if isinstance(single_prompt, str) else (self.text_model, usage))
+        base = {"id": response_id, "object": "text_completion", "created": 1, "model": text_model}
 
-        def choice(text, finish_reason):
-            return {"index": 0, "text": text, "logprobs": None, "finish_reason": finish_reason}
+        def choice(text, finish_reason, index=0):
+            return {"index": index, "text": text, "logprobs": None, "finish_reason": finish_reason}
 
         if not body.get("stream"):
-            return http.Response(200, json=dict(base, choices=[choice(self.content, "stop")], usage=usage))
+            choices = [choice(self.content, "stop", index) for index in range(prompt_count)]
+            return http.Response(200, json=dict(base, choices=choices, usage=usage))
         events = [dict(base, choices=[choice("hi", None)]), dict(base, choices=[choice("", "stop")])]
         if self._usage_requested(body):
-            events.append(dict(base, choices=[], usage=usage))
+            usage_chunk_model = text_model if self.usage_chunk_model is None else self.usage_chunk_model
+            events.append(dict(base, model=usage_chunk_model, choices=[], usage=usage))
         return self._closing_event_stream(_sse(events), http)
 
     def _closing_event_stream(self, body, http):
@@ -200,12 +210,23 @@ class StubAnthropic:
         model = langchain_anthropic.ChatAnthropic(model=ANTHROPIC_ALIAS, max_tokens=16, max_retries=0,
                                                   api_key="sk-ant-test", base_url=f"http://{ANTHROPIC_HOST}",
                                                   **kwargs)
-        client_kwargs = dict(api_key="sk-ant-test", base_url=f"http://{ANTHROPIC_HOST}", max_retries=0)
-        model.__dict__["_client"] = anthropic.Anthropic(
-            http_client=httpx2.Client(transport=httpx2.MockTransport(self._respond)), **client_kwargs)
-        model.__dict__["_async_client"] = anthropic.AsyncAnthropic(
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self._respond)), **client_kwargs)
+        model.__dict__["_client"], model.__dict__["_async_client"] = self._clients()
         return model
+
+    def text(self, **kwargs):
+        model = langchain_anthropic.AnthropicLLM(model=ANTHROPIC_ALIAS, max_tokens=16, max_retries=0,
+                                                 api_key="sk-ant-test", **kwargs)
+        model.client, model.async_client = self._clients()
+        return model
+
+    def _clients(self):
+        client_kwargs = dict(api_key="sk-ant-test", base_url=f"http://{ANTHROPIC_HOST}", max_retries=0)
+        return (
+            anthropic.Anthropic(http_client=httpx2.Client(transport=httpx2.MockTransport(self._respond)),
+                                **client_kwargs),
+            anthropic.AsyncAnthropic(http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self._respond)),
+                                     **client_kwargs),
+        )
 
 
 def _run_now(coroutine):
@@ -895,10 +916,23 @@ def openai_text(**kwargs):
     return wrap(langchain_openai.OpenAI(model=TEXT_MODEL, api_key="sk-test", max_retries=0, **kwargs))
 
 
-def azure_text(api_version="2024-10-21", **kwargs):
-    return wrap(langchain_openai.AzureOpenAI(model=TEXT_MODEL, azure_deployment="instruct-dep",
-                                             api_version=api_version, azure_endpoint=f"https://{AZURE_HOST}",
-                                             api_key="sk-test", max_retries=0, **kwargs))
+AZURE_DEPLOYMENT = "instruct-dep"
+
+
+def azure_text(api_version="2024-10-21", model=TEXT_MODEL, **kwargs):
+    """An AzureOpenAI text model on the stub; ``model=None`` builds it without a model."""
+    if model is not None:
+        kwargs["model"] = model
+    kwargs.setdefault("azure_deployment", AZURE_DEPLOYMENT)
+    return wrap(langchain_openai.AzureOpenAI(api_version=api_version,
+                                             azure_endpoint=f"https://{AZURE_HOST}", api_key="sk-test",
+                                             max_retries=0, **kwargs))
+
+
+def azure_text_on_a_deployment_url():
+    """An AzureOpenAI text model whose base URL already names the deployment, so it has no deployment name."""
+    return wrap(langchain_openai.AzureOpenAI(base_url=f"https://{AZURE_HOST}/openai/deployments/{AZURE_DEPLOYMENT}",
+                                             api_version="2024-10-21", api_key="sk-test", max_retries=0))
 
 
 def text_stream(model):
@@ -964,9 +998,7 @@ class TestTextCompletionClasses:
         pytest.param(text_stream, {}, id="stream"),
         pytest.param(text_astream, {}, id="astream"),
         pytest.param(text_invoke, {"streaming": True}, id="invoke-streaming-true"),
-        pytest.param(text_ainvoke, {"streaming": True}, id="ainvoke-streaming-true", marks=pytest.mark.xfail(
-            strict=True, reason="langchain-core's BaseLLM.agenerate starts each run in its own asyncio.gather task, "
-                                "so the run's published metadata never reaches the client call")),
+        pytest.param(text_ainvoke, {"streaming": True}, id="ainvoke-streaming-true"),
     ])
     @pytest.mark.parametrize("build, provider", [
         pytest.param(openai_text, "OPENAI", id="openai"),
@@ -1041,6 +1073,53 @@ class TestTextCompletionClasses:
         assert "stream_options" not in openai_stub.bodies[0]
         assert records == []
 
+    def test_a_bare_async_client_stream_after_a_streamed_text_ainvoke_is_left_alone(self, openai_stub, records):
+        async def ainvoke_then_call_the_client_directly():
+            assert await openai_text(streaming=True).ainvoke("a") == "hi"
+            client = openai_sdk.AsyncOpenAI(api_key="sk-test", max_retries=0)
+            stream = await client.completions.create(model=TEXT_MODEL, prompt="b", stream=True)
+            return [chunk async for chunk in stream]
+
+        chunks = asyncio.run(ainvoke_then_call_the_client_directly())
+
+        assert [chunk.choices[0].text for chunk in chunks] == ["hi", ""]
+        assert openai_stub.bodies[0]["stream_options"] == {"include_usage": True}
+        assert "stream_options" not in openai_stub.bodies[1]
+        assert len(records) == 1, records
+
+    @pytest.mark.parametrize("build", [openai_text, azure_text], ids=["openai", "azure"])
+    def test_a_streamed_text_ainvoke_that_gets_usage_warns_of_no_missing_usage(
+            self, openai_stub, records, caplog, build):
+        with caplog.at_level("WARNING", logger="revenium_middleware"):
+            assert text_ainvoke(build(streaming=True)) == "hi"
+
+        assert NO_USAGE_WARNING not in caplog.text
+        assert len(records) == 1, records
+
+    def test_concurrent_streamed_text_ainvoke_calls_each_keep_their_own_usage(self, openai_stub, records):
+        openai_stub.usage_chunk_model = ""
+        openai_stub.text_answers_by_prompt = {
+            "a": (SERVED_TEXT_MODEL, {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}),
+            "b": (ANTHROPIC_DATED, {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40}),
+        }
+        model_a = wrap(azure_text(streaming=True), usage_metadata={"traceId": "trace-a"})
+        model_b = wrap(azure_text(streaming=True), usage_metadata={"traceId": "trace-b"})
+
+        async def both():
+            return await asyncio.gather(model_a.ainvoke("a"), model_b.ainvoke("b"))
+
+        assert asyncio.run(both()) == ["hi", "hi"]
+
+        assert len(records) == 2, records
+        by_trace = {record["trace_id"]: record for record in records}
+        assert {trace: (record["input_token_count"], record["output_token_count"], record["model"])
+                for trace, record in by_trace.items()} == {
+            "trace-a": (3, 1, SERVED_TEXT_MODEL),
+            "trace-b": (30, 10, ANTHROPIC_DATED),
+        }
+        assert all(record["is_streamed"] is True for record in records)
+        assert [body["stream_options"] for body in openai_stub.bodies] == [{"include_usage": True}] * 2
+
     def test_an_old_azure_api_version_text_stream_gets_no_stream_options(self, openai_stub, records, caplog):
         """Azure refuses stream_options before api-version 2024-09-01-preview, so it is never sent there."""
         with caplog.at_level("WARNING", logger="revenium_middleware"):
@@ -1049,6 +1128,20 @@ class TestTextCompletionClasses:
         assert "stream_options" not in openai_stub.bodies[0]
         assert records == []
         assert NO_USAGE_WARNING in caplog.text
+
+    def test_the_stream_options_opt_out_reaches_a_text_stream(self, openai_stub, records, monkeypatch):
+        monkeypatch.setenv("REVENIUM_OPENAI_OMIT_STREAM_OPTIONS", "true")
+
+        assert text_stream(openai_text()) == "hi"
+
+        assert "stream_options" not in openai_stub.bodies[0]
+        assert records == []
+
+    def test_a_text_streams_own_stream_options_none_is_sent_as_written(self, openai_stub, records):
+        assert text_stream(openai_text(model_kwargs={"stream_options": None})) == "hi"
+
+        assert openai_stub.bodies[0]["stream_options"] is None
+        assert records == []
 
     def test_a_custom_streamed_text_model_without_capture_still_sends_no_record(self, records, caplog):
         with caplog.at_level("WARNING", logger="revenium_middleware"):
@@ -1072,6 +1165,119 @@ class TestTextCompletionClasses:
         assert text_invoke(wrap(RawResponseTextModel())) == "hi"
 
         assert "stream_options" not in openai_stub.bodies[0]
+
+
+SERVED_TEXT_MODEL = "claude-haiku-4-5-20251001"
+
+
+class TestAzureTextCompletionRecordsTheModelAzureServed:
+    """An AzureOpenAI text model's deployment decides which model answers, so its record names the model Azure
+    reports having served rather than the model name LangChain was built with."""
+
+    @pytest.mark.parametrize("call, build_kwargs", [
+        pytest.param(text_invoke, {}, id="invoke"),
+        pytest.param(text_stream, {}, id="stream"),
+        pytest.param(text_astream, {}, id="astream"),
+        pytest.param(text_invoke, {"streaming": True}, id="invoke-streaming-true"),
+        pytest.param(text_ainvoke, {}, id="ainvoke"),
+    ])
+    def test_an_azure_text_completion_call_records_the_model_azure_served(
+            self, openai_stub, records, call, build_kwargs):
+        openai_stub.text_model = SERVED_TEXT_MODEL
+        openai_stub.usage_chunk_model = ""
+
+        assert call(azure_text(**build_kwargs)) == "hi"
+
+        assert len(records) == 1, records
+        assert records[0]["model"] == SERVED_TEXT_MODEL
+
+    def test_a_served_azure_spelling_is_recorded_under_the_name_the_direct_azure_wrap_uses(
+            self, openai_stub, records):
+        openai_stub.text_model = "gpt-35-turbo-instruct-0914"
+
+        assert text_invoke(azure_text(model=OPENAI_ALIAS)) == "hi"
+
+        assert len(records) == 1, records
+        assert records[0]["model"] == TEXT_MODEL
+
+    @pytest.mark.parametrize("build, expected", [
+        pytest.param(lambda: azure_text(model=None), AZURE_DEPLOYMENT, id="no-model-records-the-deployment"),
+        pytest.param(lambda: azure_text(model=None, azure_deployment="my-gpt35-instruct"), TEXT_MODEL,
+                     id="a-deployment-named-for-its-family-records-the-family"),
+        pytest.param(lambda: azure_text(model=OPENAI_ALIAS), OPENAI_ALIAS, id="caller-set-model-wins"),
+        pytest.param(azure_text_on_a_deployment_url, TEXT_MODEL, id="deployment-in-the-url-records-the-model-name"),
+    ])
+    def test_an_azure_text_completion_without_a_served_model_records_the_set_model_else_the_deployment(
+            self, openai_stub, records, build, expected):
+        openai_stub.text_model = ""
+
+        assert text_invoke(build()) == "hi"
+
+        assert len(records) == 1, records
+        assert records[0]["model"] == expected
+
+    @pytest.mark.parametrize("generate", [
+        pytest.param(lambda model, prompts: model.generate(prompts), id="generate"),
+        pytest.param(lambda model, prompts: asyncio.run(model.agenerate(prompts)), id="agenerate"),
+    ])
+    def test_every_run_of_a_batched_azure_text_generate_records_the_served_model(
+            self, openai_stub, records, generate):
+        openai_stub.text_model = SERVED_TEXT_MODEL
+
+        result = generate(azure_text(), ["a", "b"])
+
+        assert [generation[0].text for generation in result.generations] == ["hi", "hi"]
+        assert len(openai_stub.ids) == 1
+        assert [record["model"] for record in records] == [SERVED_TEXT_MODEL]
+
+    @pytest.mark.parametrize("prompts, build_kwargs, requests", [
+        pytest.param(["a", "b", "c"], {"batch_size": 1}, 3, id="three-prompts-one-per-request"),
+        pytest.param([str(n) for n in range(21)], {}, 2, id="one-prompt-past-the-default-batch-size"),
+    ])
+    def test_a_generate_split_into_several_requests_records_the_served_model(
+            self, openai_stub, records, prompts, build_kwargs, requests):
+        openai_stub.text_model = SERVED_TEXT_MODEL
+
+        result = azure_text(**build_kwargs).generate(prompts)
+
+        assert len(result.generations) == len(prompts)
+        assert len(openai_stub.ids) == requests
+        assert [record["model"] for record in records] == [SERVED_TEXT_MODEL]
+
+    @pytest.mark.parametrize("served_model, calls", [
+        pytest.param("foundry-model-logged-on-one-call", 1, id="one-call"),
+        pytest.param("foundry-model-logged-on-two-calls", 2, id="two-calls"),
+    ])
+    def test_an_unrecognised_served_model_is_logged_once(self, openai_stub, records, caplog, served_model, calls):
+        openai_stub.text_model = served_model
+
+        with caplog.at_level("WARNING"):
+            for _ in range(calls):
+                assert text_invoke(azure_text()) == "hi"
+
+        assert [record["model"] for record in records] == [served_model] * calls
+        assert len([line for line in caplog.records
+                    if line.levelname == "WARNING" and served_model in line.getMessage()]) == 1
+
+    def test_an_old_azure_api_version_text_stream_still_sends_no_record_whatever_model_is_served(
+            self, openai_stub, records, caplog):
+        openai_stub.text_model = SERVED_TEXT_MODEL
+
+        with caplog.at_level("WARNING", logger="revenium_middleware"):
+            assert text_stream(azure_text(api_version="2024-05-01-preview")) == "hi"
+
+        assert records == []
+        assert NO_USAGE_WARNING in caplog.text
+
+    @pytest.mark.parametrize("call", [text_invoke, text_stream], ids=["invoke", "stream"])
+    def test_an_openai_text_completion_call_still_records_its_configured_model_not_the_served_one(
+            self, openai_stub, records, call):
+        openai_stub.text_model = "gpt-3.5-turbo-instruct-0914"
+
+        assert call(openai_text()) == "hi"
+
+        assert len(records) == 1, records
+        assert records[0]["model"] == TEXT_MODEL
 
 
 CALLBACK_METADATA = {
@@ -1165,6 +1371,32 @@ class TestCallbackMetadataOnTheTransportRecord:
         assert_callback_attribution(
             assert_one_record(anthropic_stub, records, provider="ANTHROPIC", streamed=streamed, transport=True))
 
+    @pytest.mark.parametrize("call", [text_invoke, text_ainvoke], ids=["invoke", "ainvoke"])
+    def test_anthropic_text_model(self, anthropic_stub, records, call):
+        assert call(anthropic_stub.text(callbacks=[attributed_handler()])) == "hi"
+        assert_callback_attribution(
+            assert_one_record(anthropic_stub, records, provider="ANTHROPIC", streamed=False, transport=True))
+
+    def test_a_batched_anthropic_text_agenerate_lends_no_prompt_another_prompts_attribution(
+            self, anthropic_stub, records):
+        per_prompt_handlers = [[ReveniumCallbackHandler(usage_metadata={**CALLBACK_METADATA, "traceId": f"trace-{p}"})]
+                               for p in ("a", "b")]
+
+        asyncio.run(anthropic_stub.text().agenerate(["a", "b"], callbacks=per_prompt_handlers))
+
+        assert len(records) == 2, records
+        trace_by_call = {record["transaction_id"]: record.get("trace_id") for record in records}
+        assert trace_by_call[anthropic_stub.ids[0]] in (None, "trace-a")
+        assert trace_by_call[anthropic_stub.ids[1]] in (None, "trace-b")
+
+    def test_a_batched_anthropic_text_agenerate_with_one_handler_carries_it_on_every_record(
+            self, anthropic_stub, records):
+        asyncio.run(anthropic_stub.text(callbacks=[attributed_handler()]).agenerate(["a", "b"]))
+
+        assert len(records) == 2, records
+        for record in records:
+            assert_callback_attribution(record)
+
     @pytest.mark.usefixtures("without_anthropic_middleware")
     def test_the_callback_record_still_carries_it_when_no_transport_meters(self, anthropic_stub, records):
         assert invoke(anthropic_stub.chat(callbacks=[attributed_handler()])) == "hi"
@@ -1254,6 +1486,31 @@ class TestCallbackMetadataPublication:
         assert take_callback_metadata(OPENAI) == {"traceId": "second"}
         assert take_callback_metadata(OPENAI) == {"traceId": "first"}
         assert take_callback_metadata(OPENAI) == {}
+
+    def test_a_text_completion_served_model_marks_every_run_of_the_batch_it_answers(self):
+        from revenium_middleware._core.call_ownership import mark_text_completion_served_model
+
+        first = publish_callback_metadata({}, frozenset({OPENAI}), "first")
+        first_second_handler = publish_callback_metadata({}, frozenset({OPENAI}), "first")
+        second = publish_callback_metadata({}, frozenset({OPENAI}), "second")
+        other_provider = publish_callback_metadata({}, frozenset({ANTHROPIC}), "other")
+
+        mark_text_completion_served_model(OPENAI, "m", 2)
+
+        assert [publication.served_model for publication in (first, first_second_handler, second, other_provider)] \
+            == ["m", "m", "m", None]
+
+    def test_a_nested_text_completion_marks_only_its_own_run_not_the_outer_one(self):
+        from revenium_middleware._core.call_ownership import mark_text_completion_served_model
+
+        outer = publish_callback_metadata({}, frozenset({OPENAI}), "outer")
+        inner = publish_callback_metadata({}, frozenset({OPENAI}), "inner")
+
+        mark_text_completion_served_model(OPENAI, "inner-model", 1)
+        inner.withdraw()
+        mark_text_completion_served_model(OPENAI, "outer-model", 1)
+
+        assert (outer.served_model, inner.served_model) == ("outer-model", "inner-model")
 
     def test_a_withdrawn_publication_is_not_taken(self):
         publish_callback_metadata({"traceId": "t"}, frozenset({OPENAI})).withdraw()

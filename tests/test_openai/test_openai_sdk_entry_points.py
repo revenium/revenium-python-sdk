@@ -31,7 +31,9 @@ from openai.resources.responses import AsyncResponses, Responses
 from revenium_middleware._core import sse_body_tap
 from revenium_middleware.openai import middleware as mw
 
-from .responses_stream_events import TERMINAL_STATUS, MODEL, event_payloads, response_payload, usage_payload
+from .responses_stream_events import (
+    MODEL, RESPONSE_ID, TERMINAL_STATUS, event_payloads, response_payload, usage_payload,
+)
 
 RESPONSES_USAGE = usage_payload(input_tokens=11, output_tokens=7, cached_tokens=3, reasoning_tokens=2)
 CHAT_USAGE = {
@@ -143,8 +145,10 @@ class FakeOpenAI:
 
     def __init__(self, responses_terminal="response.completed", shape=in_chunks_of(BODY_CHUNK_SIZE),
                  azure=False, fail_after=None, chat_finish_reason="stop", chat_usage=None, fail_status=None,
-                 fail_message="refused", chat_content=None, first_content=None, responses_usage=None):
+                 fail_message="refused", chat_content=None, first_content=None, responses_usage=None,
+                 chunked_json=False):
         self.requests = []
+        self._chunked_json = chunked_json
         self._chat_content = chat_content
         self._first_content = first_content
         self._fail_status = fail_status
@@ -163,6 +167,13 @@ class FakeOpenAI:
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
                               stream=ChunkedBody(self._shape(body), self._fail_after))
 
+    def _json(self, payload):
+        """A JSON body; with ``chunked_json`` it is left unread until the caller reads it."""
+        if not self._chunked_json:
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, headers={"content-type": "application/json"},
+                              stream=ChunkedBody(self._shape(json.dumps(payload).encode()), self._fail_after))
+
     def __call__(self, request):
         body = json.loads(request.content or b"{}")
         self.requests.append(body)
@@ -173,7 +184,7 @@ class FakeOpenAI:
             if body.get("stream"):
                 include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
                 return self._stream(_sse(self._streamed_chat_chunks(include_usage), True))
-            return httpx.Response(200, json={
+            return self._json({
                 "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": MODEL,
                 "usage": CHAT_USAGE if self._chat_usage is None else self._chat_usage,
                 "choices": [{"index": 0, "finish_reason": "stop",
@@ -184,7 +195,7 @@ class FakeOpenAI:
                 events = event_payloads(self._responses_terminal, self._served_responses_usage())
                 return self._stream(_sse(events, False))
             status = TERMINAL_STATUS[self._responses_terminal]
-            return httpx.Response(200, json=response_payload(status=status, usage=self._served_responses_usage()))
+            return self._json(response_payload(status=status, usage=self._served_responses_usage()))
         return httpx.Response(404, json={"error": "unrouted"})
 
     def _served_responses_usage(self):
@@ -396,6 +407,35 @@ def async_responses_streaming_response_stream(fake, options):
     return asyncio.run(go())
 
 
+# The same wrappers without stream=True: the caller reads a JSON body itself.
+
+def _open_async_chat_streaming_response(client):
+    return client.chat.completions.with_streaming_response.create(**CHAT_REQUEST)
+
+
+def _open_async_chat_parse_streaming_response(client):
+    return client.chat.completions.with_streaming_response.parse(**CHAT_REQUEST)
+
+
+def _open_async_responses_streaming_response(client):
+    return client.responses.with_streaming_response.create(**RESPONSES_REQUEST)
+
+
+def _parsed_from(open_response):
+    def call(fake, _options):
+        async def go():
+            async with open_response(fake.async_client()) as response:
+                return [await response.parse()]
+        return asyncio.run(go())
+    call.__name__ = open_response.__name__.replace("_open_", "")
+    return call
+
+
+async_chat_streaming_response = _parsed_from(_open_async_chat_streaming_response)
+async_chat_parse_streaming_response = _parsed_from(_open_async_chat_parse_streaming_response)
+async_responses_streaming_response = _parsed_from(_open_async_responses_streaming_response)
+
+
 @dataclass(frozen=True)
 class Case:
     call: object
@@ -408,7 +448,9 @@ class Case:
 
 CHAT_OPTIONS = {"include_usage": True}
 RESPONSES_OPTIONS = {"include_obfuscation": False}
-NON_STREAMED = [sync_chat_create, async_chat_create, sync_responses_create, async_responses_create]
+NON_STREAMED = [sync_chat_create, async_chat_create, sync_responses_create, async_responses_create,
+                async_chat_streaming_response, async_chat_parse_streaming_response,
+                async_responses_streaming_response]
 RAW_STREAMED_CHAT = [sync_chat_raw_stream, sync_chat_streaming_response_stream,
                      async_chat_raw_stream, async_chat_streaming_response_stream]
 RAW_STREAMED_RESPONSES = [sync_responses_raw_stream, sync_responses_streaming_response_stream,
@@ -654,6 +696,170 @@ def test_unread_streaming_response_sends_no_record(payloads):
     assert payloads == []
 
 
+# ---- async with_streaming_response calls that are not streamed ---------------
+
+UNSTREAMED_ASYNC_STREAMING_RESPONSES = [
+    pytest.param(_open_async_chat_streaming_response, CHAT_USAGE, "chatcmpl-1", id="chat-create"),
+    pytest.param(_open_async_chat_parse_streaming_response, CHAT_USAGE, "chatcmpl-1", id="chat-parse"),
+    pytest.param(_open_async_responses_streaming_response, RESPONSES_USAGE, RESPONSE_ID, id="responses-create"),
+]
+UNSTREAMED_OPENERS = [pytest.param(param.values[0], id=param.id) for param in UNSTREAMED_ASYNC_STREAMING_RESPONSES]
+
+
+async def _parse(response):
+    return await response.parse()
+
+
+async def _read(response):
+    return await response.read()
+
+
+async def _json(response):
+    return await response.json()
+
+
+def _as_seen(value):
+    return value.model_dump() if hasattr(value, "model_dump") else value
+
+
+def _token_counts(usage):
+    return (usage.get("prompt_tokens", usage.get("input_tokens")),
+            usage.get("completion_tokens", usage.get("output_tokens")),
+            usage["total_tokens"])
+
+
+def _read_by_the_caller(fake, open_response, reader, payloads):
+    """What the caller read, and how many records were sent before its read."""
+    async def go():
+        async with open_response(fake.async_client()) as response:
+            sent_before_the_read = len(payloads)
+            return sent_before_the_read, await reader(response)
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("reader", [_parse, _read, _json], ids=["parse", "read", "json"])
+@pytest.mark.parametrize("open_response, usage, transaction_id", UNSTREAMED_ASYNC_STREAMING_RESPONSES)
+def test_an_unstreamed_async_streaming_response_sends_one_record_when_the_caller_reads_it(
+        open_response, usage, transaction_id, reader, payloads, recwarn):
+    with patch.object(mw, "is_selective_metering_enabled", return_value=True):
+        _, baseline = _read_by_the_caller(FakeOpenAI(chunked_json=True), open_response, reader, payloads)
+    assert payloads == []
+
+    sent_before_the_read, seen = _read_by_the_caller(FakeOpenAI(chunked_json=True), open_response, reader, payloads)
+    gc.collect()
+
+    assert sent_before_the_read == 0
+    assert len(payloads) == 1
+    sent = payloads[0]
+    assert (sent["input_token_count"], sent["output_token_count"], sent["total_token_count"]) == \
+        _token_counts(usage)
+    assert sent["transaction_id"] == transaction_id
+    assert _as_seen(seen) == _as_seen(baseline)
+    assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+@pytest.mark.parametrize("open_response", UNSTREAMED_OPENERS)
+def test_an_unread_async_streaming_response_sends_no_record(open_response, payloads):
+    async def go():
+        async with open_response(FakeOpenAI(chunked_json=True).async_client()) as response:
+            pass
+        return response
+
+    response = asyncio.run(go())
+    gc.collect()
+
+    assert response.http_response.is_stream_consumed is False
+    assert payloads == []
+
+
+async def _parse_then_read(response):
+    await response.parse()
+    return await response.read()
+
+
+@pytest.mark.parametrize("open_response", UNSTREAMED_OPENERS)
+def test_an_async_streaming_response_read_twice_sends_one_record(open_response, payloads):
+    _read_by_the_caller(FakeOpenAI(chunked_json=True), open_response, _parse_then_read, payloads)
+    gc.collect()
+
+    assert len(payloads) == 1
+
+
+async def _first_piece_then_stop(response):
+    pieces = response.iter_bytes()
+    first = await pieces.__anext__()
+    await pieces.aclose()
+    return first
+
+
+async def _every_raw_piece(response):
+    return [piece async for piece in response.http_response.aiter_raw()]
+
+
+@pytest.mark.parametrize("reader", [_first_piece_then_stop, _every_raw_piece],
+                         ids=["iter_bytes-abandoned", "aiter_raw"])
+@pytest.mark.parametrize("open_response", UNSTREAMED_OPENERS)
+def test_an_async_streaming_response_body_abandoned_part_way_or_read_raw_sends_no_record(
+        open_response, reader, payloads):
+    _read_by_the_caller(FakeOpenAI(chunked_json=True), open_response, reader, payloads)
+    gc.collect()
+
+    assert payloads == []
+
+
+@pytest.mark.parametrize("open_response", UNSTREAMED_OPENERS)
+def test_an_async_streaming_response_cut_off_mid_body_sends_no_record(open_response, payloads):
+    with pytest.raises(Exception):
+        _read_by_the_caller(FakeOpenAI(chunked_json=True, fail_after=1), open_response, _parse, payloads)
+    gc.collect()
+
+    assert payloads == []
+
+
+def test_a_queued_background_response_read_through_async_streaming_response_is_left_unrecorded(payloads, caplog):
+    body = json.dumps(response_payload(status="queued", usage=None, with_output=False)).encode()
+
+    async def queued(request):
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=ChunkedBody([body]))
+
+    client = AsyncOpenAI(api_key="sk-test", base_url="https://api.openai.test/v1",
+                         http_client=httpx.AsyncClient(transport=httpx.MockTransport(queued)))
+
+    async def go():
+        async with client.responses.with_streaming_response.create(**RESPONSES_REQUEST, background=True) as response:
+            return await response.parse()
+
+    with caplog.at_level(logging.WARNING, logger="revenium_middleware"):
+        parsed = asyncio.run(go())
+
+    assert parsed.status == "queued"
+    assert payloads == []
+    assert caplog.records == []
+    assert mw._pending_background_responses.take(RESPONSE_ID) is None
+
+
+@pytest.mark.parametrize("open_response", UNSTREAMED_OPENERS)
+def test_an_async_streaming_response_read_after_its_idempotency_block_closed_keeps_that_key(
+        open_response, mock_revenium_client):
+    from revenium_middleware import idempotency_key
+    from revenium_middleware._core.metering_pool import wait_until_idle
+
+    async def go():
+        manager = open_response(FakeOpenAI(chunked_json=True).async_client())
+        with idempotency_key("k"):
+            response = await manager.__aenter__()
+        try:
+            await response.parse()
+        finally:
+            await manager.__aexit__(None, None, None)
+
+    asyncio.run(go())
+    assert wait_until_idle(10)
+
+    sent = [call.kwargs for call in mock_revenium_client.ai.create_completion.call_args_list]
+    assert [record["extra_headers"]["Idempotency-Key"] for record in sent] == ["k"]
+
+
 def _azure_raw_stream(fake):
     return list(fake.azure_client().chat.completions.with_raw_response.create(**CHAT_REQUEST, stream=True).parse())
 
@@ -688,6 +894,79 @@ def test_azure_stream_meters_once(call, payloads):
     call(FakeOpenAI(azure=True))
 
     _assert_one_azure_record(payloads)
+
+
+def _azure_create(fake):
+    return [fake.azure_client().chat.completions.create(**CHAT_REQUEST)]
+
+
+def _async_azure_create(fake):
+    async def go():
+        return [await fake.async_azure_client().chat.completions.create(**CHAT_REQUEST)]
+    return asyncio.run(go())
+
+
+AZURE_CHAT_CALLS = [_azure_create, _async_azure_create, _azure_stream, _async_azure_stream]
+
+
+@pytest.fixture
+def azure_deployment(monkeypatch):
+    from revenium_middleware.openai.azure_model_resolver import clear_model_cache
+
+    clear_model_cache()
+    yield lambda name: monkeypatch.setitem(globals(), "MODEL", name)
+    clear_model_cache()
+
+
+def _warnings_naming(caplog, deployment_name):
+    return [record for record in caplog.records
+            if record.levelno >= logging.WARNING and deployment_name in record.getMessage()]
+
+
+@pytest.mark.parametrize("call", AZURE_CHAT_CALLS, ids=lambda c: c.__name__)
+def test_unmatched_azure_deployment_is_warned_about_once(call, azure_deployment, payloads, caplog):
+    azure_deployment("prod-o4")
+
+    with caplog.at_level(logging.DEBUG, logger="revenium_middleware.extension"):
+        for _ in range(3):
+            call(FakeOpenAI(azure=True))
+
+    assert [payload["model"] for payload in payloads] == ["prod-o4"] * 3
+    assert len(_warnings_naming(caplog, "prod-o4")) == 1
+
+
+def test_unmatched_azure_deployment_is_warned_about_once_across_every_chat_path(
+        azure_deployment, payloads, caplog):
+    azure_deployment("acme-prod-chat")
+
+    with caplog.at_level(logging.WARNING, logger="revenium_middleware.extension"):
+        for call in AZURE_CHAT_CALLS:
+            call(FakeOpenAI(azure=True))
+
+    assert [payload["model"] for payload in payloads] == ["acme-prod-chat"] * len(AZURE_CHAT_CALLS)
+    assert len(_warnings_naming(caplog, "acme-prod-chat")) == 1
+
+
+def test_each_unmatched_azure_deployment_name_is_warned_about_once(azure_deployment, payloads, caplog):
+    with caplog.at_level(logging.WARNING, logger="revenium_middleware.extension"):
+        for name in ("prod-o4", "acme-o2-chat", "prod-o4", "acme-o2-chat"):
+            azure_deployment(name)
+            _azure_create(FakeOpenAI(azure=True))
+
+    assert [payload["model"] for payload in payloads] == ["prod-o4", "acme-o2-chat"] * 2
+    assert len(_warnings_naming(caplog, "prod-o4")) == 1
+    assert len(_warnings_naming(caplog, "acme-o2-chat")) == 1
+
+
+def test_matched_azure_deployment_logs_no_warning(azure_deployment, payloads, caplog):
+    azure_deployment("prod-gpt-4o-search-preview")
+
+    with caplog.at_level(logging.WARNING, logger="revenium_middleware.extension"):
+        for call in AZURE_CHAT_CALLS:
+            call(FakeOpenAI(azure=True))
+
+    assert [payload["model"] for payload in payloads] == ["gpt-4o-search-preview"] * len(AZURE_CHAT_CALLS)
+    assert _warnings_naming(caplog, "prod-gpt-4o-search-preview") == []
 
 
 def test_raw_response_detection(payloads):

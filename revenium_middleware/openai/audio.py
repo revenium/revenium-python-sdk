@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, NamedTuple, Optional
 
 from revenium_middleware import merge_metadata, run_async_in_thread, shutdown_event
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.enforcement import check_enforcement
 from revenium_middleware._core.fields import (
     extract_agentic_job_fields,
@@ -117,7 +118,7 @@ def _model_and_provider(call: _AudioCall) -> Dict[str, Any]:
     labels = dict(get_provider_metadata(provider))
     model = call.request.get("model")
     if is_azure_provider(provider) and model:
-        model = resolve_azure_model_name(model, getattr(call.client_instance, "base_url", None), {})
+        model = resolve_azure_model_name(model)
     labels["model"] = str(model)
     return labels
 
@@ -253,6 +254,8 @@ def _send(record: Dict[str, Any]) -> None:
             return
         try:
             submit_ai_event("audio", record)
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             if not shutdown_event.is_set():
                 logger.error("REVENIUM FAILURE: OpenAI audio record not sent: %s; args were: %s",

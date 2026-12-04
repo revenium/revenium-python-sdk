@@ -839,6 +839,23 @@ def test_anthropic_text_model_is_checked_once_by_its_wrap(seed, monkeypatch):
         ("ANTHROPIC", "claude-text-agent")]
 
 
+def test_anthropic_text_model_ainvoke_is_checked_once_with_the_callers_agent(seed, monkeypatch):
+    """An async call on an AnthropicLLM is checked by the Anthropic wrap with the
+    agent the LangChain handler carries, exactly as the sync invoke is."""
+    from langchain_anthropic.llms import AnthropicLLM
+
+    model = AnthropicLLM(model=calls.ANTHROPIC_MODEL, api_key="stub", max_tokens=5, max_retries=0,
+                         callbacks=[_langchain_handler("claude-text-agent")])
+    model.async_client = calls._async_anthropic()
+    seed(cap(scoped("AGENT", "IS", "nobody")))
+    checks = record_cap_checks(monkeypatch)
+
+    asyncio.run(model.ainvoke("hi"))
+
+    assert [(check.provider, check.usage_metadata.get("agent")) for check in checks] == [
+        ("ANTHROPIC", "claude-text-agent")]
+
+
 OPENAI_ONLY_PERPLEXITY_PROBE = r"""
 import json, os, sys
 sys.path.insert(0, sys.argv[1])

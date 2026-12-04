@@ -6,14 +6,21 @@ whichever job was open when the stream finished: the next request's job and
 key, or none at all once the request's block had closed. An OpenAI stream
 abandoned without ``close()`` took the job of whichever request happened to
 run the garbage collector.
+
+A streamed LangChain call on a model only the LangChain callback records keeps
+the job and key that were active when its first chunk was read, which is when
+LangChain starts the run (BACK-4436).
 """
+import asyncio
 import contextvars
 import gc
+import itertools
 import threading
 from types import SimpleNamespace
 
 import pytest
 
+import revenium_middleware
 from revenium_middleware._core import metering, metering_pool
 from revenium_middleware._core.context import (
     _agentic_job_context, _idempotency_key_context, next_idempotency_key, set_agentic_job_fields,
@@ -21,8 +28,8 @@ from revenium_middleware._core.context import (
 )
 
 from .test_metering_key_switch import (  # noqa: F401  keys is a fixture
-    NOW, STREAM_SITES, anthropic_kwargs, anthropic_messages, drain, gemini_chunk, keys, ollama_chunks,
-    openai_chunks, openai_completion,
+    KEY_A, KEY_B, NOW, STREAM_SITES, anthropic_kwargs, anthropic_messages, drain, gemini_chunk, keys,
+    ollama_chunks, only_scoped_keys, openai_chunks, openai_completion, records, records_under,
 )
 
 CUSTOMER_A = {"organizationName": "CustomerA"}
@@ -86,12 +93,65 @@ def drive_bedrock_transport_stream(switch):
     list(stream)
 
 
-CALLBACK_RECORDED = pytest.mark.xfail(
-    strict=True, reason="callback-recorded models build the record at on_llm_end; out of scope, follow-up")
+def callback_only_streaming_chat_model():
+    """A streaming chat model only the LangChain callback records: no Revenium client wrap sees its calls."""
+    pytest.importorskip("langchain_core")
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+    from revenium_middleware.openai.langchain.unified_handler import UnifiedReveniumCallbackHandler
 
-SITES = {**STREAM_SITES, "perplexity": drive_perplexity_stream, "anthropic_bedrock_transport": drive_bedrock_transport_stream}
-SITE_PARAMS = [pytest.param(site, marks=CALLBACK_RECORDED) if site == "langchain_callback" else site
-               for site in sorted(SITES)]
+    def chunks():
+        yield ChatGenerationChunk(message=AIMessageChunk(content="Hel"))
+        yield ChatGenerationChunk(message=AIMessageChunk(
+            content="lo", usage_metadata={"input_tokens": 3, "output_tokens": 5, "total_tokens": 8}))
+
+    class StreamingChatStandIn(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "chat-cohere"
+
+        def _get_ls_params(self, stop=None, **kwargs):
+            return {"ls_provider": "cohere", "ls_model_name": "command-r", "ls_model_type": "chat"}
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise AssertionError("this stand-in only streams")
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            yield from chunks()
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            for chunk in chunks():
+                yield chunk
+
+    return StreamingChatStandIn(callbacks=[UnifiedReveniumCallbackHandler(usage_metadata=dict(CUSTOMER_A))])
+
+
+def drive_langchain_chat_stream(switch):
+    stream = callback_only_streaming_chat_model().stream("hi")
+    next(stream)
+    switch()
+    list(stream)
+
+
+def drive_langchain_chat_astream(switch):
+    async def read():
+        stream = callback_only_streaming_chat_model().astream("hi")
+        await stream.__anext__()
+        switch()
+        async for _chunk in stream:
+            pass
+
+    asyncio.run(read())
+
+
+SITES = {
+    **STREAM_SITES,
+    "perplexity": drive_perplexity_stream,
+    "anthropic_bedrock_transport": drive_bedrock_transport_stream,
+    "langchain_chat_stream": drive_langchain_chat_stream,
+    "langchain_chat_astream": drive_langchain_chat_astream,
+}
 
 
 def in_job_a(body):
@@ -111,7 +171,7 @@ def entering_job_b(b_blocks):
     return switch
 
 
-@pytest.mark.parametrize("site", SITE_PARAMS)
+@pytest.mark.parametrize("site", sorted(SITES))
 def test_a_stream_handed_to_another_job_is_recorded_under_the_job_and_key_it_was_created_in(site, keys):
     b_blocks = []
     a_block = in_job_a(lambda _a: SITES[site](entering_job_b(b_blocks)))
@@ -146,12 +206,129 @@ def test_a_stream_and_a_plain_call_in_one_job_get_different_keys(keys):
     assert sorted(records) == [("job-A", "idem-A", "CustomerA"), ("job-A", "idem-A:2", "CustomerA")]
 
 
-@pytest.mark.parametrize("site", SITE_PARAMS)
+@pytest.mark.parametrize("site", sorted(SITES))
 def test_a_stream_read_after_its_job_block_closed_keeps_that_job_and_key(site, keys):
     in_job_a(lambda _a: SITES[site](leave_job))
     drain()
 
     assert sent(keys.a) == [("job-A", "idem-A", "CustomerA")]
+
+
+@pytest.mark.xfail(strict=True, reason="LangChain starts the run at the first chunk read, "
+                                       "and the SDK does not patch Runnable.stream to capture earlier")
+def test_a_langchain_stream_created_in_a_job_but_first_read_after_its_block_closed_keeps_that_job(keys):
+    created = []
+    in_job_a(lambda _a: created.append(callback_only_streaming_chat_model().stream("hi")))
+    list(created[0])
+    drain()
+
+    assert sent(keys.a) == [("job-A", "idem-A", "CustomerA")]
+
+
+# --- what a LangChain stream takes when its first chunk is read ------------------
+
+SUBSCRIBER = {"id": "subscriber-from-the-decorator"}
+
+
+def delivered_subscribers(client):
+    return [kwargs.get("subscriber") for name, _args, kwargs in client.ai.method_calls
+            if name.startswith("create_")]
+
+
+def test_a_langchain_stream_returned_unread_from_a_metering_key_block_with_no_default_key_is_not_recorded(
+        only_scoped_keys):
+    created = []
+
+    def create_in_the_blocks(_a_block):
+        with revenium_middleware.metering_key(KEY_A):
+            created.append(callback_only_streaming_chat_model().stream("hi"))
+
+    in_job_a(create_in_the_blocks)
+    list(created[0])
+    drain()
+
+    every_client = [only_scoped_keys.a, only_scoped_keys.b, *only_scoped_keys.factory.built.values()]
+    assert all(records(client) == [] for client in every_client)
+    assert len(only_scoped_keys.factory.built) == 1
+
+
+def test_a_langchain_stream_returned_unread_from_a_metering_key_block_is_recorded_under_the_default_key(keys):
+    created = []
+
+    def create_in_the_blocks(_a_block):
+        with revenium_middleware.metering_key(KEY_B):
+            created.append(callback_only_streaming_chat_model().stream("hi"))
+
+    in_job_a(create_in_the_blocks)
+    list(created[0])
+    drain()
+
+    assert [(job, org) for job, _idem, org in sent(keys.a)] == [(None, "CustomerA")]
+    assert records_under(keys, KEY_B) == []
+    assert sent(keys.b) == []
+
+
+def test_a_langchain_stream_created_in_one_job_and_first_read_in_another_is_recorded_in_the_second_job(keys):
+    created = []
+    in_job_a(lambda _a: created.append(callback_only_streaming_chat_model().stream("hi")))
+
+    def read_in_job_b():
+        enter_job("B")
+        list(created[0])
+
+    contextvars.copy_context().run(read_in_job_b)
+    drain()
+
+    assert sent(keys.a) == [("job-B", "idem-B", "CustomerA")]
+    assert sent(keys.b) == []
+
+
+def test_a_langchain_stream_first_read_outside_its_revenium_metadata_function_loses_those_fields(keys):
+    @revenium_middleware.revenium_metadata(subscriber=SUBSCRIBER)
+    def answer():
+        return SimpleNamespace(body=callback_only_streaming_chat_model().stream("hi"))
+
+    list(answer().body)
+    drain()
+
+    assert [(job, org) for job, _idem, org in sent(keys.a)] == [(None, "CustomerA")]
+    assert delivered_subscribers(keys.a) == [None]
+
+
+def test_a_langchain_stream_returned_bare_from_its_revenium_metadata_function_keeps_those_fields(keys):
+    @revenium_middleware.revenium_metadata(subscriber=SUBSCRIBER)
+    def answer():
+        return callback_only_streaming_chat_model().stream("hi")
+
+    list(answer())
+    drain()
+
+    assert delivered_subscribers(keys.a) == [SUBSCRIBER]
+
+
+def test_a_langchain_stream_whose_first_chunk_is_read_inside_every_block_keeps_job_key_and_fields(
+        only_scoped_keys):
+    @revenium_middleware.revenium_metadata(subscriber=SUBSCRIBER)
+    def first_chunk_read_inside_the_function():
+        stream = callback_only_streaming_chat_model().stream("hi")
+        first = next(stream)
+        return itertools.chain([first], stream)
+
+    def request():
+        with revenium_middleware.metering_key(KEY_A), revenium_middleware.idempotency_key("idem-A"):
+            set_agentic_job_fields(job_id="job-A")
+            stream = first_chunk_read_inside_the_function()
+            leave_job()
+        return stream
+
+    stream = contextvars.copy_context().run(request)
+    list(stream)
+    drain()
+
+    under_key_a = [client for (key, _url), client in only_scoped_keys.factory.built.items() if key == KEY_A]
+    assert [sent(client) for client in under_key_a] == [[("job-A", "idem-A", "CustomerA")]]
+    assert [delivered_subscribers(client) for client in under_key_a] == [[SUBSCRIBER]]
+    assert records(only_scoped_keys.a) == records(only_scoped_keys.b) == []
 
 
 # --- a stream dropped without close() and collected on another thread -------------

@@ -12,13 +12,15 @@ import requests
 import json
 import unicodedata
 import urllib.parse
-from typing import Dict, Any, Optional, List, Tuple
+from collections.abc import Mapping
+from contextlib import closing
+from typing import Dict, Any, Iterator, Optional, List, Tuple
 
 from griptape.drivers.prompt.base_prompt_driver import BasePromptDriver
+from griptape.common import DeltaMessage, TextDeltaMessageContent
 from griptape.common.prompt_stack.prompt_stack import PromptStack
 from griptape.common.prompt_stack.messages.message import Message
 from griptape.tokenizers import BaseTokenizer, DummyTokenizer
-from griptape.artifacts import TextArtifact
 
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 
@@ -90,6 +92,52 @@ def _chat_completions_url(proxy_url: Optional[str]) -> Optional[str]:
     return address + "/chat/completions" + separator + query
 
 
+SERVER_SENT_EVENTS_ENCODING = "utf-8"
+
+HEADER_KWARGS = frozenset({"extra_headers"})
+STREAMED_AUTH_KWARGS = frozenset({"api_key"})
+
+TokenUsage = Tuple[Optional[int], Optional[int]]
+
+
+def _warn_about_tools(prompt_stack: Optional[PromptStack]) -> None:
+    if getattr(prompt_stack, 'tools', None):
+        logger.warning(
+            "ReveniumLiteLLMDriver does not support Griptape tool calling; "
+            "configured tools will not be sent to the model. Use a Tier-1 "
+            "driver (OpenAI/Anthropic/Ollama) for tool support."
+        )
+
+
+def _raise_for_stream_error(chunk: Any, response: Any) -> None:
+    """A gateway reports a failure after the stream has started as a data event carrying an error object."""
+    if not isinstance(chunk, dict) or "error" not in chunk:
+        return
+    error = chunk["error"]
+    message = error.get("message") if isinstance(error, dict) else error
+    raise requests.HTTPError(f"The gateway's stream reported an error: {message}", response=response)
+
+
+def _gateway_chunk_parts(chunk: Dict[str, Any]) -> Tuple[Optional[str], Optional[TokenUsage]]:
+    """The text and token usage in one parsed chunk of a gateway's chat stream."""
+    choices = chunk.get("choices") or []
+    text = (choices[0].get("delta") or {}).get("content") if choices else None
+    usage = chunk.get("usage")
+    if not usage:
+        return text, None
+    return text, (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+
+
+def _litellm_chunk_parts(chunk: Any) -> Tuple[Optional[str], Optional[TokenUsage]]:
+    """The text and token usage in one chunk of a litellm.completion stream."""
+    choices = getattr(chunk, "choices", None)
+    text = choices[0].delta.content if choices else None
+    usage = getattr(chunk, "usage", None)
+    if not usage:
+        return text, None
+    return text, (getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None))
+
+
 class ReveniumLiteLLMDriver(BasePromptDriver):
     """
     LiteLLM prompt driver with Revenium usage metering.
@@ -122,8 +170,8 @@ class ReveniumLiteLLMDriver(BasePromptDriver):
     - Through the LiteLLM proxy, subscriber.id and subscriber.email are
       forwarded from a nested subscriber object; other subscriber fields have
       no header path. A tag value that cannot travel in an HTTP header (a line
-      break or control character, or text outside latin-1, or outside ASCII
-      when streaming) is dropped with a warning instead of failing the call.
+      break or control character, or text outside latin-1) is dropped with a
+      warning instead of failing the call.
       A tag whose name cannot be an HTTP header name (anything but ASCII letters,
       digits, hyphens and underscores, or a key that is not a string) is
       skipped with one warning per key instead of failing the call.
@@ -190,11 +238,7 @@ class ReveniumLiteLLMDriver(BasePromptDriver):
         self.proxy_api_key = proxy_api_key or os.getenv("LITELLM_API_KEY")
         self.proxy_timeout = proxy_timeout
         
-        # The OpenAI client adds /chat/completions to its base address itself
         self.proxy_base_url = _gateway_base_url(self.proxy_url)
-        if self.proxy_base_url != self.proxy_url:
-            logger.debug(f"Adjusted proxy base URL for OpenAI client: {self.proxy_base_url}")
-
         self.proxy_chat_completions_url = _chat_completions_url(self.proxy_url)
 
         # Check dependencies
@@ -231,8 +275,6 @@ class ReveniumLiteLLMDriver(BasePromptDriver):
         # Log proxy configuration
         if self.proxy_url:
             logger.info(f"Initialized LiteLLM driver for model: {model} via proxy: {self.proxy_url}")
-            if self.proxy_base_url != self.proxy_url:
-                logger.debug(f"OpenAI client will use base URL: {self.proxy_base_url}")
         else:
             logger.info(f"Initialized LiteLLM driver for model: {model} (direct API)")
 
@@ -253,13 +295,14 @@ class ReveniumLiteLLMDriver(BasePromptDriver):
             # Use standard LiteLLM for direct provider calls
             return self._make_litellm_call(messages, prompt_stack)
 
-    def _build_revenium_headers(self, encoding: str = "ascii") -> Dict[str, str]:
+    def _build_revenium_headers(self, encoding: str = "latin-1") -> Dict[str, str]:
         """
         Build x-revenium-* attribution headers from usage_metadata.
 
         Returns a dict containing only the x-revenium-* headers (no
         Content-Type or Authorization). Empty dict if no usage_metadata.
-        Values that the transport cannot send in ``encoding`` are dropped.
+        Values that cannot be sent in ``encoding`` are dropped; the default is
+        latin-1, the header text requests sends on both gateway calls.
         """
         metadata = strip_revenium_auth_keys(self.usage_metadata) if self.usage_metadata else {}
         tags, unsendable_keys = _attribution_tags(metadata)
@@ -279,6 +322,82 @@ class ReveniumLiteLLMDriver(BasePromptDriver):
             logger.warning(f"Usage metadata key {key!r} cannot be an HTTP header name; "
                            f"it is not sent to the LiteLLM proxy")
 
+    def _proxy_request(
+        self, messages: List[Dict[str, str]], streamed: bool
+    ) -> Tuple[Dict[str, str], Dict[str, Any]]:
+        """
+        Build the headers and JSON body of a gateway chat request.
+
+        Authorization is attached only when a key is found, so a literal
+        "Bearer None" is never sent. A caller's ``extra_headers`` travel as
+        headers but never replace Content-Type, Authorization or an
+        x-revenium-* header. A streamed request picks its key the way
+        litellm.completion did and sends a caller's ``api_key=`` only as that
+        key; an unstreamed request keeps sending ``api_key=`` in the body, as
+        it always has.
+        """
+        api_key = self._streamed_gateway_key() if streamed else self.proxy_api_key
+        excluded_kwargs = HEADER_KWARGS | (STREAMED_AUTH_KWARGS if streamed else frozenset())
+        logger.debug(f"Available usage_metadata keys: {list(self.usage_metadata.keys())}")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        if self.usage_metadata:
+            headers.update(self._build_revenium_headers())
+            logger.debug(f"Injected usage metadata via headers: {sanitize_for_logging(list(headers))}")
+        else:
+            logger.warning("No usage_metadata provided to proxy call")
+
+        reserved = {name.lower() for name in headers}
+        caller_headers = {
+            name: value
+            for name, value in (self.litellm_kwargs.get("extra_headers") or {}).items()
+            if str(name).lower() not in reserved
+        }
+
+        body = {
+            "model": self.model,  # Preserved exactly as specified
+            "messages": messages,
+            "temperature": self.temperature,
+            **{key: value for key, value in self.litellm_kwargs.items() if key not in excluded_kwargs},
+        }
+        if self.max_tokens is not None:
+            body["max_tokens"] = self.max_tokens
+        if streamed:
+            body["stream"] = True
+            caller_stream_options = self.litellm_kwargs.get("stream_options")
+            body["stream_options"] = {
+                "include_usage": True,
+                **(caller_stream_options if isinstance(caller_stream_options, Mapping) else {}),
+            }
+
+        logger.debug(f"Making official Revenium proxy call to: {self.proxy_url}")
+        logger.debug(f"Request body keys: {list(body.keys())}")
+        return {**caller_headers, **headers}, body
+
+    def _streamed_gateway_key(self) -> Optional[str]:
+        """The gateway key for a streamed call: a caller's ``api_key=``, then the proxy key. A model litellm
+        routes to OpenAI then falls back to litellm's own and the OpenAI key, as litellm.completion did on its
+        OpenAI route; any other model never sends them, since litellm.completion sent that provider's key."""
+        explicit_key = self.litellm_kwargs.get("api_key") or self.proxy_api_key
+        if explicit_key or self._litellm_provider() != "openai":
+            return explicit_key
+        return (
+            getattr(litellm, "api_key", None)
+            or getattr(litellm, "openai_key", None)
+            or os.getenv("OPENAI_API_KEY")
+        )
+
+    def _litellm_provider(self) -> Optional[str]:
+        """The provider litellm.completion would have routed this model to, or None when it cannot place it."""
+        try:
+            return litellm.get_llm_provider(
+                model=self.model, custom_llm_provider=self.litellm_kwargs.get("custom_llm_provider")
+            )[1]
+        except Exception:
+            return None
+
     def _make_proxy_call(self, messages: List[Dict[str, str]]) -> Message:
         """
         Make API call using official Revenium LiteLLM proxy approach.
@@ -288,39 +407,7 @@ class ReveniumLiteLLMDriver(BasePromptDriver):
         """
         try:
             logger.debug(f"Making proxy call with model: {self.model} via {self.proxy_url}")
-            logger.debug(f"Available usage_metadata keys: {list(self.usage_metadata.keys())}")
-
-            # Prepare headers using the official Revenium approach.
-            # Only attach Authorization when an API key is configured so we
-            # never send a literal "Bearer None" header.
-            headers = {
-                "Content-Type": "application/json",
-            }
-            if self.proxy_api_key:
-                headers["Authorization"] = f"Bearer {self.proxy_api_key}"
-
-            # Inject metadata via x-revenium-* headers (official approach)
-            if self.usage_metadata:
-                # requests sends header text as latin-1
-                headers.update(self._build_revenium_headers(encoding="latin-1"))
-
-                logger.debug(f"Injected usage metadata via headers: {sanitize_for_logging(list(headers))}")
-            else:
-                logger.warning("No usage_metadata provided to proxy call")
-
-            # Prepare request body using the official format
-            data = {
-                "model": self.model,  # Preserved exactly as specified
-                "messages": messages,
-                "temperature": self.temperature,
-                **self.litellm_kwargs  # Include any additional parameters
-            }
-            # Omit max_tokens entirely when unset instead of sending null
-            if self.max_tokens is not None:
-                data["max_tokens"] = self.max_tokens
-
-            logger.debug(f"Making official Revenium proxy call to: {self.proxy_url}")
-            logger.debug(f"Request body keys: {list(data.keys())}")
+            headers, data = self._proxy_request(messages, streamed=False)
 
             # Make the API call using the official approach
             response = requests.post(
@@ -374,94 +461,98 @@ class ReveniumLiteLLMDriver(BasePromptDriver):
             logger.error(f"LiteLLM API call failed: {e}")
             raise
 
-    def try_stream(self, prompt_stack: PromptStack):
+    def try_stream(self, prompt_stack: PromptStack) -> Iterator[DeltaMessage]:
         """
-        Stream the LiteLLM completion response.
-        
-        Note: Streaming implementation for LiteLLM.
+        Stream the completion as Griptape deltas: one per piece of text, and one
+        carrying token usage when the stream reports it.
+
+        Through a gateway the request is posted directly, as unstreamed calls are,
+        so only the gateway records usage. Without one, litellm.completion is used
+        and the LiteLLM client wrapper records usage with the caller's tags.
         """
-        # Convert prompt stack to LiteLLM messages format
         messages = self._prompt_stack_to_litellm_messages(prompt_stack)
-        
-        # Build parameters for LiteLLM call with streaming
+        if self.proxy_url:
+            _warn_about_tools(prompt_stack)
+            chunks, read = self._stream_from_gateway(messages), _gateway_chunk_parts
+        else:
+            chunks, read = self._stream_from_litellm(messages, prompt_stack), _litellm_chunk_parts
+
+        with closing(chunks):
+            for chunk in chunks:
+                text, usage = read(chunk)
+                if text:
+                    yield DeltaMessage(content=TextDeltaMessageContent(text))
+                if usage is not None:
+                    input_tokens, output_tokens = usage
+                    yield DeltaMessage(usage=DeltaMessage.Usage(input_tokens=input_tokens, output_tokens=output_tokens))
+
+    def _stream_from_gateway(self, messages: List[Dict[str, str]]) -> Iterator[Dict[str, Any]]:
+        """The gateway's server-sent event chunks, parsed; the connection closes when the caller stops reading.
+
+        Lines are split as bytes, so only CR and LF end one: decoded text would also break on U+2028,
+        U+2029 and U+0085, which a gateway leaves raw inside its JSON.
+        """
+        headers, body = self._proxy_request(messages, streamed=True)
+        logger.debug(f"Making streaming proxy call with model: {self.model} via {self.proxy_url}")
+        try:
+            with requests.post(
+                self.proxy_chat_completions_url,
+                headers=headers,
+                data=json.dumps(body),
+                stream=True,
+                timeout=self.proxy_timeout,
+            ) as response:
+                response.raise_for_status()
+                for raw_line in response.iter_lines():
+                    line = raw_line.decode(SERVER_SENT_EVENTS_ENCODING)
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[len("data:"):].strip()
+                    if payload == "[DONE]":
+                        return
+                    chunk = json.loads(payload)
+                    _raise_for_stream_error(chunk, response)
+                    yield chunk
+                raise requests.HTTPError("The gateway's stream ended before [DONE]", response=response)
+        except Exception as e:
+            logger.error(f"Official Revenium proxy streaming call failed: {e}")
+            raise
+
+    def _stream_from_litellm(self, messages: List[Dict[str, str]], prompt_stack: PromptStack) -> Iterator[Any]:
         params = self._build_litellm_params(prompt_stack)
         params['messages'] = messages
         params['stream'] = True
-        
-        if self.proxy_url:
-            logger.debug(f"Making streaming LiteLLM completion call with model: {self.model} via proxy: {self.proxy_url}")
-        else:
-            logger.debug(f"Making streaming LiteLLM completion call with model: {self.model}")
-        
+        logger.debug(f"Making streaming LiteLLM completion call with model: {self.model}")
         try:
-            # Make the streaming LiteLLM API call
-            response_stream = litellm.completion(**params)
-            
-            for chunk in response_stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    yield TextArtifact(chunk.choices[0].delta.content)
-                    
+            yield from litellm.completion(**params)
         except Exception as e:
             logger.error(f"LiteLLM streaming API call failed: {e}")
             raise
 
     def _build_litellm_params(self, prompt_stack: PromptStack) -> Dict[str, Any]:
         """
-        Build parameters for LiteLLM API call.
-        
-        This method injects Revenium usage metadata, configures proxy settings,
-        and other parameters.
+        Build parameters for a direct LiteLLM API call (no gateway).
+
+        Injects Revenium usage metadata for the LiteLLM client wrapper.
         """
-        if getattr(prompt_stack, 'tools', None):
-            logger.warning(
-                "ReveniumLiteLLMDriver does not support Griptape tool calling; "
-                "configured tools will not be sent to the model. Use a Tier-1 "
-                "driver (OpenAI/Anthropic/Ollama) for tool support."
-            )
+        _warn_about_tools(prompt_stack)
 
         params = {
             'model': self.model,
             'temperature': self.temperature,
             'max_tokens': self.max_tokens,
         }
-        
-        # Configure proxy settings if available
-        if self.proxy_url:
-            # For LiteLLM proxy, we set the api_base to the proxy URL
-            params['api_base'] = self.proxy_base_url
-            
-            # Use the proxy API key if available
-            if self.proxy_api_key:
-                params['api_key'] = self.proxy_api_key
-                logger.debug("Using LiteLLM proxy configuration")
-
-        # Add any additional LiteLLM parameters
         params.update(self.litellm_kwargs)
 
-        # Forward Revenium attribution headers to the proxy so calls that
-        # go through litellm.completion (e.g. streaming) keep attribution.
-        # Merged after litellm_kwargs so caller-supplied extra_headers
-        # cannot clobber the x-revenium-* headers.
-        if self.proxy_url and self.usage_metadata:
-            merged_headers = {**params.get('extra_headers', {}), **self._build_revenium_headers()}
-            params['extra_headers'] = merged_headers
-            logger.debug(
-                f"Injected usage metadata via extra_headers for proxy call: "
-                f"{list(merged_headers.keys())}"
-            )
-        
-        # Inject usage metadata if middleware is available for direct calls.
         # Auth keys are stripped so they never reach a provider API call.
-        if CLIENT_MIDDLEWARE_AVAILABLE and self.usage_metadata and not self.proxy_url:
+        if CLIENT_MIDDLEWARE_AVAILABLE and self.usage_metadata:
             filtered_metadata = strip_revenium_auth_keys(self.usage_metadata)
             if filtered_metadata:
                 params['usage_metadata'] = filtered_metadata
                 logger.debug(f"Injected usage metadata for direct call: {list(filtered_metadata.keys())}")
-        elif self.proxy_url:
-            logger.debug("Proxy call - metadata will be handled by _make_proxy_call")
         elif not CLIENT_MIDDLEWARE_AVAILABLE:
             logger.debug("Client middleware not available - no metadata injection for direct calls")
-        
+
         return params
 
     def _prompt_stack_to_litellm_messages(self, prompt_stack: PromptStack) -> List[Dict[str, str]]:

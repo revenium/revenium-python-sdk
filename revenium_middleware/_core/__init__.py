@@ -12,8 +12,10 @@ from .metering_buffer import get_buffer_stats
 from .metering_submission import submit_ai_event
 from .exceptions import BudgetExceededError
 from .enforcement import (
+    JOB_TYPE_NOT_KNOWN,
     check_enforcement,
     fetch_advisory_budgets,
+    fetch_enforcement_coverage,
     fetch_enforcement_rule,
     fetch_enforcement_rule_roster,
     is_circuit_breaker_enabled,
@@ -71,8 +73,10 @@ __all__ = [
     "submit_ai_event",
     # Enforcement / circuit breaker
     "BudgetExceededError",
+    "JOB_TYPE_NOT_KNOWN",
     "check_enforcement",
     "fetch_advisory_budgets",
+    "fetch_enforcement_coverage",
     "fetch_enforcement_rule",
     "fetch_enforcement_rule_roster",
     "is_circuit_breaker_enabled",

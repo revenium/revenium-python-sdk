@@ -50,9 +50,8 @@ class AICreateVideoParams(TypedDict, total=False):
     resolution: str
     """Video resolution (e.g., '1080p', '720p', '4K')"""
 
-    # aspect_ratio is not in the published spec; kept pending confirmation from
-    # the metering API owners that the ingest API still accepts it. Never
-    # removed on spec evidence alone.
+    # The metering API does not declare aspectRatio yet and drops it. Kept by product
+    # decision until the ingest API takes it beside resolution (BACK-6830).
     aspect_ratio: Annotated[str, PropertyInfo(alias="aspectRatio")]
     """Aspect ratio of the generated video (e.g., '16:9')"""
 
@@ -103,15 +102,11 @@ class AICreateVideoParams(TypedDict, total=False):
     subscriber: Subscriber
     """The subscriber metadata"""
 
-    # Flat form is not in the published spec but is still populated on live
-    # traffic from the same usage_metadata key _core/subscriber.py reads;
-    # removal pending confirmation from the metering API owners.
+    # SDK-side input only: resources/ai.py sends it as subscriber.email, never under this name.
     subscriber_email: Annotated[str, PropertyInfo(alias="subscriberEmail")]
     """The email address of the subscriber"""
 
-    # Flat form is not in the published spec but is still populated on live
-    # traffic from the same usage_metadata key _core/subscriber.py reads;
-    # removal pending confirmation from the metering API owners.
+    # SDK-side input only: resources/ai.py sends it as subscriber.id, never under this name.
     subscriber_id: Annotated[str, PropertyInfo(alias="subscriberId")]
     """Unique identifier for the subscriber"""
 
@@ -125,9 +120,8 @@ class AICreateVideoParams(TypedDict, total=False):
     Example: "AcmeCorp", "Engineering-Dept"
     """
 
-    # Deprecated in favor of organization_name and not in the published spec,
-    # but _core/fields.py still resolves it from usage_metadata on live
-    # traffic; removal pending confirmation from the metering API owners.
+    # Deprecated in favor of organization_name. SDK-side input only: resources/ai.py sends it
+    # as organizationName when organization_name is not given, never under this name.
     organization_id: Annotated[str, PropertyInfo(alias="organizationId")]
     """
     DEPRECATED: Use organization_name instead. This field will be removed in a future version.
@@ -141,9 +135,8 @@ class AICreateVideoParams(TypedDict, total=False):
     Example: "chatbot", "email-assistant"
     """
 
-    # Deprecated in favor of product_name and not in the published spec, but
-    # _core/fields.py still resolves it from usage_metadata on live traffic;
-    # removal pending confirmation from the metering API owners.
+    # Deprecated in favor of product_name. SDK-side input only: resources/ai.py sends it
+    # as productName when product_name is not given, never under this name.
     product_id: Annotated[str, PropertyInfo(alias="productId")]
     """
     DEPRECATED: Use product_name instead. This field will be removed in a future version.

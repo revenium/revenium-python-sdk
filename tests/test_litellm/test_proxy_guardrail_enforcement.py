@@ -190,6 +190,20 @@ class TestBlock:
         assert budget["resetsAt"] == "2026-10-01T00:00:00Z"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("marks, expected", [
+        pytest.param({"spendUnread": True, "spendReadAt": "2026-11-28T14:05:00Z"},
+                     "2026-11-28T14:05:00Z", id="held-figure"),
+        pytest.param({}, None, id="current-figure"),
+    ])
+    async def test_429_body_says_when_a_held_figure_was_read(
+            self, guardrail, seeded_rules, marks, expected):
+        """A gateway caller never sees the exception, so the age has to be in the body."""
+        seeded_rules([_rule(**marks)])
+        with pytest.raises(HTTPException) as exc_info:
+            await _run(guardrail, guardrail_data())
+        assert exc_info.value.detail["error"]["budgets"][0]["spendReadAt"] == expected
+
+    @pytest.mark.asyncio
     async def test_block_logs_a_warning(self, guardrail, seeded_rules, caplog):
         seeded_rules([_rule()])
         with caplog.at_level("WARNING", logger="revenium_middleware.extension"):
@@ -310,7 +324,7 @@ class TestScopedCaps:
             lambda metadata=None, **keywords: seen.append(keywords),
         )
         await _run(guardrail, guardrail_data())
-        assert seen == [{"model": None, "provider": "LITELLM"}]
+        assert seen == [{"model": None, "provider": "LITELLM", "job_type": gmod.JOB_TYPE_NOT_KNOWN}]
 
     @pytest.mark.asyncio
     async def test_a_model_filtered_cap_still_blocks_a_request_to_an_alias(
@@ -322,6 +336,147 @@ class TestScopedCaps:
         with pytest.raises(HTTPException) as raised:
             await _run(guardrail, data)
         assert raised.value.status_code == 429
+
+
+JOB_TYPE_ENV = "REVENIUM_AGENTIC_JOB_TYPE"
+NIGHTLY = "nightly-report"
+
+
+def _job_headers(job_type, job_id="job-1"):
+    headers = {"x-revenium-agentic-job-type": job_type}
+    if job_id:
+        headers["x-revenium-agentic-job-id"] = job_id
+    return headers
+
+
+def _proxied(headers=None, stream=False):
+    """A request as the pre-call hook sees it on a running proxy, which has already attached these."""
+    data = guardrail_data(headers=headers)
+    data["proxy_server_request"] = {"url": "http://proxy/v1/chat/completions", "body": {}}
+    data["litellm_logging_obj"] = MagicMock(call_type="acompletion")
+    if stream:
+        data["stream"] = True
+    return data
+
+
+def _job_type_cap(operator="IS"):
+    return _rule(filters=[{"dimension": "JOB_TYPE", "operator": operator, "value": NIGHTLY}])
+
+
+@pytest.fixture
+def owner():
+    """A guardrail that runs on every request and writes its record: the callback stands down for it."""
+    from revenium_middleware.litellm.proxy import _metering_owner
+
+    _metering_owner.reset_metering_owner()
+    instance = ReveniumGuardrail(guardrail_name="revenium", event_hook=["pre_call", "post_call"], default_on=True)
+    yield instance
+    _metering_owner.reset_metering_owner()
+
+
+@pytest.fixture
+def no_job_type_outside_the_request(monkeypatch):
+    monkeypatch.delenv(JOB_TYPE_ENV, raising=False)
+
+
+@pytest.mark.usefixtures("no_job_type_outside_the_request")
+class TestJobTypeCapsWhereTheGuardrailWritesTheRecord:
+    """The guardrail that owns metering judges a job type cap on the job type its record carries (BACK-6909)."""
+
+    @pytest.mark.asyncio
+    async def test_the_capped_job_type_is_refused(self, owner, seeded_rules):
+        seeded_rules([_job_type_cap()])
+
+        with pytest.raises(HTTPException) as raised:
+            await _run(owner, _proxied(_job_headers("Nightly-Report")))
+        assert raised.value.status_code == 429
+
+    @pytest.mark.asyncio
+    async def test_another_job_type_reaches_the_provider(self, owner, seeded_rules):
+        seeded_rules([_job_type_cap()])
+        data = _proxied(_job_headers("chat"))
+
+        assert await _run(owner, data) is data
+
+    @pytest.mark.asyncio
+    async def test_a_job_type_without_a_job_id_is_recorded_without_one_and_passes(self, owner, seeded_rules):
+        seeded_rules([_job_type_cap()])
+        data = _proxied(_job_headers(NIGHTLY, job_id=None))
+
+        assert await _run(owner, data) is data
+
+    @pytest.mark.asyncio
+    async def test_the_gateway_process_job_type_is_not_the_requests(self, owner, seeded_rules, monkeypatch):
+        """The record never carries REVENIUM_AGENTIC_JOB_TYPE, so neither does the check."""
+        seeded_rules([_job_type_cap()])
+        monkeypatch.setenv(JOB_TYPE_ENV, NIGHTLY)
+        data = _proxied()
+
+        assert await _run(owner, data) is data
+
+    @pytest.mark.asyncio
+    async def test_a_request_without_a_job_type_is_inside_an_is_not_cap(self, owner, seeded_rules, monkeypatch):
+        seeded_rules([_job_type_cap("IS_NOT")])
+        monkeypatch.setenv(JOB_TYPE_ENV, NIGHTLY)
+
+        with pytest.raises(HTTPException):
+            await _run(owner, _proxied())
+
+    @pytest.mark.asyncio
+    async def test_the_job_type_pinned_on_the_virtual_key_is_judged(self, owner, seeded_rules):
+        seeded_rules([_job_type_cap()])
+        key = make_key_dict(metadata={"revenium_agentic_job_id": "job-1",
+                                      "revenium_agentic_job_type": NIGHTLY})
+
+        with pytest.raises(HTTPException):
+            await _run(owner, _proxied(), key_dict=key)
+
+    @pytest.mark.asyncio
+    async def test_a_stream_another_record_writes_keeps_the_cap_applying(self, owner, seeded_rules, monkeypatch):
+        """A streamed call type whose end reaches no metering hook here is recorded by the client wrapper."""
+        seeded_rules([_job_type_cap()])
+        monkeypatch.setattr(owner, "_streamed_call_types_metered_here", frozenset())
+
+        with pytest.raises(HTTPException):
+            await _run(owner, _proxied(_job_headers("chat"), stream=True))
+
+
+@pytest.mark.usefixtures("no_job_type_outside_the_request")
+class TestJobTypeCapsWhereAnotherRecordMayBeWritten:
+    """Where the guardrail is not the metering owner, the cap keeps applying to every job type (BACK-6909).
+
+    The deprecated callback's record keeps a job type sent without a job id,
+    and the client wrapper's record falls back to the gateway's job context and
+    ``REVENIUM_AGENTIC_JOB_TYPE``, so the guardrail cannot tell which job type
+    the server will count the call under.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_job_type_the_callback_records_without_a_job_id_is_refused(self, guardrail, seeded_rules,
+                                                                              monkeypatch):
+        import litellm
+        from revenium_middleware.litellm.proxy.middleware import proxy_handler_instance
+
+        monkeypatch.setattr(litellm, "callbacks", [proxy_handler_instance])
+        seeded_rules([_job_type_cap()])
+
+        with pytest.raises(HTTPException) as raised:
+            await _run(guardrail, _proxied(_job_headers(NIGHTLY, job_id=None)))
+        assert raised.value.status_code == 429
+
+    @pytest.mark.asyncio
+    async def test_another_job_type_is_refused_too(self, guardrail, seeded_rules):
+        seeded_rules([_job_type_cap()])
+
+        with pytest.raises(HTTPException):
+            await _run(guardrail, _proxied(_job_headers("chat")))
+
+    @pytest.mark.asyncio
+    async def test_a_cap_on_another_dimension_still_lets_the_call_through(self, guardrail, seeded_rules):
+        seeded_rules([_rule(filters=[{"dimension": "AGENT", "operator": "IS", "value": "researcher"}])])
+        data = _proxied(_job_headers("chat"))
+
+        assert await _run(guardrail, data) is data
 
 
 PIN_SETTING = "REVENIUM_LITELLM_PIN_ORGANIZATION_TO_KEY_TEAM"

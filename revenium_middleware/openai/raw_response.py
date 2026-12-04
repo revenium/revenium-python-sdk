@@ -8,6 +8,9 @@ back unchanged, with the body still unread, so the body is metered from its
 bytes as the caller reads them: through parse(), read(), iter_bytes(),
 iter_text() or iter_lines() alike, since httpx routes all of them through
 iter_bytes(). iter_raw() bypasses it and is not metered.
+
+An async with_streaming_response call without stream=True hands the caller an
+AsyncAPIResponse whose JSON body is likewise metered as the caller reads it.
 """
 
 import importlib
@@ -28,6 +31,9 @@ def _load_classes(candidates):
 _RAW_RESPONSE_TYPES = _load_classes((
     ("openai._response", "BaseAPIResponse"),
     ("openai._legacy_response", "LegacyAPIResponse"),
+))
+_ASYNC_STREAMING_RESPONSE_TYPES = _load_classes((
+    ("openai._response", "AsyncAPIResponse"),
 ))
 _PARSED_TYPES = _load_classes((
     ("openai", "Stream"),
@@ -50,3 +56,7 @@ def is_raw_response(value):
     if _RAW_RESPONSE_TYPES and isinstance(value, _RAW_RESPONSE_TYPES):
         return True
     return _looks_like_sdk_raw_response(value)
+
+
+def is_async_streaming_response(value):
+    return bool(_ASYNC_STREAMING_RESPONSE_TYPES) and isinstance(value, _ASYNC_STREAMING_RESPONSE_TYPES)

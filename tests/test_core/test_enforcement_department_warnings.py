@@ -680,15 +680,19 @@ class TestAnUnfamiliarMetricTypeIsEvaluatedLikeAnyOtherRule:
 
         assert excinfo.value.rule_id == WARN_RULE_ID
 
-    def test_the_evaluator_never_reads_the_field(self):
+    def test_the_evaluator_reads_the_field_only_to_set_tool_guardrails_aside(self):
         """A closed client-side enum would turn every metric the platform adds
-        into a hard failure, so the field is not read at all. Pinned on reads
-        of the field, not on the string, so a comment naming it is still free.
+        into a hard failure, so the field is read in one place only: the open
+        check that sets the two tool-call metrics aside (BACK-6909), leaving
+        every other value evaluated alike. Pinned on reads of the field, not
+        on the string, so a comment naming it is still free.
         """
-        source = inspect.getsource(enforcement)
+        tool_check = inspect.getsource(enforcement._counts_tool_events)
+        elsewhere = inspect.getsource(enforcement).replace(tool_check, "")
         reads = (
             'get("metricType")', "get('metricType')",
             '["metricType"]', "['metricType']", ".metricType",
         )
 
-        assert [read for read in reads if read in source] == []
+        assert [read for read in reads if read in elsewhere] == []
+        assert any(read in tool_check for read in reads)

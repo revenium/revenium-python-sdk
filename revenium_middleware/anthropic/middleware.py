@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import datetime
 import wrapt
@@ -33,6 +34,7 @@ except ImportError:  # anthropic releases that predate the Bedrock client
 # Import decorator support and metering client from core package
 from revenium_middleware import client, run_async_in_thread, shutdown_event, merge_metadata
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.metering import current_client, recorded_under
@@ -64,7 +66,7 @@ from .stream_create import (
 )
 from revenium_middleware._core.usage_iterations import submit_iteration_records
 from revenium_middleware._core.failed_calls import (
-    ERROR_STOP_REASON, CallFailure, exception_in_flight, failed_transaction_id, failure_of,
+    CallFailure, cancelled_call, exception_in_flight, failed_transaction_id, failure_of,
 )
 from .raw_response import (
     is_raw_response, is_body_read, parsed_message, async_parsed_message,
@@ -397,6 +399,8 @@ def _create_bedrock_metering_call(response, usage_metadata, request_time, respon
                 "extra_body": extra_body if extra_body else None,
             })
             logger.debug("Bedrock metering call result: %s", result)
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             from revenium_middleware import shutdown_event
             if not shutdown_event.is_set():
@@ -528,12 +532,14 @@ def _meter_raw_stream(state, usage_metadata, request_kwargs, request_time, reque
     cache_creation_ttl_counts = state.cache_creation_ttl_counts
     model = _recorded_model(state.model, request_kwargs, provider) or request_kwargs.get("model")
 
-    stop_reason = ERROR_STOP_REASON if failure else _STOP_REASONS.get(state.stop_reason, "END")
+    stop_reason = failure.stop_reason if failure else _STOP_REASONS.get(state.stop_reason, "END")
 
-    accumulated_content = ''.join(state.accumulated_text)
+    accumulated_content = state.reply.text()
     (system_prompt, input_messages, output_response, prompts_truncated) = (
         extract_prompt_data_if_enabled(None if failure else request_kwargs, accumulated_content=accumulated_content)
     )
+    if output_response is not None and state.reply.was_cut:
+        prompts_truncated = True
 
     provider_metadata = get_provider_metadata(provider)
 
@@ -638,6 +644,8 @@ def _meter_raw_stream(state, usage_metadata, request_kwargs, request_time, reque
                     "[REVENIUM ERROR] Raw stream metering call did not return success for transaction %s: %s",
                     response_id, result
                 )
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             from revenium_middleware import shutdown_event
             if not shutdown_event.is_set():
@@ -769,7 +777,7 @@ def _meter_message_stream(final_message, usage_metadata, request_kwargs, request
     if final_message.stop_reason:
         anthropic_finish_reason = final_message.stop_reason
 
-    stop_reason = ERROR_STOP_REASON if failure else _STOP_REASONS.get(anthropic_finish_reason, "END")
+    stop_reason = failure.stop_reason if failure else _STOP_REASONS.get(anthropic_finish_reason, "END")
 
     (system_prompt, input_messages, output_response, prompts_truncated) = (
         extract_prompt_data_if_enabled(None if failure else request_kwargs, accumulated_content=accumulated_content)
@@ -881,6 +889,8 @@ def _meter_message_stream(final_message, usage_metadata, request_kwargs, request
                     "[REVENIUM ERROR] Streaming metering call did not return success for transaction %s: %s",
                     response_id, result
                 )
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             from revenium_middleware import shutdown_event
             if not shutdown_event.is_set():
@@ -1044,7 +1054,8 @@ def _recording_failure(usage_metadata, request_kwargs, request_time, request_tim
     """Send one record for a call that raised, under the metering client
     current when the call started, then let the caller's exception through
     unchanged: the delivered message when Anthropic answered (a ``parse()``
-    answer its output parser rejected), else ERROR for a refused call."""
+    answer its output parser rejected), else ERROR for a refused call, or
+    CANCELLED for a call cancelled before Anthropic answered."""
     outer = exception_in_flight()
     delivered = []
     token = _delivered_parse_messages.set(delivered)
@@ -1053,6 +1064,10 @@ def _recording_failure(usage_metadata, request_kwargs, request_time, request_tim
                               is_streamed=is_streamed)
     try:
         yield
+    except asyncio.CancelledError:
+        claim_call_for_transport(ANTHROPIC)
+        _record_under(metering_client, meter, _failed_message(request_kwargs.get("model")), failure=cancelled_call())
+        raise
     except Exception as error:
         if delivered:
             _record_under(metering_client, meter, delivered[-1])
@@ -1070,13 +1085,14 @@ def _record_under(metering_client, meter, message, failure: Optional[CallFailure
         with recorded_under(metering_client):
             meter(message, failure=failure)
     except Exception as metering_error:
-        logger.warning("Could not record a failed Anthropic call: %s", metering_error)
+        logger.warning("Could not record an unanswered Anthropic call: %s", metering_error)
 
 
 def _meter_message(response, usage_metadata, request_kwargs, request_time, request_time_dt, provider,
                    failure: Optional[CallFailure] = None, is_streamed=False):
     """Fire the metering event for a non-streamed Messages.create response,
-    or, with ``failure``, the ERROR record of a call the provider refused."""
+    or, with ``failure``, the ERROR record of a call the provider refused or
+    the CANCELLED record of a call the caller cancelled."""
     if _get_thread_safe_client() is None:
         return
     response_id = getattr(response, 'id', None) or f"anthropic-{uuid.uuid4().hex[:16]}"
@@ -1104,7 +1120,7 @@ def _meter_message(response, usage_metadata, request_kwargs, request_time, reque
     if response.stop_reason:
         anthropic_finish_reason = response.stop_reason
 
-    stop_reason = ERROR_STOP_REASON if failure else _STOP_REASONS.get(anthropic_finish_reason, "END")
+    stop_reason = failure.stop_reason if failure else _STOP_REASONS.get(anthropic_finish_reason, "END")
 
     (system_prompt, input_messages, output_response, prompts_truncated) = (
         extract_prompt_data_if_enabled(None if failure else request_kwargs, response=response)
@@ -1211,6 +1227,8 @@ def _meter_message(response, usage_metadata, request_kwargs, request_time, reque
                 logger.debug("[REVENIUM SUCCESS] Metering call successful for transaction %s", response_id)
             else:
                 logger.warning("[REVENIUM ERROR] Metering call did not return success for transaction %s: %s", response_id, result)
+        except RedirectedRecordDropped:
+            pass
         except Exception as e:
             from revenium_middleware import shutdown_event
             if not shutdown_event.is_set():

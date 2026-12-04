@@ -11,6 +11,7 @@ from revenium_middleware._core.context import (
     next_idempotency_key,
 )
 from revenium_middleware._core.delivery_circuit import get_circuit
+from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.inference_geo import without_inference_geo_anthropic_does_not_bill
 from revenium_middleware._core.json_safe import json_safe_record
 from revenium_middleware._core.metering import current_client
@@ -127,10 +128,26 @@ def _choose_idempotency_key(explicit_key: Optional[str]) -> str:
     return str(uuid.uuid4())
 
 
+def is_refused_repeat(exc: BaseException) -> bool:
+    """Whether Revenium refused a record as a repeat of one it already stored under the same Idempotency-Key.
+
+    That refusal is a 409 the backend does not invite a retry of; a 409 for a
+    repeat still in flight carries Retry-After and is retryable.
+    """
+    from revenium_middleware._metering._exceptions import APIStatusError
+
+    return (
+        isinstance(exc, APIStatusError)
+        and exc.status_code == 409
+        and not metering_buffer.is_retryable_failure(exc)
+    )
+
+
 def submit_ai_event(
     operation: str,
     args: Dict[str, Any],
     idempotency_key: Optional[str] = None,
+    refused_repeat_expected: bool = False,
 ) -> Any:
     """Submit an AI metering event with an Idempotency-Key header.
 
@@ -143,6 +160,11 @@ def submit_ai_event(
             if that is also None, a UUID v4 is generated. A key that is not
             1 to 255 printable ASCII characters without leading or trailing
             spaces is replaced by a UUID v4, with one warning.
+        refused_repeat_expected: True when the caller sends a record Revenium
+            may already hold under this key and logs that refusal itself; a
+            refused repeat (see ``is_refused_repeat``) then raises without the
+            "delivery failed permanently" error. It is still counted as a
+            metering error.
 
     Returns:
         Whatever client.ai.create_<operation> returns. Returns None when
@@ -153,6 +175,9 @@ def submit_ai_event(
 
     Raises:
         ValueError: if operation is not one of the recognized AI operations.
+        RedirectedRecordDropped: if the record was answered with a redirect. It is
+            already logged as one WARNING and counted, so callers catch it by name
+            and log nothing more.
     """
     client = current_client()
     if client is None:
@@ -201,6 +226,8 @@ def submit_ai_event(
             metering_buffer.get_buffer().push("ai", _replay_payload(operation, merged_args, client))
             return None
         if metering_buffer.warn_if_redirected(exc):
+            raise RedirectedRecordDropped(str(exc), response=exc.response, body=getattr(exc, "body", None)) from exc
+        if refused_repeat_expected and is_refused_repeat(exc):
             raise
         logger.error(
             "Metering %s event delivery failed permanently: %s "

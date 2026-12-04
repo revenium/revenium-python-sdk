@@ -11,7 +11,9 @@ import functools
 import json
 import logging
 import operator
+import os
 import re
+import threading
 import time
 import urllib.parse
 from collections import abc
@@ -174,6 +176,38 @@ def normalize_outcome_metrics(
     return normalized
 
 
+_accounts_warned_about_several_teams: set = set()
+_accounts_warned_lock = threading.Lock()
+
+
+def _reset_warning_lock_in_forked_child() -> None:
+    global _accounts_warned_lock
+    _accounts_warned_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_warning_lock_in_forked_child)
+
+
+def _team_for_an_account_with_several_teams(
+    teams: Sequence[Mapping[str, Any]], profitstream_base_url: str, tenant_id: str
+) -> str:
+    account = (profitstream_base_url, tenant_id)
+    with _accounts_warned_lock:
+        first_warning = account not in _accounts_warned_about_several_teams
+        _accounts_warned_about_several_teams.add(account)
+    if first_warning:
+        logger.warning(
+            "This Revenium account has %d teams and no team id is set, so jobs, outcomes and job-type "
+            "economics are going to the first team the account lists, which may not be the API key's "
+            "team. Set REVENIUM_TEAM_ID or pass team_id= to choose the team (AgenticOutcomeClient "
+            "takes AgenticOutcomeSettings(team_id=...) and does not read REVENIUM_TEAM_ID). A future "
+            "release will refuse to guess and raise an error instead.",
+            len(teams),
+        )
+    return teams[0].get("id", "") or ""
+
+
 def resolve_team_id(
     explicit: str,
     api_key: str,
@@ -185,9 +219,11 @@ def resolve_team_id(
     """Resolve the team id for outcome calls. Returns "" when unresolvable.
 
     Chain: explicit > REVENIUM_TEAM_ID (when use_env) > key-prefix +
-    ProfitStream teams API. Failures are warning-logged, not raised — callers
-    decide whether an empty result is fatal (JobContext raises; the examples
-    client preserves its historical warn-and-continue behavior).
+    ProfitStream teams API. The teams API lists the whole account, not the
+    key's own team, so with several teams it warns once per address and
+    account and uses the first. Failures are warning-logged, not raised;
+    callers decide whether an empty result is fatal (JobContext raises; the
+    examples client preserves its historical warn-and-continue behavior).
     """
     if explicit:
         return explicit
@@ -218,8 +254,10 @@ def resolve_team_id(
         response.raise_for_status()
         data = response.json()
         teams = data.get("_embedded", {}).get("teamResourceList", [])
-        if teams:
+        if len(teams) == 1:
             return teams[0].get("id", "") or ""
+        if teams:
+            return _team_for_an_account_with_several_teams(teams, profitstream_base_url, tenant_id)
         logger.warning("No teams returned for tenantId=%s; outcome calls may fail.", tenant_id)
     except (httpx.HTTPError, ValueError) as exc:
         logger.warning(

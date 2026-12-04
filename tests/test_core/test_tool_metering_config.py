@@ -5,6 +5,7 @@ call, events were silently POSTed to http://localhost:8082 with demo-key --
 fully configured production environments lost every tool event. The endpoint
 path also lacked the /meter prefix the real API uses.
 """
+import asyncio
 import logging
 import threading
 import time
@@ -378,6 +379,59 @@ def test_a_streamed_tool_started_in_a_metering_key_block_keeps_the_block_address
     assert list(stream) == ["second"]
 
     assert sent(stub) == [(CUSTOMER_B_EVENTS_URL, CUSTOMER_B_KEY)]
+
+
+def test_a_stream_behind_a_third_party_decorator_keeps_the_key_of_its_call(block_env):
+    stub, _ = block_env
+    configure(metering_url="https://configured.example")
+
+    def tracing(func):
+        def wrapper(*args, **kwargs):
+            return func(*args, **kwargs)
+        return wrapper
+
+    @revenium_middleware.meter_tool("search-tool")
+    @tracing
+    def search():
+        yield "first"
+        yield "second"
+
+    with revenium_middleware.metering_key(CUSTOMER_B_KEY, base_url="https://customer-b.example"):
+        stream = search()
+    assert list(stream) == ["first", "second"]
+
+    assert sent(stub) == [(CUSTOMER_B_EVENTS_URL, CUSTOMER_B_KEY)]
+
+
+def _tracing(func):
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper
+
+
+@revenium_middleware.meter_tool("search-tool")
+@_tracing
+def _wrapped_search():
+    yield "first"
+    yield "second"
+
+
+@revenium_middleware.meter_tool("lookup-tool")
+@_tracing
+async def _wrapped_lookup():
+    return "found"
+
+
+@pytest.mark.parametrize("finish", [list, asyncio.run], ids=["stream", "coroutine"])
+def test_work_behind_a_third_party_decorator_keeps_the_configure_key_of_its_call(block_env, finish):
+    stub, _ = block_env
+    configure(metering_url="https://configured.example", api_key=CONFIGURE_KEY)
+    pending = _wrapped_search() if finish is list else _wrapped_lookup()
+
+    configure(metering_url="https://process.example", api_key="hak_fake_later_key")
+    finish(pending)
+
+    assert sent(stub) == [(CONFIGURED_EVENTS_URL, CONFIGURE_KEY)]
 
 
 def test_inside_metering_key_without_configure_the_block_key_goes_to_the_block_address(block_env):

@@ -35,6 +35,8 @@ if _verbose_startup:
 # Import common utilities (always available)
 from .common import utils
 
+active_sdks = []
+
 # Import and activate middleware for available SDKs
 try:
     # Try to import Google AI SDK and activate middleware
@@ -46,7 +48,9 @@ try:
         logger.debug("google.genai imported successfully, importing middleware")
     from .google_ai import middleware as google_ai_middleware
 
-    logger.info("Google AI SDK middleware activated")
+    if google_ai_middleware is not None:
+        logger.info("Google AI SDK middleware activated")
+        active_sdks.append("google_ai")
 except ImportError as e:
     from revenium_middleware._core.load_diagnostics import log_middleware_load_failure
     log_middleware_load_failure("Google AI", e, required_packages=("google.genai",))
@@ -61,16 +65,12 @@ try:
         logger.debug("vertexai imported successfully, importing middleware")
     from .vertex_ai import middleware as vertex_ai_middleware
 
-    logger.info("Vertex AI SDK middleware activated")
+    if vertex_ai_middleware is not None:
+        logger.info("Vertex AI SDK middleware activated")
+        active_sdks.append("vertex_ai")
 except ImportError as e:
     from revenium_middleware._core.load_diagnostics import log_middleware_load_failure
     log_middleware_load_failure("Vertex AI", e, required_packages=("vertexai",))
-
-active_sdks = []
-if "google.genai" in globals():
-    active_sdks.append("google_ai")
-if "vertexai" in globals():
-    active_sdks.append("vertex_ai")
 
 logger.info(
     "Revenium middleware activated for: %s",

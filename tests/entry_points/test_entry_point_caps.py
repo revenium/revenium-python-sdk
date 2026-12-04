@@ -10,6 +10,7 @@ labels each path hands the check: the provider label and the model the row's
 metering record carries.
 """
 import logging
+import os
 import pathlib
 
 import pytest
@@ -17,7 +18,9 @@ import yaml
 
 from entry_points import calls
 from entry_points.caps import breached_rule, scoped, seed_rules
-from entry_points.instrumented import import_all_middleware, selected_environment_name
+from entry_points.instrumented import (
+    VERIFY_VERSION_VARIABLE, import_all_middleware, metered_after_verified_release, selected_environment_name,
+)
 from entry_points.stub_requests import count_provider_requests
 
 import_all_middleware()
@@ -55,7 +58,21 @@ def _param(row):
     return pytest.param(row, id=row["id"], marks=marks)
 
 
-ROW_PARAMS = [_param(row) for row in ROWS]
+class RecordCountMismatch(Exception):
+    """A call the cap let through sent other than one record; a crash or refusal is not this."""
+
+
+def _let_through_param(row):
+    param = _param(row)
+    if not metered_after_verified_release(row):
+        return param
+    return pytest.param(row, id=row["id"], marks=[*param.marks, pytest.mark.xfail(
+        strict=True, raises=RecordCountMismatch, reason=(
+            f"metered since {row['since']}; {os.environ[VERIFY_VERSION_VARIABLE]} predates it, "
+            "so the call it lets through still sends no record"))])
+
+
+LET_THROUGH_PARAMS = [_let_through_param(row) for row in ROWS]
 
 # litellm.batch_completion runs each item on its own thread and returns an
 # item's exception in the result list instead of raising it, so the refusal
@@ -119,7 +136,8 @@ def _assert_refused(row, recording_client, provider_requests):
 def _assert_let_through(row, recording_client):
     error, payloads = _run(row, recording_client)
     assert error is None, f"the call should have gone through, got {error!r}"
-    assert len(payloads) == 1, payloads
+    if len(payloads) != 1:
+        raise RecordCountMismatch(f"expected one record, got {len(payloads)}: {payloads}")
 
 
 def _threshold_warnings(caplog):
@@ -133,7 +151,7 @@ def test_a_breached_block_cap_refuses_every_entry_point_before_the_provider(
     _assert_refused(row, mock_revenium_client, provider_requests)
 
 
-@pytest.mark.parametrize("row", ROW_PARAMS)
+@pytest.mark.parametrize("row", LET_THROUGH_PARAMS)
 def test_a_warn_only_cap_lets_every_entry_point_through_with_one_warning(row, seed, mock_revenium_client, caplog):
     seed(_rule(row, action="WARN_ONLY"))
     with caplog.at_level(logging.WARNING, logger="revenium_middleware.extension"):
@@ -155,13 +173,13 @@ def test_a_cap_scoped_to_this_provider_and_model_refuses(row, seed, provider_req
     _assert_refused(row, mock_revenium_client, provider_requests)
 
 
-@pytest.mark.parametrize("row", ROW_PARAMS)
+@pytest.mark.parametrize("row", LET_THROUGH_PARAMS)
 def test_a_cap_scoped_away_from_this_provider_lets_the_call_through(row, seed, mock_revenium_client):
     seed(_rule(row, scoped("PROVIDER", "IS_NOT", _provider_label(row))))
     _assert_let_through(row, mock_revenium_client)
 
 
-@pytest.mark.parametrize("row", ROW_PARAMS)
+@pytest.mark.parametrize("row", LET_THROUGH_PARAMS)
 def test_a_cap_scoped_to_another_model_lets_the_call_through(row, seed, mock_revenium_client):
     seed(_rule(row, scoped("MODEL", "IS", OTHER_MODEL)))
     _assert_let_through(row, mock_revenium_client)

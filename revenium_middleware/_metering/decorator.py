@@ -13,6 +13,7 @@ import time
 import uuid
 import inspect
 import contextlib
+import contextvars
 import functools
 import itertools
 import threading
@@ -39,7 +40,12 @@ from revenium_middleware._core.json_safe import json_safe_record
 # and AI completions attributing spend to the same agentic job.
 from revenium_middleware._core.fields import extract_agentic_job_fields, is_valid_agentic_job_id
 from revenium_middleware._core.error_text import reportable_exception_text
-from revenium_middleware._core.decorators import _is_generator_function
+from revenium_middleware._core.decorators import (
+    _is_generator_function,
+    _is_unstarted_async_generator,
+    _is_unstarted_coroutine,
+    _is_unstarted_generator,
+)
 from revenium_middleware._core.context import _agentic_job_context, get_agentic_job_fields, snapshot_metadata
 
 __all__ = ["meter_tool", "report_tool_call", "configure"]
@@ -59,6 +65,10 @@ _ai_metering_warned = False
 _no_key_warned = False
 _warn_once_lock = threading.Lock()
 _address_query_warned = False
+
+_overrides_of_the_call: "contextvars.ContextVar[Optional[tuple[Optional[str], Optional[str]]]]" = contextvars.ContextVar(
+    "revenium_tool_call_configure_overrides", default=None
+)
 
 
 def configure(
@@ -151,7 +161,10 @@ def _resolve_endpoint() -> "tuple[Optional[str], Optional[str]]":
     client's key > the AI metering client (built by initialize_metering() or
     from the REVENIUM_METERING_* env vars) > a valid
     REVENIUM_METERING_BASE_URL or the default. Inside a metering_key() block
-    the key and the address always come from one source. Returns (None, None)
+    the key and the address always come from one source. While a stream or
+    coroutine handed back through a wrapper is reported, the configure()
+    values set when its tool was called take the place of the current ones
+    (``_overrides_of_the_call``, set by ``_metered_returned_work``). Returns (None, None)
     when no valid API key is available anywhere -- tool metering is then
     skipped instead of posting demo credentials to localhost. The /meter
     prefix matches the main metering client's API layout and is not
@@ -162,7 +175,7 @@ def _resolve_endpoint() -> "tuple[Optional[str], Optional[str]]":
 
     # Snapshot both overrides in a single statement so a concurrent
     # configure() cannot yield a mismatched key/URL pair for one event.
-    url_override, key_override = _metering_url, _api_key
+    url_override, key_override = _overrides_of_the_call.get() or (_metering_url, _api_key)
     client = current_client()
     if is_scoped_client(client):
         if key_override:
@@ -570,6 +583,35 @@ def _first_step_job(started: ToolCallStart) -> Iterator[None]:
         _agentic_job_context.reset(token)
 
 
+def _metered_returned_work(result: Any, started: ToolCallStart, report: ToolCallReport) -> Any:
+    """Meter an unstarted generator, async generator or coroutine that a plain function
+    returned over its own life, under the context, job, key and ``configure()`` values
+    of the call. Any other value is returned as it is."""
+    if _is_unstarted_generator(result):
+        kind = _metered_generator_function
+    elif _is_unstarted_async_generator(result):
+        kind = _metered_async_generator_function
+    elif _is_unstarted_coroutine(result):
+        kind = _metered_coroutine_function
+    else:
+        return result
+
+    overrides = (_metering_url, _api_key)
+
+    def restart() -> ToolCallStart:
+        return started._replace(start_time=time.perf_counter())
+
+    def report_as_called(handed: ToolCallStart, success: bool, error_message: Optional[str], value: Any) -> None:
+        token = _overrides_of_the_call.set(overrides)
+        try:
+            with _first_step_job(handed):
+                report(handed, success, error_message, value)
+        finally:
+            _overrides_of_the_call.reset(token)
+
+    return kind(lambda *args, **kwargs: result, restart, report_as_called)()
+
+
 def _metered_function(func: Callable[..., Any], begin: ToolCallBegin, report: ToolCallReport) -> Callable[..., Any]:
     @functools.wraps(func)
     def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -577,16 +619,20 @@ def _metered_function(func: Callable[..., Any], begin: ToolCallBegin, report: To
         call_success = True
         call_error_message: Optional[str] = None
         result: Any = None
+        handed_off = False
 
         try:
             result = func(*args, **kwargs)
-            return result
+            metered = _metered_returned_work(result, started, report)
+            handed_off = metered is not result
+            return metered
         except Exception as e:
             call_success = False
             call_error_message = reportable_exception_text(e)
             raise
         finally:
-            report(started, call_success, call_error_message, result)
+            if not handed_off:
+                report(started, call_success, call_error_message, result)
 
     return sync_wrapper
 
@@ -737,6 +783,13 @@ def meter_tool(
     finalizes it (``aclose`` from its asyncgen hooks or ``shutdown_asyncgens``).
     Task cancellation mid-stream is recorded as a success, as it is for a
     coroutine tool.
+
+    A generator, async generator or coroutine returned by a plain function, such
+    as a tool behind a hand-written tracing or caching wrapper, is also recorded
+    once when it ends, with success false if it raises. It is recorded under the
+    context, agentic job and Revenium key active when the tool was called, and its
+    duration runs from its first step (or first await). Never iterated or never
+    awaited, it sends nothing.
     """
 
     def decorator(func: F) -> F:

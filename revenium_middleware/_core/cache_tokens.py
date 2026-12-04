@@ -264,6 +264,17 @@ def upstream_provider(*sources) -> Optional[str]:
     return _upstream_provider(sources)
 
 
+def serving_provider(*sources) -> Optional[str]:
+    """The LiteLLM provider that served the call, asking every source for a named provider first.
+
+    Only then may an Anthropic-route call type stand for ``anthropic``: on the
+    streamed ``/v1/messages`` path the first source carries only the call type,
+    and a Claude model LiteLLM served from Bedrock or Vertex is not ``anthropic``.
+    """
+    naming_a_provider = [source for source in sources if _level(source).get("custom_llm_provider")]
+    return _upstream_provider(naming_a_provider) or _upstream_provider(sources)
+
+
 def _provider_folds_cache(provider: str, sources) -> bool:
     if provider in _CACHE_FOLDING_PROVIDERS:
         return True

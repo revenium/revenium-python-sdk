@@ -359,11 +359,36 @@ class TestAzureModelNameResolution:
         ("gpt-4-32k-0613", "gpt-4-32k-0613"),
         ("gpt-4o-mini-realtime-preview-2024-12-17", "gpt-4o-mini-realtime-preview-2024-12-17"),
         ("gpt-35-turbo", "gpt-3.5-turbo"),
+        ("prod-gpt-4o-search-preview", "gpt-4o-search-preview"),
+        ("prod-gpt-4o-audio-preview", "gpt-4o-audio-preview"),
+        ("prod-gpt-4o-mini-search-preview", "gpt-4o-mini-search-preview"),
+        ("prod-o1-preview", "o1-preview"),
+        ("prod-o3-deep-research", "o3-deep-research"),
+        ("my-o3-deep-research-2025-06-26", "o3-deep-research"),
+        ("prod-o4-mini-deep-research", "o4-mini-deep-research"),
+        ("prod-o4", "prod-o4"),
+        ("acme-o2-chat", "acme-o2-chat"),
+        ("prod-gpt-4-0613", "gpt-4"),
+        ("prod-gpt-4-32k-0613", "gpt-4-32k"),
+        ("prod-gpt-4-5", "gpt-4.5-preview"),
+        ("gpt-45-preview", "gpt-4.5-preview"),
+        ("prod-gpt-4.5-preview", "gpt-4.5-preview"),
+        ("acme-prod-gpt-4o", "gpt-4o"),
+        ("acme-prod-chat", "acme-prod-chat"),
+        ("gpt-4o-prod-mini", "gpt-4o-mini"),
+        ("prod-gpt4o-search-preview", "gpt-4o-search-preview"),
+        ("prod-o4mini-deep-research", "o4-mini-deep-research"),
     ])
     def test_azure_custom_deployment_names_map_to_their_family(self, deployment_name, expected):
         from revenium_middleware.openai.azure_model_resolver import resolve_azure_model_name
 
-        assert resolve_azure_model_name(deployment_name, None, {}, use_api_fallback=False) == expected
+        assert resolve_azure_model_name(deployment_name) == expected
+
+    def test_azure_unrecognised_deployment_is_sent_as_named_under_provider_azure(self):
+        usage_data = _usage_data_for(AzureOpenAI(), "acme-prod-chat")
+
+        assert usage_data["model"] == "acme-prod-chat"
+        assert usage_data["provider"] == "Azure"
 
     def test_direct_openai_model_name_is_untouched(self):
         usage_data = _usage_data_for(OpenAI(), "gpt-4.1-nano-2025-04-14")

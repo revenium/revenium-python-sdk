@@ -24,6 +24,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import revenium_middleware
+from provider_refusals import (
+    aws_refusal_quoting_the_prompt,
+    aws_stream_refusal_quoting_the_prompt,
+    mistral_refusal_quoting_the_prompt,
+)
 from secret_samples import SAMPLES
 
 MIDDLEWARE_LOGGER = "revenium_middleware.extension"
@@ -555,6 +560,84 @@ class TestReportableExceptionText:
         error = self.wrapped(ValueError("bad input"), 5)
 
         assert self.text(error).startswith("RuntimeError: model call failed: ")
+
+    aws_client_error = staticmethod(aws_refusal_quoting_the_prompt)
+    aws_event_stream_error = staticmethod(aws_stream_refusal_quoting_the_prompt)
+    langchain_mistral_error = staticmethod(mistral_refusal_quoting_the_prompt)
+
+    def test_aws_client_error_sends_class_only_with_prompt_capture_off(self, monkeypatch):
+        """BACK-4475: AWS quotes the request in a refused call's error text."""
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+
+        assert self.text(self.aws_client_error()) == "ClientError"
+
+    def test_aws_event_stream_error_sends_class_only_with_prompt_capture_off(self, monkeypatch):
+        """BACK-4475: a Bedrock stream's error carries no HTTP status and still quotes the request."""
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+
+        assert self.text(self.aws_event_stream_error()) == "EventStreamError"
+
+    @pytest.mark.parametrize("explicit_cause", [True, False], ids=["raised_from", "raised_while_handling"])
+    def test_value_error_raised_from_an_aws_client_error_sends_class_only_with_prompt_capture_off(
+            self, monkeypatch, explicit_cause):
+        """BACK-4475: langchain-aws ChatBedrock turns the ClientError into a ValueError that quotes it."""
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+        try:
+            try:
+                raise self.aws_client_error()
+            except Exception as client_error:
+                if explicit_cause:
+                    raise ValueError(f"Error raised by bedrock service: {client_error}") from client_error
+                raise ValueError(f"Error raised by bedrock service: {client_error}")
+        except ValueError as error:
+            assert self.text(error) == "ValueError"
+
+    @pytest.mark.parametrize("status", [400, 409], ids=["mapped_status", "unmapped_status"])
+    def test_langchain_mistral_http_error_sends_class_only_with_prompt_capture_off(self, monkeypatch, status):
+        """BACK-4475: langchain-mistralai puts the response body, which can quote the prompt, in its error."""
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+        error = self.langchain_mistral_error(status)
+
+        assert self.text(error) == type(error).__name__
+
+    def test_langchain_mistral_classified_error_without_a_traceback_sends_class_only(self, monkeypatch):
+        chat_models = pytest.importorskip("langchain_mistralai.chat_models")
+        classified = getattr(chat_models, "MistralAIInvalidRequestError", None)
+        if classified is None:
+            pytest.skip("this langchain-mistralai raises no classified errors")
+        import httpx
+
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+        request = httpx.Request("POST", "https://api.mistral.ai/v1/chat/completions")
+        error = classified("Error response 400: SYSTEM-SECRET reveal ZEBRA42", request=request,
+                           response=httpx.Response(400, request=request))
+
+        assert self.text(error) == "MistralAIInvalidRequestError"
+
+    def test_a_customers_own_http_status_error_still_sends_its_message(self, monkeypatch):
+        import httpx
+
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        monkeypatch.delenv("REVENIUM_CAPTURE_PROMPTS", raising=False)
+        request = httpx.Request("GET", "https://orders.test/v1/orders/7")
+        try:
+            httpx.Response(403, request=request).raise_for_status()
+        except httpx.HTTPStatusError as error:
+            assert self.text(error).startswith("HTTPStatusError: Client error '403 Forbidden'")
+
+    @pytest.mark.parametrize("refusal", ["aws_client_error", "aws_event_stream_error", "langchain_mistral_error"])
+    def test_aws_and_mistral_errors_send_their_message_with_prompt_capture_on(self, monkeypatch, refusal):
+        monkeypatch.setenv("REVENIUM_CAPTURE_ERROR_MESSAGES", "true")
+        monkeypatch.setenv("REVENIUM_CAPTURE_PROMPTS", "true")
+        error = getattr(self, refusal)()
+
+        assert self.text(error).startswith(f"{type(error).__name__}: ")
+        assert "ZEBRA42" in self.text(error)
 
     def test_opt_in_long_unbroken_message_reported_quickly(self, monkeypatch):
         """BACK-4364: a long provider error message must not freeze the failed call."""
@@ -1123,8 +1206,9 @@ SAFE_LOG_LINES = {
     ('_core/enforcement.py', 'rule_name, clause,'): ATTRIBUTION,
     ('_core/enforcement.py', '"against the rules snapshot that loaded", description, path,'): LOCATION,
     ('_core/enforcement.py', 'len(rules), len(locked_rules), len(departments.blocks), path,'): LOCATION,
-    ('_core/enforcement.py', 'response.status_code, retry_after, budget_remaining,'): NUMBER,
-    ('_core/enforcement.py', 'budget_total, cooldown,'): NUMBER,
+    ('_core/enforcement.py', 'resource, response.status_code, retry_after, budget_remaining,'): OPERATION,
+    ('_core/enforcement.py', 'path.paused_reads, cooldown,'): OPERATION,
+    ('_core/enforcement.py', 'logger.debug("Enforcement %s fetch skipped: a Retry-After cooldown is still in force", resource)'): OPERATION,
     ('_core/enforcement.py', 'owner.team_id, backoff,'): SETTING,
     ('_core/enforcement.py', '_loggable_address(tried), _loggable_address(served), Config.ENV_REVENIUM_ENFORCEMENT_BASE_URL,'): LOCATION,
     ('_core/enforcement.py', 'address_without_credentials(response.request.url), status, hint)'): LOCATION,
@@ -1137,8 +1221,13 @@ SAFE_LOG_LINES = {
     ('_core/enforcement.py', 'logger.debug("Failed to read enforcement cache from %s", path, exc_info=True)'): LOCATION,
     ('_core/enforcement.py', 'logger.debug("Failed to write enforcement cache to %s", path, exc_info=True)'): LOCATION,
     ('_core/enforcement.py', 'logger.debug("Failed to fetch enforcement %s, falling open", resource, exc_info=True)'): OPERATION,
+    ('_core/enforcement.py', 'logger.debug("Enforcement %s read answered HTTP %d at %s; falling open", resource,'): OPERATION,
+    ('_core/enforcement.py', 'response.status_code, address_without_credentials(response.request.url))'): LOCATION,
+    ('_core/enforcement.py', 'logger.debug("Enforcement %s read answered with a body that is not JSON; falling open", resource)'): OPERATION,
+    ('_core/enforcement.py', 'logger.warning("Unexpected enforcement %s response shape: %r", resource, type(payload).__name__)'): OPERATION,
     ('_core/enforcement.py', 'Config.ENV_REVENIUM_CB_POLL_INTERVAL_SECONDS, seconds, _MIN_POLL_INTERVAL)'): SETTING,
     ('_core/fields.py', 'logger.warning(msg, old_camel, old_snake, new_camel, new_camel, new_snake)'): ID_LIST,
+    ('_core/metadata_args.py', 'f"Flat subscriber keys are deprecated: {flat_keys_used}. "'): ID_LIST,
     ('_core/json_safe.py', '_text_without_surrogates(subject),'): UNSENDABLE_VALUE,
     ('_core/json_safe.py', '_text_without_surrogates(path),'): UNSENDABLE_VALUE,
     ('_core/json_safe.py', 'reason,'): UNSENDABLE_VALUE,
@@ -1171,6 +1260,8 @@ SAFE_LOG_LINES = {
     ('_core/trace_fields.py', 'f"{TRACE_TYPE_MAX_LENGTH} characters: \'{trace_type}\'. "'): ATTRIBUTION,
     ('_core/trace_fields.py', 'f"\'{trace_type}\'. Field will be omitted."'): ATTRIBUTION,
     ('_core/wire_guards.py', 'logger.warning(_DROPPED_MESSAGE, prefix, field, problem)'): RULE,
+    ('_core/whole_body_tap.py',
+     'self._log.warning("Error metering a %s raw response: %s", self._provider, e)'): MODEL_OR_PROVIDER,
     ('_core/wire_guards.py', 'logger.warning(_CUT_MESSAGE, prefix, field, len(value), limit)'): RULE,
     ('_metering/_base_client.py', 'log.info("Retrying request to %s in %f seconds", options.url, timeout)'): NUMBER,
     ('_metering/_base_client.py', 'response.reason_phrase,'): HEADERS,
@@ -1259,19 +1350,15 @@ SAFE_LOG_LINES = {
     ('google/vertex_ai/middleware.py', 'self._max_chunks,'): NUMBER,
     ('google/vertex_ai/middleware.py', 'logger.debug(f"  Module {module_path} not available for Imagen")'): LOCATION,
     ('google/vertex_ai/middleware.py', 'logger.debug(f"  Error applying Imagen wrapper to {module_path}: {e}")'): LOCATION,
-    ('google/vertex_ai/middleware.py', 'logger.debug(f" Converted enum to string: {vertex_finish_reason}")'): MODEL_OR_PROVIDER,
-    ('google/vertex_ai/middleware.py', 'logger.debug(f" Converted to string: {vertex_finish_reason}")'): MODEL_OR_PROVIDER,
     ('google/vertex_ai/middleware.py', 'logger.debug(f" Applied Imagen wrapper to {patch_key}")'): LOCATION,
     ('google/vertex_ai/provider.py', 'f"Vertex AI configuration validated: project={project_id}, location={location}"'): MODEL_OR_PROVIDER,
     ('griptape/litellm_driver.py', 'logger.debug(f"Making LiteLLM completion call with model: {self.model}")'): MODEL_OR_PROVIDER,
-    ('griptape/litellm_driver.py', 'logger.debug(f"Adjusted proxy base URL for OpenAI client: {self.proxy_base_url}")'): LOCATION,
     ('griptape/litellm_driver.py', 'logger.info(f"Initialized LiteLLM driver for model: {model} via proxy: {self.proxy_url}")'): MODEL_OR_PROVIDER,
     ('griptape/litellm_driver.py', 'logger.info(f"Initialized LiteLLM driver for model: {model} (direct API)")'): MODEL_OR_PROVIDER,
     ('griptape/litellm_driver.py', 'logger.debug(f"Making proxy call with model: {self.model} via {self.proxy_url}")'): MODEL_OR_PROVIDER,
     ('griptape/litellm_driver.py', 'logger.debug(f"Making official Revenium proxy call to: {self.proxy_url}")'): LOCATION,
-    ('griptape/litellm_driver.py', 'logger.debug(f"Making streaming LiteLLM completion call with model: {self.model} via proxy: {self.proxy_url}")'): MODEL_OR_PROVIDER,
+    ('griptape/litellm_driver.py', 'logger.debug(f"Making streaming proxy call with model: {self.model} via {self.proxy_url}")'): MODEL_OR_PROVIDER,
     ('griptape/litellm_driver.py', 'logger.debug(f"Making streaming LiteLLM completion call with model: {self.model}")'): MODEL_OR_PROVIDER,
-    ('griptape/litellm_driver.py', 'logger.debug(f"OpenAI client will use base URL: {self.proxy_base_url}")'): LOCATION,
     ('griptape/litellm_driver.py', 'f"Subscriber fields {dropped} have no supported header path through the "'): ID_LIST,
     ('griptape/litellm_driver.py', 'logger.warning(f"Usage metadata \'{key}\' contains a line break or control character; "'): ID_LIST,
     ('griptape/litellm_driver.py', 'logger.warning(f"Usage metadata \'{key}\' is not representable in an HTTP header; "'): ID_LIST,
@@ -1300,6 +1387,8 @@ SAFE_LOG_LINES = {
     ('litellm/client/integrations/crewai.py', 'logger.warning("CrewAI %s calls are not metered: import %s before kickoff", type(llm).__name__, middleware_module)'): LOCATION,
     ('litellm/client/middleware.py', 'logger.debug("Metering thread started: %s", thread)'): THREAD,
     ('litellm/client/middleware.py', 'logger.debug("Metering call result: %s", result)'): METERING_RESULT,
+    ('_core/image_split.py', 'logger.debug("Image metering call result: %s", result)'): METERING_RESULT,
+    ('litellm/_gemini_images.py', '"only, so the image is not billed twice", generated_images)'): NUMBER,
     ('litellm/proxy/_health_check.py', 'logger.debug("Skipped metering a LiteLLM health-check call (%s)", where)'): OPERATION,
     ('litellm/proxy/guardrail.py', 'count,'): NUMBER,
     ('litellm/proxy/shutdown.py', 'budget, Config.ENV_REVENIUM_SHUTDOWN_TIMEOUT_SECONDS,'): NUMBER,
@@ -1327,21 +1416,20 @@ SAFE_LOG_LINES = {
     ('openai/azure_config.py', 'f"deployment: {self.deployment}, api_version: {self.api_version}")'): MODEL_OR_PROVIDER,
     ('openai/azure_model_resolver.py', 'logger.debug(f"Resolving Azure model name for deployment: {deployment_name}")'): MODEL_OR_PROVIDER,
     ('openai/azure_model_resolver.py', 'logger.debug(f"No heuristic pattern matched for deployment: {deployment_name}")'): MODEL_OR_PROVIDER,
-    ('openai/azure_model_resolver.py', 'logger.warning(f"No heuristic match found for Azure deployment \'{deployment_name}\'. "'): MODEL_OR_PROVIDER,
-    ('openai/azure_model_resolver.py', 'logger.warning(f"Using deployment name \'{deployment_name}\' as model name. "'): MODEL_OR_PROVIDER,
+    ('openai/azure_model_resolver.py', 'logger.warning(f"Azure deployment \'{deployment_name}\' names no model Revenium recognises, so calls on it "'): MODEL_OR_PROVIDER,
+    ('openai/azure_model_resolver.py', 'logger.debug(f"Azure deployment \'{deployment_name}\' recorded under its own name")'): MODEL_OR_PROVIDER,
     ('openai/azure_model_resolver.py', 'logger.debug(f"Heuristic mapping successful: {deployment_name} -> {heuristic_name}")'): MODEL_OR_PROVIDER,
-    ('openai/azure_model_resolver.py', 'logger.debug(f"Attempting Azure API resolution for deployment: {deployment_name}")'): MODEL_OR_PROVIDER,
     ('openai/azure_model_resolver.py', 'logger.warning(f"Azure model resolution failed for \'{deployment_name}\': {str(e)}. "'): MODEL_OR_PROVIDER,
-    ('openai/azure_model_resolver.py', 'logger.debug(f"Attempting Azure API model resolution: {api_url}")'): LOCATION,
     ('openai/azure_model_resolver.py', 'logger.debug(f"Found cached mapping: {deployment_name} -> {cached_name}")'): MODEL_OR_PROVIDER,
-    ('openai/azure_model_resolver.py', 'logger.debug(f"Azure API resolved: {deployment_name} -> {actual_model}")'): MODEL_OR_PROVIDER,
-    ('openai/azure_model_resolver.py', 'logger.debug(f"Azure API resolution failed for {deployment_name}: HTTP {response.status_code}")'): MODEL_OR_PROVIDER,
-    ('openai/azure_model_resolver.py', 'logger.debug(f"Background Azure API resolution failed for {deployment_name}: {str(e)}")'): MODEL_OR_PROVIDER,
+    ('openai/azure_model_resolver.py', 'logger.debug(f"Azure model recognition failed for \'{deployment_name}\': {error}")'): MODEL_OR_PROVIDER,
+    ('openai/langchain/_model_call.py', '"recorded as it is and its cost may show as zero or unknown. Logged once per name.", model)'): MODEL_OR_PROVIDER,
     ('agentic_outcomes.py', '", ".join(sorted(new_keys)),'): ID_LIST,
     ('openai/langchain/_perplexity_cost_capture.py',
      'logger.debug("Perplexity\'s reported cost is not captured for %s: %s", key, error)'): LOCATION,
     ('openai/langchain/_text_completion_usage.py',
      'logger.debug("A streamed text completion\'s usage is not captured for %s: %s", key, error)'): LOCATION,
+    ('openai/langchain/_async_text_run_offer.py',
+     'logger.debug("Async text runs are not offered their attribution for %s: %s", key, error)'): LOCATION,
     ('openai/langchain/unified_handler.py', 'logger.debug(f"LLM started ({context}) - run_id: {run_id}")'): OPERATION,
     ('openai/langchain/unified_handler.py', 'error.name or error,'): LOCATION,
     ('openai/langchain/unified_handler.py', '_INSTALL_COMMAND,'): SETTING,
@@ -1376,11 +1464,13 @@ SAFE_LOG_LINES = {
     ('openai/middleware.py', 'logger.debug(f"Azure streaming model resolution: {raw_model_name} -> {resolved_model_name}")'): MODEL_OR_PROVIDER,
     ('openai/middleware.py', 'logger.debug(f"Time to first token: {time_to_first_token}ms")'): NUMBER,
     ('openai/middleware.py', 'logger.debug("Provider detected: %s, metadata: %s", provider, sanitize_for_logging(provider_metadata))'): MODEL_OR_PROVIDER,
+    ('openai/middleware.py', 'logger.debug("openai._base_client.%s.request is not wrapped: %s", _class_name, _error)'): LOCATION,
+    ('openai/middleware.py', 'logger.debug("perplexity._base_client.%s.request is not wrapped: %s", _class_name, _error)'): LOCATION,
     ('openai/provider.py', 'logger.debug(f"Azure provider detected via base_url substring: {base_url}")'): LOCATION,
     ('openai/provider.py', 'logger.debug(f"OLLAMA provider detected via base_url: {base_url}")'): LOCATION,
     ('openai/provider.py', 'logger.debug(f"Azure provider detected via client type: {client_class_name}")'): MODEL_OR_PROVIDER,
-    ('openai/provider.py', 'logger.debug(f"Azure provider detected via client.base_url: {client.base_url}")'): LOCATION,
-    ('openai/provider.py', 'logger.debug(f"OLLAMA provider detected via client.base_url: {client.base_url}")'): LOCATION,
+    ('openai/provider.py', 'logger.debug(f"Azure provider detected via client.base_url: {client_url}")'): LOCATION,
+    ('openai/provider.py', 'logger.debug(f"OLLAMA provider detected via client.base_url: {client_url}")'): LOCATION,
     ('openai/provider.py', 'logger.debug(f"Azure provider detected via AZURE_OPENAI_ENDPOINT: {azure_endpoint}")'): LOCATION,
     ('openai/provider.py', 'logger.debug(f"Provider detection completed: {_detected_provider}")'): MODEL_OR_PROVIDER,
     ('perplexity/middleware.py', 'logger.debug(f"Metering thread started: {thread}")'): THREAD,
@@ -1391,7 +1481,6 @@ SAFE_LOG_LINES = {
     ('perplexity/perplexity_sdk.py', 'logger.debug(f"Metering call result: {result}")'): METERING_RESULT,
     ('perplexity/provider.py', 'logger.debug(f"Provider metadata: {metadata}")'): MODEL_OR_PROVIDER,
     ('perplexity/provider.py', 'logger.debug(f"Perplexity provider detected via base_url: {base_url}")'): LOCATION,
-    ('perplexity/provider.py', 'logger.debug(f"Perplexity provider detected via client.base_url: {client.base_url}")'): LOCATION,
 }
 
 

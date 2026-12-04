@@ -484,6 +484,40 @@ def test_subscriber_filter_matches_email_canonically_and_id_exactly(cap):
     assert not blocked({"subscriber": {"id": "SUB-1"}})
 
 
+@pytest.mark.parametrize("subscriber_filter, caller_id, refused", [
+    (f("SUBSCRIBER", "IS", "sub-999"), 12345, False),
+    (f("SUBSCRIBER", "IS", "12345"), 12345, True),
+    (f("SUBSCRIBER", "IS", "12345"), 777, False),
+    (f("SUBSCRIBER", "IS_NOT", "12345"), 12345, False),
+    (f("SUBSCRIBER", "IS_NOT", "12345"), 777, True),
+    (f("SUBSCRIBER", "IN", values=["12345", "sub-1"]), 12345, True),
+    (f("SUBSCRIBER", "IN", values=["12345", "sub-1"]), 777, False),
+    (f("SUBSCRIBER", "STARTS_WITH", "123"), 12345, True),
+    (f("SUBSCRIBER", "STARTS_WITH", "123"), 777, False),
+])
+def test_a_subscriber_filter_judges_an_integer_id_as_its_decimal_text(cap, subscriber_filter, caller_id, refused):
+    cap(filtered_rule([subscriber_filter]))
+
+    assert blocked({"subscriber": {"id": caller_id}}) is refused
+    assert blocked({"subscriber": {"id": str(caller_id)}}) is refused
+
+
+def test_a_flat_integer_subscriber_id_is_judged_like_a_nested_one(cap):
+    cap(filtered_rule([f("SUBSCRIBER", "IS", "sub-999")]))
+
+    assert not blocked({"subscriber_id": 12345})
+
+
+def test_a_bool_float_or_zero_subscriber_id_keeps_todays_verdict(cap):
+    cap(filtered_rule([f("SUBSCRIBER", "IS", "sub-999")]))
+    assert blocked({"subscriber": {"id": True}})
+    assert blocked({"subscriber": {"id": 12345.0}})
+    assert not blocked({"subscriber": {"id": 0}})
+
+    cap(filtered_rule([f("SUBSCRIBER", "IS_NOT", "sub-999")]))
+    assert blocked({"subscriber": {"id": 0}})
+
+
 def test_subscriber_substring_operators_ignore_case_on_the_email(cap):
     cap(filtered_rule([f("SUBSCRIBER", "ENDS_WITH", "@Example.com")]))
 
@@ -616,7 +650,8 @@ def test_a_filtered_warn_only_rule_logs_nothing_for_a_non_matching_call(cap, cap
 
 # ---- AC7: a filter the SDK cannot judge never weakens the cap --------------
 
-@pytest.mark.parametrize("dimension", ["WORKSPACE", "API_KEY", "DEPARTMENT", "ORG_UNIT", "FUTURE_DIM"])
+@pytest.mark.parametrize("dimension", ["WORKSPACE", "API_KEY", "DEPARTMENT", "ORG_UNIT", "TOOL", "MODEL_MAKER",
+                                       "FUTURE_DIM"])
 def test_an_unknown_dimension_keeps_the_rule_applying(cap, dimension):
     cap(filtered_rule([f(dimension, "IS", "unknowable"), f("AGENT", "IS", "agent-a")]))
 

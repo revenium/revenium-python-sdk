@@ -62,9 +62,9 @@ def record_cap_checks(monkeypatch):
     scope = enforcement._CallScope
 
     class RecordedScope(scope):
-        def __init__(self, usage_metadata, model, provider):
+        def __init__(self, usage_metadata, model, provider, *job_type):
             checks.append(CapCheck(usage_metadata, model, provider))
-            super().__init__(usage_metadata, model, provider)
+            super().__init__(usage_metadata, model, provider, *job_type)
 
     monkeypatch.setattr(enforcement, "_CallScope", RecordedScope)
     return checks

@@ -9,6 +9,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import types
 
 import pytest
 import yaml
@@ -173,12 +174,31 @@ def test_a_raw_form_inherits_an_allowed_base():
     assert raw_images not in unclassified("openai")
 
 
+def test_a_registry_module_that_lists_no_names_yields_no_lazy_names():
+    emptied_registry = types.ModuleType("emptied_registry")
+    exec("", vars(emptied_registry))
+    assert "__builtins__" in vars(emptied_registry)
+    assert resource_tree.names_listed_by(emptied_registry) == frozenset()
+
+
+def test_a_registry_module_yields_the_names_it_lists_as_tuples_or_mapping_keys():
+    registry = types.ModuleType("registry")
+    exec("", vars(registry))
+    registry.UTILS_NAMES = ("acreate",)
+    registry.LITELLM_ATTRIBUTES = {"completion": (".main", "completion")}
+    assert resource_tree.names_listed_by(registry) == {"acreate", "completion"}
+
+
 def test_the_litellm_walk_does_not_depend_on_which_names_were_touched_first():
     _require("litellm")
-    from litellm._lazy_imports import _get_lazy_import_registry
     import litellm
-    for name in _get_lazy_import_registry():
-        getattr(litellm, name, None)
+    lazy_names = resource_tree.litellm_lazy_names()
+    assert lazy_names
+    for name in lazy_names:
+        try:
+            getattr(litellm, name)
+        except (AttributeError, ImportError):
+            pass
     fresh = subprocess.run(
         [sys.executable, "-c",
          "import json; from entry_points import resource_tree; "

@@ -8,6 +8,12 @@ type and downstream callers can ``except BudgetExceededError`` once.
 
 from typing import Optional, Union
 
+from revenium_middleware._metering._exceptions import APIStatusError
+
+
+class RedirectedRecordDropped(APIStatusError):
+    """A usage record answered with a redirect was dropped, and the redirect is already logged as one WARNING."""
+
 
 class BudgetExceededError(Exception):
     """Raised when a Revenium enforcement rule blocks the outbound request.
@@ -15,6 +21,10 @@ class BudgetExceededError(Exception):
     Inherits directly from ``Exception`` (not from any middleware-error base)
     so per-provider ``handle_exception_safely`` decorators never swallow it —
     enforcement must always reach the caller.
+
+    ``spend_read_at`` is set only while Revenium cannot read the rule's spend:
+    the ISO-8601 time it last read it, as the server sent it. It is ``None``
+    whenever the figure is current.
     """
 
     def __init__(
@@ -26,6 +36,7 @@ class BudgetExceededError(Exception):
         resets_at: Optional[str] = None,
         rule_id: Optional[Union[str, int]] = None,
         deny_message: Optional[str] = None,
+        spend_read_at: Optional[str] = None,
     ):
         super().__init__(message)
         self.message = message
@@ -35,6 +46,7 @@ class BudgetExceededError(Exception):
         self.resets_at = resets_at
         self.rule_id = rule_id
         self.deny_message = deny_message
+        self.spend_read_at = spend_read_at
 
 
 # Deprecated alias preserved for backward compatibility. The exception was
