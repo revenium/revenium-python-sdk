@@ -387,7 +387,7 @@ def check_keywords(monkeypatch):
 
 @pytest.mark.parametrize("selective", [False, True], ids=["metered", "unmetered"])
 @pytest.mark.parametrize("entry_point", list(ENTRY_POINTS))
-def test_litellm_calls_are_checked_with_their_model_and_the_litellm_provider(
+def test_litellm_calls_are_checked_with_their_model_and_the_provider_serving_them(
         entry_point, selective, breaker_on, check_keywords, monkeypatch):
     if selective:
         monkeypatch.setenv("REVENIUM_SELECTIVE_METERING", "true")
@@ -398,7 +398,7 @@ def test_litellm_calls_are_checked_with_their_model_and_the_litellm_provider(
     with pytest.raises(BudgetExceededError):
         finish()
 
-    assert check_keywords == [{"model": "openai/gpt-4o-mini", "provider": "LITELLM"}]
+    assert check_keywords == [{"model": "openai/gpt-4o-mini", "provider": "OPENAI"}]
 
 
 def provider_taking_a_positional_model(model, messages=None, **_kwargs):
@@ -414,7 +414,7 @@ def test_a_positional_model_reaches_the_cap_check(selective, breaker_on, check_k
         mw.completion_wrapper(provider_taking_a_positional_model, None, ("gpt-4o-mini",),
                               {"messages": MESSAGES})
 
-    assert check_keywords == [{"model": "gpt-4o-mini", "provider": "LITELLM"}]
+    assert check_keywords == [{"model": "gpt-4o-mini", "provider": "OPENAI"}]
 
 
 def test_an_agent_filtered_cap_lets_another_agent_through_litellm(load_rules):
@@ -459,3 +459,83 @@ def test_a_bare_model_with_custom_llm_provider_is_judged_as_that_vendor_serves_i
             call()
     else:
         assert call().choices[0].message.content == "hi"
+
+
+# ---- provider-scoped caps (BACK-4338) ----------------------------------------
+
+def provider_cap(provider):
+    return {
+        "ruleId": 4338, "name": "%s cap" % provider, "action": "BLOCK", "breached": True, "shadowMode": False,
+        "filters": [{"dimension": "PROVIDER", "operator": "IS", "value": provider}],
+    }
+
+
+def mocked_call(model, **extra):
+    return litellm.completion(model=model, messages=MESSAGES, mock_response="hi", **extra)
+
+
+@pytest.mark.parametrize("model, extra", [
+    pytest.param("anthropic/claude-haiku-4-5", {}, id="anthropic-route"),
+    pytest.param("claude-haiku-4-5", {"custom_llm_provider": "anthropic"}, id="custom-llm-provider"),
+    pytest.param("vertex_ai/claude-haiku-4-5@20251001", {}, id="claude-on-vertex"),
+    pytest.param("azure_ai/claude-sonnet-4-5", {}, id="claude-on-foundry"),
+])
+def test_a_breached_anthropic_cap_stops_a_claude_call_through_litellm(model, extra, load_rules):
+    load_rules([provider_cap("Anthropic")])
+
+    with pytest.raises(BudgetExceededError):
+        mocked_call(model, **extra)
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-4o-mini", "gemini/gemini-2.0-flash", "groq/llama-3.1-8b-instant",
+                                   "azure_ai/mistral-large-latest"])
+def test_a_breached_anthropic_cap_lets_another_vendors_call_through_litellm(model, load_rules):
+    load_rules([provider_cap("Anthropic")])
+
+    assert mocked_call(model).choices[0].message.content == "hi"
+
+
+def test_a_claude_call_on_bedrock_through_litellm_is_held_by_a_bedrock_cap_as_a_direct_bedrock_call_is(load_rules):
+    """The server's ProviderVocabulary keeps Bedrock out of the Anthropic bucket, because Bedrock serves
+    other vendors' models too."""
+    bedrock_claude = "bedrock/anthropic.claude-3-haiku-20240307-v1:0"
+    load_rules([provider_cap("Anthropic")])
+    assert mocked_call(bedrock_claude).choices[0].message.content == "hi"
+
+    load_rules([provider_cap("Bedrock")])
+    with pytest.raises(BudgetExceededError):
+        mocked_call(bedrock_claude)
+
+
+def test_a_breached_litellm_cap_holds_a_call_to_a_vendor_the_sdk_has_no_label_for(load_rules):
+    load_rules([provider_cap("LiteLLM")])
+
+    with pytest.raises(BudgetExceededError):
+        mocked_call("groq/llama-3.1-8b-instant")
+    assert mocked_call("anthropic/claude-haiku-4-5").choices[0].message.content == "hi"
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+def test_a_breached_anthropic_cap_stops_a_claude_call_selective_metering_leaves_unrecorded(
+        is_async, load_rules, monkeypatch):
+    monkeypatch.setenv("REVENIUM_SELECTIVE_METERING", "true")
+    load_rules([provider_cap("Anthropic")])
+
+    with pytest.raises(BudgetExceededError):
+        if is_async:
+            asyncio.run(litellm.acompletion(model="anthropic/claude-haiku-4-5", messages=MESSAGES, mock_response="hi"))
+        else:
+            mocked_call("anthropic/claude-haiku-4-5")
+    assert mocked_call("openai/gpt-4o-mini").choices[0].message.content == "hi"
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["embedding", "aembedding"])
+def test_a_breached_openai_cap_stops_an_openai_embedding_through_litellm(is_async, load_rules):
+    load_rules([provider_cap("OpenAI")])
+    request = {"model": "openai/text-embedding-3-small", "input": ["hi"], "mock_response": [0.1, 0.2]}
+
+    with pytest.raises(BudgetExceededError):
+        if is_async:
+            asyncio.run(litellm.aembedding(**request))
+        else:
+            litellm.embedding(**request)

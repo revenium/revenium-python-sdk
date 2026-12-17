@@ -396,8 +396,8 @@ handle.close()
 - **Declare the metric first:** a fact only lands if the job type's economics contract declares that key as a `PER_JOB` metric; an undeclared key is rejected with a 400. `quality_rate` is a rate and the platform range-checks it to 0..1.
 - **Entry shape:** `key` and `value` are required; `provenance` (`MEASURED` | `SELF_REPORTED` | `DERIVED` | `ATTESTED`), `recordedBy`, `source`, `reason` and `recordedAt` are optional. Entries are sent exactly as you write them, so the fields you omit take the platform's defaults (`SELF_REPORTED`, the calling principal, `api`) instead of being guessed by the SDK. A missing `key` or `value` — or no entries at all on `append_outcome_metrics()` — raises `ValueError` before any HTTP request, on `JobContext` and `AgenticOutcomeClient` alike.
 - **One active fact per key:** a job keeps one active fact for each metric key. Appending a key the job already has supersedes the earlier fact (the earlier fact is deactivated, not deleted), and the platform refuses that append with a 400 unless the entry carries a `reason`. The same key twice in one request is refused. The SDK sends entries as written and never dedupes them. `metrics=` on `amend_outcome()` records facts as part of the amendment; a repeated key there also supersedes the earlier fact, and the amendment's own reason (or the platform's automated reason for an API-key caller) is used when an entry has none.
-- **Not part of outcome history:** `get_outcome_history()` returns the outcome revisions only — appended facts do not appear in those rows.
-- **Retries:** an append is retried only on `429`, which proves the platform rejected the request before recording anything. A `502`/`503`/`504` is raised instead of retried: the facts may already be recorded, and resending a key that is already recorded is a correction, refused without a `reason` and, with one, superseding the fact, so the decision to resend is yours (check the recorded facts first).
+- **Not part of outcome history:** `get_outcome_history()` returns the outcome revisions only — appended facts do not appear in those rows. Read a job's facts back with `list_job_outcome_metrics()` (see [Reading Jobs Back](#reading-jobs-back)).
+- **Retries:** an append is retried only on `429`, which proves the platform rejected the request before recording anything. A `502`/`503`/`504` is raised instead of retried: the facts may already be recorded, and resending a key that is already recorded is a correction, refused without a `reason` and, with one, superseding the fact, so the decision to resend is yours (check the recorded facts first with `list_job_outcome_metrics()`).
 - **Locking is unaffected:** appending facts does not change the job's `entityVersion`, so the handle keeps the version it recorded and a following `amend_outcome()` still locks against it. (`report_outcome()` and `amend_outcome()` clear the recorded version when their response carries none, because those calls advance it; an append does not.)
 - **Why it matters:** AI Alerts evaluate `QUALITY_RATE` from these facts, so a job whose integration emits none is invisible to those rules.
 
@@ -408,7 +408,8 @@ These calls need a write-scope key (`rev_sk_`), like every other outcome call. A
 ```python
 from revenium_middleware import (
     get_conversion_funnel, get_job, get_job_roi, get_job_transactions,
-    get_job_transactions_page, get_job_types, iter_job_transactions, list_jobs,
+    get_job_transactions_page, get_job_types, iter_job_transactions,
+    list_job_outcome_metrics, list_jobs,
 )
 
 page = list_jobs(job_type="loan_processing", execution_status="SUCCESS", size=50)
@@ -435,12 +436,17 @@ while True:
 rate = get_conversion_funnel(
     start_date="2026-09-01T00:00:00Z", end_date="2026-09-30T23:59:59Z",
 )["conversionRate"]
+
+facts = list_job_outcome_metrics("claim-8842", size=100)
+for fact in facts["content"]:
+    print(fact["key"], fact["value"], fact["provenance"], fact["active"])
 ```
 
 - **Results are the API's JSON:** each call returns dicts with the field names the API sends (camelCase), so a field the platform adds later reaches you without an SDK upgrade.
 - **Paging:** `list_jobs` returns `{"content": [...], "page": {...}}`; `page` is 0-based and only the filters you pass are sent.
 - **A job's transactions:** the API returns them a page at a time, as `{"transactions": [...], "hasMore": bool, "cursor": str | None}`. `get_job_transactions` reads every page and returns the whole job: a job of 1,000 calls or fewer takes one request and a 42,000-call job takes 42. What it returns is the last page as the API sent it, with `transactions` holding the calls of every page, so a top-level field the API adds to the page reaches you as on the last page. `iter_job_transactions` yields the same calls lazily, fetching the next page only when the last one is used up. `get_job_transactions_page` returns one page as the API sent it: omit `cursor` for the first page and, while `hasMore` is true, pass the returned `cursor` back unchanged (it is opaque; the API answers 400 `invalid cursor` to one it cannot read; it is `None` on the last page). `size` is the page size, which the API defaults to 1,000 and keeps within 1 to 1,000. The response has no total: the job's number of calls is `transactionCount` in `get_job_roi`. A jobs API that does not page yet answers every call in one response with neither `hasMore` nor `cursor`; all three functions read that first answer as the whole job.
 - **No partial lists:** a request that fails part way through raises, and so does a page whose `hasMore` is not true or false, a page that says `hasMore` without a new cursor string, a page that says no more but still carries a cursor, or an answer that is not a page of transactions (`OutcomeReportingError`), so `get_job_transactions` never returns part of a job as if it were all of it.
+- **A job's metric facts:** `list_job_outcome_metrics` returns one page of the facts recorded with `append_outcome_metrics()` or `metrics=`, as `{"content": [...], "page": {...}}`, each fact as the platform recorded it (`key`, `value`, `provenance`, `recordedBy`, `source`, `recordedAt`, `active`, `reason`). `page` is 0-based and `size` is at most 100; a larger size is served as 100. A superseded fact stays listed with `active` false. Facts are listed by the time the platform recorded them, so a correction is not guaranteed to list after the fact it replaced, and a fact recorded between two page reads can shift the later pages so one fact repeats and another is skipped: to read every fact exactly once, read all pages after writes to the job have stopped. A job with no facts returns `content == []`.
 - **Missing job:** a job that does not exist raises `httpx.HTTPStatusError` (404).
 - **Team and retries:** team resolution and the retry knobs work as for `get_outcome_history()`.
 
@@ -1007,7 +1013,7 @@ A `generate_content` or `generate_content_stream` call through the Google AI SDK
 
 **Images from Gemini image models:** an image made with `generate_content` or `generate_content_stream` on a Gemini image model (for example `gemini-3.1-flash-lite-image`), through google-genai (the Gemini API, or `genai.Client(vertexai=True)`) or the `vertexai` library, sync, async or streamed, sends two records that share the call's trace, job and customer. An image record (operation type `IMAGE`, transaction id the chat record's plus `-image`) carries the number of images and is priced at the model's per-image price in Revenium; the chat record carries only the answer's text tokens, with the image tokens Google reports removed. Known limits: the per-image price is one fixed price per model, so 2K and 4K images are under-billed; interim "thought" images are not counted, only the final images are; when Google does not report the image's token share, the image tokens also stay on the chat record; a call that fails or a stream that breaks off is recorded as chat only.
 
-**Gemini images through LiteLLM and Griptape:** each Gemini image call made through the LiteLLM client (`litellm.completion` / `acompletion`, streamed or not, with a `gemini/...` or `vertex_ai/...` image model) or through the Griptape LiteLLM driver in direct mode (no `proxy_url` or `LITELLM_PROXY_URL`) now sends one extra image record and a smaller chat record: the image tokens move out of the chat record. Totals for those calls change, because images are priced per image. Calls made before the upgrade are not changed. The image record is sent under provider `Google` with the bare model name, so it matches the per-image price rows. The chat record of the same call is still filed under provider `LITELLM`, so one call now shows under two providers: its image under Google and its text under LiteLLM. The pre-call spending-cap check also still names the call `LITELLM`, so the image spend of these calls counts toward caps and breakdowns scoped to provider Google, not LiteLLM. Known limits: LiteLLM does not mark Gemini's interim thought images, so when the request asks for thoughts (`thinking`, `reasoning_effort` or a thinking config) at most one image per answer choice is counted; on LiteLLM 1.76.1 to 1.80.4, which return the image without its token share, the call stays one chat record; a failed call or a stream broken off by an error is recorded as chat only. The LiteLLM gateway (the Revenium guardrail and the deprecated callback, and so a Griptape driver pointed at a gateway) records Gemini images the same way, with the image record under the gateway's own source. The LangChain unified handler fallback splits an unstreamed LangChain `ChatVertexAI` Gemini image answer (`invoke`, `ainvoke`, `batch`) the same way, with the image record under provider `Google`. Two LangChain paths still record Gemini images as chat: a streamed `ChatVertexAI` call, because LangChain drops the per-modality usage from stream chunks, and `ChatGoogleGenerativeAI` without the google-genai integration, because its usage carries no per-modality detail. With `ChatVertexAI`, when thoughts are requested (`include_thoughts`) or the answer carries a thinking block, at most one image per answer is counted, because LangChain does not mark interim thought images.
+**Gemini images through LiteLLM and Griptape:** each Gemini image call made through the LiteLLM client (`litellm.completion` / `acompletion`, streamed or not, with a `gemini/...` or `vertex_ai/...` image model) or through the Griptape LiteLLM driver in direct mode (no `proxy_url` or `LITELLM_PROXY_URL`) now sends one extra image record and a smaller chat record: the image tokens move out of the chat record. Totals for those calls change, because images are priced per image. Calls made before the upgrade are not changed. The image record is sent under provider `Google` with the bare model name, so it matches the per-image price rows. The chat record of the same call is filed under provider `Google` too, as every LiteLLM record names the provider that served it (see the LiteLLM provider table), and the pre-call spending-cap check names the call `Google`, so a cap scoped to provider Google counts both records and can stop the call. Known limits: LiteLLM does not mark Gemini's interim thought images, so when the request asks for thoughts (`thinking`, `reasoning_effort` or a thinking config) at most one image per answer choice is counted; on LiteLLM 1.76.1 to 1.80.4, which return the image without its token share, the call stays one chat record; a failed call or a stream broken off by an error is recorded as chat only. The LiteLLM gateway (the Revenium guardrail and the deprecated callback, and so a Griptape driver pointed at a gateway) records Gemini images the same way, with the image record under the gateway's own source. The LangChain unified handler fallback splits an unstreamed LangChain `ChatVertexAI` Gemini image answer (`invoke`, `ainvoke`, `batch`) the same way, with the image record under provider `Google`. Two LangChain paths still record Gemini images as chat: a streamed `ChatVertexAI` call, because LangChain drops the per-modality usage from stream chunks, and `ChatGoogleGenerativeAI` without the google-genai integration, because its usage carries no per-modality detail. With `ChatVertexAI`, when thoughts are requested (`include_thoughts`) or the answer carries a thinking block, at most one image per answer is counted, because LangChain does not mark interim thought images.
 
 **Google AI environment variables:**
 - `GOOGLE_API_KEY` - For Google AI SDK
@@ -1112,6 +1118,30 @@ response = litellm.completion(
 ```
 
 Client mode meters `completion`, `acompletion`, `text_completion`, `atext_completion`, `completion_with_retries` and `acompletion_with_retries`, streamed or not, and `embedding` / `aembedding` as embedding calls. When you stream without `stream_options={"include_usage": True}`, the middleware asks LiteLLM for the usage chunk itself and keeps it out of your stream. LiteLLM forwards `stream_options` to OpenAI-compatible servers (it skips parameter validation for it and does not drop it), and the option is what makes LiteLLM append the usage chunk. The chunk carries the provider's token counts when the provider reports them, and LiteLLM's own token estimate when it does not. If your server refuses the option and answers a streamed call with an error, pass `additional_drop_params=["stream_options"]` on the call, or put it in a Router deployment's `litellm_params` (or the same key under `litellm_params` in a proxy `model_list` entry). LiteLLM then leaves the option out of the request, the call still succeeds, and it is still recorded once. For `completion` and `acompletion` the record carries the counts described above. The same holds for a streamed `text_completion`. On litellm releases before 1.63.12, LiteLLM stops reading a streamed `text_completion` at the server's usage chunk, which comes after the last text, and fills its own usage chunk with its token estimate even when the server sent real counts. The SDK reads the server's counts as LiteLLM parses that chunk and records them instead, so the record carries the server's counts on every release (measured on 1.53.1, 1.55.4 and 1.105.7). When the server sends no counts, the record carries LiteLLM's estimate. A streamed `atext_completion` on those releases is recorded with the server's counts too, where it was recorded with zero tokens; when the server sends no counts it is still recorded with zero tokens. Known limit, not fixed: on those releases (measured on 1.53.1 and 1.55.4) a streamed `atext_completion` reaches your code without its text, only its final chunk, because LiteLLM puts a zero usage on every chunk of that stream and the SDK hides those chunks as the usage chunk it asked for. For `completion` and `acompletion` this was checked on litellm 1.53.1, the oldest release pip can install under the SDK's pin, and on every later release tested. For `text_completion` it needs litellm 1.55.4 or later; on older releases the option is still sent. The SDK does not add a setting of its own for this. `litellm.responses` and `litellm.aresponses` are not metered, except on providers LiteLLM serves through `completion`. A completion that fails, or a stream that breaks off, sends one record with stop reason `ERROR`, zero tokens for a call that never started, and the error's class and HTTP status as its error reason (plus the provider's redacted error message when both `REVENIUM_CAPTURE_ERROR_MESSAGES` and `REVENIUM_CAPTURE_PROMPTS` are `true`; a provider's error can quote the request, so it is never sent with prompt capture off); your code still gets the original exception. The HTTP status is also sent as the record's error code; a call that got no HTTP error answer (a connection error, a timeout, or a stream that broke off) has none. LiteLLM gives a connection error a 500 and a timeout a 408 that no server answered, so those get no error code and no HTTP status in their error reason, including the `InternalServerError` LiteLLM raises for a refused connection on its `openai/` and `anthropic/` providers. When LiteLLM raises a real provider answer as a connection error or a timeout and keeps the HTTP answer in the error's chain, the call records the status the provider sent, such as a provider's 504 or 408. Failure records sent by the LiteLLM gateway (proxy) are described under Proxy Mode below. LiteLLM reads `base_url` as an alias of `api_base`, with `base_url` winning when both are given, and the SDK does the same: that address decides whether a call is Perplexity's and which provider the call is recorded under.
+
+Every LiteLLM record, from client mode or the gateway, names the provider LiteLLM sent the call to, with the label the SDK's own integration for that provider sends, and a provider-scoped spending cap judges the call under the same label:
+
+| LiteLLM provider | Recorded provider |
+|------------------|-------------------|
+| `anthropic`, `anthropic_text` | `ANTHROPIC` |
+| `openai`, `text-completion-openai` | `OPENAI` |
+| `azure`, `azure_text` | `Azure` |
+| `bedrock` | `Bedrock` |
+| `gemini`, `vertex_ai`, `vertex_ai_beta` | `Google` (`ANTHROPIC` for a Claude model on Vertex AI) |
+| `azure_ai` (Microsoft Foundry) | `Foundry` for a Claude model, `LITELLM` for any other |
+| `xai` | `XAI` |
+| `perplexity` | `PERPLEXITY` |
+| `ollama`, `ollama_chat` | `OLLAMA` |
+| `mistral` | `MISTRAL` |
+| `cohere`, `cohere_chat` | `COHERE` |
+| `huggingface` | `HUGGINGFACE` |
+| any other, or none named | `LITELLM` |
+
+So a cap on Anthropic holds Claude through LiteLLM on Anthropic's API, Vertex AI and Microsoft Foundry; Claude on Bedrock is recorded under `Bedrock` and held by a cap on Bedrock, as a direct Bedrock call is.
+
+In client mode an OpenAI-compatible route whose address (`base_url`, else `api_base`) has the host `perplexity.ai` or one of its subdomains counts as `perplexity`, with Perplexity's reported cost; a URL that only mentions Perplexity in its path or another host name does not, and is recorded under `OPENAI` with no reported cost. Behind a gateway or relay, route the call with the `perplexity/` prefix (or `custom_llm_provider="perplexity"`) to keep Perplexity's label and reported cost. On the gateway the label follows the provider LiteLLM routed the call to, so an operator's `openai/` deployment whose `api_base` names Perplexity is recorded under `OPENAI` while it still carries Perplexity's reported cost. `model_source` is `LITELLM` on every LiteLLM record. Each record also carries `model_host`, LiteLLM's own name for the provider it sent the call to (`anthropic`, `openai`, `azure`, `bedrock`, `gemini`, ...), spelled as coding-assistant records spell it: `vertex_ai` is sent as `vertex`, `azure_ai` as `foundry`, and LiteLLM's variant names such as `anthropic_text` or `ollama_chat` as their family. The platform's pricing reads `model_host` before `provider`, so Claude on Vertex AI is `ANTHROPIC` on `vertex`, Claude on Bedrock `Bedrock` on `bedrock` and Claude on Microsoft Foundry `Foundry` on `foundry`; a call whose provider LiteLLM did not name has no `model_host`, and on the gateway the model the caller requested never names it. Every record client mode, the guardrail and the deprecated callback send is labelled this way: completions, text completions and embeddings, streamed or not, failed calls, streamed `/v1/messages` and `/v1/responses` calls through the guardrail, and the advisor and compaction pass records, which take their main record's labels. Client mode checks caps under the same label, also for a call selective metering leaves unrecorded. The gateway checks caps before LiteLLM routes the call: under the provider every deployment of the requested model goes to, else the provider the requested model's prefix names (`anthropic/...`). When the deployments behind a model name go to different providers, a deployment names no provider, a name has no deployment and no prefix, the request's own `custom_llm_provider`, `api_base` or `base_url` sends it to another provider than its deployments, the request carries its own `user_config` (LiteLLM then serves it from a router built from the caller's model list, not the gateway's deployments), or its `model` names several models separated by commas, every provider-scoped cap applies to the call. The gateway reads its router for this only while the circuit breaker is on.
+
+**Upgrading from a release that recorded every LiteLLM call as `LITELLM`:** a spending cap, alert or dashboard scoped to provider `LITELLM` stops counting, and a cap stops holding, LiteLLM calls to a provider in the table above; it still covers providers with no label. A cap scoped to one of those providers, such as Anthropic, starts counting their LiteLLM spend and refusing their LiteLLM calls once breached, so a cap already near its limit can start refusing calls it let through before. To keep a rule over the same calls, scope it to the providers they are now recorded under. Rows recorded before the upgrade keep `LITELLM`.
 
 **Perplexity cost in client mode.** A Perplexity call through the LiteLLM client, plain or streamed with `completion` or `acompletion`, is recorded at the cost Perplexity reported, request and search fees included, with its input and output parts. On a stream the SDK reads it from Perplexity's own answer, not from the figure LiteLLM writes on the stream's usage chunk, which is LiteLLM's price and, with custom prices set on the call or on a Router deployment, that price instead. On an async stream LiteLLM keeps Perplexity's figure only in its own internal list of the stream's pieces, so the SDK reads it there; this was measured on LiteLLM 1.105.7 and 1.110.2. A later LiteLLM that drops that list leaves an async stream on the figure its usage chunk carries, unless LiteLLM marked that figure as its own bill, in which case no cost is sent. When Perplexity's answer carries no charge, or a total of zero, no cost is sent and Revenium prices the call by its tokens. A streamed `text_completion` or `atext_completion` to Perplexity still carries the figure on LiteLLM's usage chunk: on LiteLLM 1.105.7 and 1.110.2 its stream keeps Perplexity's breakdown on no chunk and in no list the SDK can read, so with custom prices that chunk holds LiteLLM's price (4.5 against Perplexity's 0.00876 in the SDK's test fixture).
 
@@ -1241,11 +1271,8 @@ LiteLLM itself resolved for the call:
 LiteLLM organizations and projects need a LiteLLM enterprise license; without
 one these fallbacks never apply. Every record also carries `reasoningTokenCount`
 from LiteLLM's normalized usage (it is already inside the output count, which is
-unchanged) and `modelHost`, the LiteLLM provider that served the call (`openai`,
-`azure`, `bedrock`, ...; LiteLLM's `vertex_ai` is sent as `vertex` and `azure_ai` as
-`foundry`, the names coding-assistant records use). `provider` stays `LITELLM`, so
-provider-scoped spending caps and existing breakdowns are unaffected. The
-deprecated callback reads none of these.
+unchanged). The deprecated callback reads none of these. The record's `provider`
+and `modelHost` follow the LiteLLM provider table above.
 
 **Trace id.** The guardrail takes a record's trace id from `x-revenium-trace-id`.
 Without that header it takes the LiteLLM session id the caller sent: the
@@ -1656,6 +1683,8 @@ crew.report_job_outcome(
 
 Supports both the OpenAI SDK (with Perplexity base URL) and the native Perplexity SDK, with streaming support.
 
+An OpenAI client counts as calling Perplexity when its `base_url` host is `perplexity.ai` or one of its subdomains. A gateway URL that names Perplexity only in its path or in another host name is recorded under `OPENAI` by the OpenAI integration when `revenium_middleware.openai` is imported; with only `revenium_middleware.perplexity` imported, this integration still records it under `PERPLEXITY`. Either way Revenium metadata is kept off its requests.
+
 #### Using OpenAI SDK
 
 ```python
@@ -1694,7 +1723,7 @@ response = client.chat.completions.create(
 
 Both approaches work identically - the middleware automatically detects which SDK you're using. Both clients accept Revenium metadata as `usage_metadata=` or as `extra_body={"usage_metadata": ...}`, and the middleware removes it before the request reaches Perplexity. The one exception is the OpenAI client's `responses.stream()` helper, sync or async: it takes `usage_metadata=` only when `revenium_middleware.openai` is imported, and otherwise raises `TypeError` before any request is sent. With only `revenium_middleware.perplexity` imported, pass `extra_body={"usage_metadata": ...}` to that helper instead. With only `revenium_middleware.openai` imported, the native client takes `extra_body={"usage_metadata": ...}` only, and its calls are not metered: the metadata is removed and not used. Search, embeddings, contextualized embeddings, async chat and browser session calls on the native client are not metered or capped (see [Calls the SDK does not meter](#calls-the-sdk-does-not-meter)); metadata passed to them is removed and not used. An OpenAI-client embeddings call to Perplexity is recorded only when `revenium_middleware.openai` is imported.
 
-With `revenium_middleware.perplexity` or `revenium_middleware.openai` imported, the middleware removes Revenium metadata from every request a Perplexity client sends, including calls it does not meter, such as `beta.responses.create`, `responses.compact`, `responses.input_tokens.count` and raw `client.post(...)` calls. At this last step before a request is sent, if the SDK cannot read or copy the request, or cannot tell where it is going, the request goes out as you made it and a debug line is logged. A failure inside the SDK's own check of whether a call made through an OpenAI client goes to Perplexity is caught: the call is then handled as one that does not go to Perplexity, and a debug line is logged. The same holds wherever the SDK reads an OpenAI client's base URL, including the provider label a spending cap judges and the provider a metered call is recorded under: a base URL that cannot be read names no provider, so such a call is checked and recorded as an OpenAI call, or as an Azure call when the client class is an Azure client. An OpenAI client counts as a Perplexity client when its base URL contains "perplexity". A Perplexity call made through a proxy whose URL does not contain "perplexity" looks like an OpenAI call, so metadata in `extra_body` is sent on to the proxy. For such a proxy, either use a proxy URL that contains "perplexity", or import `revenium_middleware.openai` and pass the metadata as the `usage_metadata=` keyword on a call the SDK meters, which removes it before the request is sent.
+With `revenium_middleware.perplexity` or `revenium_middleware.openai` imported, the middleware removes Revenium metadata from every request a Perplexity client sends, including calls it does not meter, such as `beta.responses.create`, `responses.compact`, `responses.input_tokens.count` and raw `client.post(...)` calls. At this last step before a request is sent, if the SDK cannot read or copy the request, or cannot tell where it is going, the request goes out as you made it and a debug line is logged. A failure inside the SDK's own check of whether a call made through an OpenAI client goes to Perplexity is caught: the call is then handled as one that does not go to Perplexity, and a debug line is logged. The same holds wherever the SDK reads an OpenAI client's base URL, including the provider label a spending cap judges and the provider a metered call is recorded under: a base URL that cannot be read names no provider, so such a call is checked and recorded as an OpenAI call, or as an Azure call when the client class is an Azure client. Two rules apply to an OpenAI client's base URL. The first decides how a call is metered: it is recorded as Perplexity's (`PERPLEXITY`, at the cost Perplexity reports) when the host is `perplexity.ai` or one of its subdomains. A base URL that names Perplexity anywhere else, such as a gateway path (`https://llm-gw.example.com/perplexity/v1`), is recorded as an OpenAI call (`OPENAI`, token-priced) when `revenium_middleware.openai` is imported, and as Perplexity's when only `revenium_middleware.perplexity` is, since nothing else would meter it. The second decides only where Revenium metadata is removed: from every request a client whose base URL contains "perplexity" anywhere, host or path, sends, after the integration that meters the call has read it from `usage_metadata=` or `extra_body`. A proxy whose URL does not contain "perplexity" is treated as any OpenAI-compatible server, so metadata in `extra_body` is sent on to it. Behind such a proxy, import `revenium_middleware.openai` and pass the metadata as the `usage_metadata=` keyword, which is removed before the request is sent. A proxy URL that contains "perplexity" also keeps the metadata off the request, but it keeps Perplexity's label and reported cost only when its host is `perplexity.ai`. Through LiteLLM, route the call with the `perplexity/` prefix (or `custom_llm_provider="perplexity"`) to keep Perplexity's label and reported cost behind a gateway.
 
 A native Perplexity SDK `chat.completions.create` call that Perplexity refuses (a 400, 429 or 500, for example), streamed or not, sends one record with stop reason `ERROR`, zero tokens and the error's class and HTTP status as its error reason. The HTTP status is also sent as the record's error code; a call that got no HTTP error answer has none. Your code still gets Perplexity's own exception. A native stream that breaks off after it started, and calls a spending cap refuses, send no error record.
 
@@ -1818,6 +1847,8 @@ response = await llm.ainvoke("Hello!")
 Async calls on a text model (`ainvoke`, `agenerate`) carry the agent, subscriber and trace you gave the handler, and spending caps set per agent or per subscriber apply to them, as they do for `invoke`.
 
 **Supported providers:** OpenAI, Anthropic, Google, AWS Bedrock, Azure OpenAI, Cohere, HuggingFace, Mistral, Ollama. Provider is auto-detected from LangChain class name or model name prefix.
+
+**LiteLLM:** a `ChatLiteLLM` call the callback records is labelled as the LiteLLM client wrap labels it: under the provider LiteLLM routes its model to (see the LiteLLM provider table), with that provider as `model_host` and `model_source` `LITELLM`, so `ChatLiteLLM(model="claude-haiku-4-5")` is recorded and cap-checked as `ANTHROPIC`. An OpenAI-compatible route whose `api_base` host is `perplexity.ai` or a subdomain, such as `ChatLiteLLM(model="openai/sonar", api_base="https://api.perplexity.ai")`, is `PERPLEXITY` on `model_host` `perplexity`, as in client mode. A model LiteLLM names no provider for stays `LITELLM`.
 
 **Perplexity cost:** a `ChatPerplexity` record carries the cost Perplexity reported, per-request fee included, for chat calls and for calls with a built-in tool such as web search. Importing this module installs a read-only hook on the Perplexity SDK for this (see [Perplexity](#perplexity)); the hook sends nothing itself.
 
@@ -2054,8 +2085,10 @@ the SDK does not read them from the environment or from the provider response.
 the backend normalizes it. It is not stored as a dimension to group spend by,
 so it cannot break spend down by geography. Only Anthropic's own API applies a
 US-inference rate, so on a Claude call `inference_geo` is sent only when the call
-is recorded with provider `ANTHROPIC`. On a Claude call recorded under any other provider, such as
-`Bedrock`, `Foundry`, `Google` or `LITELLM`, it is left off. Claude through the
+is recorded with provider `ANTHROPIC` and no `model_host`, or `model_host` `anthropic`, as a LiteLLM Claude call
+to Anthropic's own API is. On a Claude call recorded under any other provider, such as `Bedrock`, `Foundry`,
+`Google` or `LITELLM`, it is left off, and so it is on a LiteLLM Claude call recorded as `ANTHROPIC` on another
+host (`vertex`). Claude through the
 older `AnthropicVertex` client is recorded as `ANTHROPIC` and still sends it.
 Calls to other vendors' models, and a direct `client.ai.create_completion`
 call, send it as given. A value that is empty, too long (128 characters
@@ -2525,7 +2558,7 @@ When a tripped rule matches the current request, the middleware raises before th
 | `message` | `str` | Human-readable reason, e.g. `"Request blocked by Revenium enforcement rule: monthly-gpt4-cap"` |
 | `rule_name` | `str \| None` | Server-side rule name |
 | `current_value` | `float \| None` | The metric value the block was judged on. While `spend_read_at` is set it is the value read at that time. |
-| `threshold` | `float \| None` | Configured limit |
+| `threshold` | `float \| None` | The limit the block was judged against: your own limit on a per-person or department budget when the server publishes one, the rule's configured limit otherwise. `None` on a budget that gives each person their own number when the server publishes none for you. |
 | `resets_at` | `str \| None` | ISO-8601 timestamp the rule next resets |
 | `rule_id` | `str \| int \| None` | Server-side rule identifier |
 | `deny_message` | `str \| None` | The message written for the rule, when it has one; also appended to `message` |
@@ -2597,7 +2630,7 @@ if roster:
         print(f"{row['label']}: ${row['spend']} / ${row['limit']} ({row['band']})")
 ```
 
-`fetch_enforcement_rule_roster` takes `page`, `size`, `search` and `band` (`BLOCKED`, `WARNED`, `UNDER`, `ALL`); the server does the filtering, sorting, banding and paging, and the three band counts always describe the whole roster rather than the page you asked for. Both calls return `None` rather than raising when the team has no such compiled rule, the rule has no reading yet, or the enforcement API cannot be reached — the same fail-open posture as the rest of the circuit breaker. An empty `rule_id` raises `ValueError`.
+`fetch_enforcement_rule_roster` takes `page`, `size`, `search` and `band` (`BLOCKED`, `WARNED`, `UNDER`, `ALL`); the server does the filtering, sorting, banding and paging, and the band counts (`blockedCount`, `warnedCount`, `underCount` and, from API 2.30.0, `notCheckedCount`) always describe the whole roster rather than the page you asked for. From 2.30.0 each row also says in `checked` whether the rule checks it against the cap at all: a person who has left the rule's department, or a deleted department, stays on the roster with `checked` false and band `UNDER` whatever its spend, is counted in `notCheckedCount` rather than `underCount`, and is left out by `band="UNDER"` but listed by `band="ALL"`. A row's `limit` is the person's own amount when they have one. Both calls return `None` rather than raising when the team has no such compiled rule, the rule has no reading yet, or the enforcement API cannot be reached — the same fail-open posture as the rest of the circuit breaker. An empty `rule_id` raises `ValueError`.
 
 `fetch_enforcement_coverage` asks the other way round: which limits apply to one person or one department, in enforcement order, why each applies, what blocks now, recent events and changes, and who can change them. It reads `GET /v2/api/ai/enforcement-rules/{teamId}/coverage`, served from API 2.29.0, with the same key as the rules read.
 
@@ -2613,7 +2646,25 @@ if person:
         print(row)
 ```
 
-Pass exactly one of `subscriber` and `department_id`, or it raises `ValueError`. `rule` names the rule a block pointed at, and the answer then says in `linkedRuleHidden` whether that rule applies but is hidden from you; `blocked_now_offset` pages a department's `blockedNow` list and is refused for a person. The answer is the server's JSON as sent. It is `None` when the API refuses the question (Check limits off for the team, a person or department outside the key's scope, a department of another team), when the API predates the read, or when it cannot be reached.
+Pass exactly one of `subscriber` and `department_id`, or it raises `ValueError`. `rule` names the rule a block pointed at, and the answer then says in `linkedRuleHidden` whether that rule applies but is hidden from you; `blocked_now_offset` pages a department's `blockedNow` list and is refused for a person. The answer is the server's JSON as sent. From API 2.30.0 a `stack` row's `section` reads `SHADOW` where 2.29.0 sent `REHEARSAL` (the rules with `shadowMode: true` described under Shadow Mode above), the clear option `SWITCH_TO_REHEARSAL` reads `SWITCH_TO_SHADOW`, and a cost control row carries `periodEndsAt`, when its current period ends and so when a period-only raise made now would return, plus `hardLimitUntil` and `periodEndAction` (`RESTORE_LIMIT` or `RETURN_TO_SHARED_LIMIT`) while such a raise is waiting to return, and `hardLimitAfter`, the limit it returns to, only for a pending `RESTORE_LIMIT`. It is `None` when the API refuses the question (Check limits off for the team, a person or department outside the key's scope, a department of another team), when the API predates the read, or when it cannot be reached.
+
+`fetch_blocked_people` lists everyone a budget is blocking right now, 25 people per page, across the team or one department and its sub-departments, and `search_blocked_people` says whether the people matching a name, email or subscriber id (or the start of one) are blocked. They read `GET /v2/api/ai/enforcement-rules/{teamId}/blocked-people` and `POST .../blocked-people/search`, served from API 2.30.0 to the same keys as the roster read.
+
+```python
+from revenium_middleware._core import fetch_blocked_people, search_blocked_people
+
+page = fetch_blocked_people(department_id="173", sort="used", direction="desc")
+while page:
+    for person in page["people"]:
+        print(person["label"], [budget["name"] for budget in person["blockedBy"]])
+    if page["nextOffset"] is None:
+        break
+    page = fetch_blocked_people(department_id="173", sort="used", direction="desc", offset=page["nextOffset"])
+
+matches = search_blocked_people("jane@acme.com")  # up to 8 people, each with blocked true, false or null
+```
+
+`fetch_blocked_people` takes `offset` (pass `nextOffset` back; one page per call), `sort` (`person`, `department`, `budget`, `used`, `limit` or `resets`; by number of blocking budgets when omitted) and `direction` (`asc` or `desc`), and raises `ValueError` for a negative offset, a `department_id` that is not digits, or an unknown sort or direction, without sending anything. `search_blocked_people` sends the term only in the request body, never in the address, and the SDK never logs it; a term shorter than 2 or longer than 320 characters after trimming, or holding a control character, raises `ValueError` without sending anything. Characters are counted as the API counts them: one outside the Basic Multilingual Plane, such as most emoji, counts as two. Both return the server's JSON as sent, and `None` when the API refuses the question (Check limits not available, outside your departments, no read access), when it predates the reads, or when it cannot be reached.
 
 These calls, and `fetch_advisory_budgets` below, run on your thread and wait out a `Retry-After` of up to 20 seconds per call. When the API asks for longer, the call returns `None` at once, and every one of them then returns `None` without sending a request until that interval has passed (at most 300 seconds). That pause is theirs alone: the background refresh of the rules the pre-call check uses keeps its own schedule.
 
@@ -2717,9 +2768,24 @@ key raises `ValueError`.
   has no process-wide key, so it gets no spending caps, and with
   `REVENIUM_CB_FAIL_MODE=closed` every call is refused.
 - Outcomes and jobs are not covered: they need a write key (`rev_sk_`).
-- Delivery pauses for the whole process while Revenium is not answering at
-  any one address (see [Metering Delivery and Timeouts](#metering-delivery-and-timeouts));
-  the records held back meanwhile are replayed later under their own key.
+- One customer's outage does not hold back the others' usage records or tool
+  events. Delivery is paused per key and address: when Revenium keeps
+  rate-limiting or failing one block's key (429 or 5xx), or its address stops
+  answering, only the records under that key to that address are held back,
+  and they are replayed later under their own key. Records under every other
+  key, or to another address, are still sent at once, replayed from the buffer
+  at the usual rate, and delivered by `flush_metering()` while that customer
+  still fails (see
+  [Metering Delivery and Timeouts](#metering-delivery-and-timeouts)). Two
+  things stay shared. The delivery threads and replay batches: until three of
+  its records in a row have failed, an address that hangs instead of refusing
+  holds each thread sending one of its records, and each replay batch holding
+  one, until that send gives up, as any slow address does; with the default
+  timeouts that can take all of `flush_metering()`'s time (see
+  [Delivery Resilience](#delivery-resilience-store-and-forward)). And the
+  one store-and-forward buffer: a long outage for one customer fills it with
+  that customer's records, and once it is full, the records that entered it
+  first are evicted first, whichever customer they belong to.
 
 ### Metering Delivery and Timeouts
 
@@ -2759,15 +2825,34 @@ straight to the store-and-forward buffer below instead of waiting, and
 `get_buffer_stats()["total_overflowed"]` counts them; one warning marks the
 start of each such episode and one, with a count, its end.
 
-When Revenium stops answering, the threads stop waiting on it. After three
-records in a row fail with a retryable error, new records go straight to the
-store-and-forward buffer without being sent, and one record every 5 seconds
-is still sent to find out whether Revenium is back. The first one that
-succeeds resumes sending and starts replaying the buffer at once. A warning
-marks each change. Tool events from `@meter_tool` and `report_tool_call` are
-not held back: `configure()` can send them to another endpoint, so they keep
-being sent, and the buffer replays them even while the AI records ahead of
-them are still failing.
+When Revenium stops answering, the threads stop waiting on each record sent
+to it. This is tracked per key and address, so a service that meters several customers with
+`metering_key()` keeps sending every customer's records but the failing one's.
+After three records in a row under one key to one address fail with a
+retryable error, that key's new records for that address go straight to the
+store-and-forward buffer without being sent, and one of them every 5 seconds
+is still sent to find out whether it is answering again. That record is sent
+with the client's retries, so to an address that hangs it holds a thread for
+about 31 seconds at the defaults (three tries of
+`REVENIUM_METERING_TIMEOUT_SECONDS` plus backoff): each such address that
+keeps getting records keeps about 6 of the 32 threads busy, and about 6 of them
+at once take every thread, so the other customers' records wait in the queue
+and overflow to the buffer. The first one it
+answers resumes sending and starts replaying the buffer at once, even when the
+answer refuses the record: a revoked key's 401 shows the address answering, so
+that key's records are sent, refused and dropped like any refused record
+instead of waiting in the buffer. A warning marks each change and names the
+address's scheme, host and port and a fingerprint of the key (the first 16 hex
+characters of its SHA-256), never the key, nor the address's path, which a
+gateway address can carry a credential in. The SDK keeps this state for up to
+1,024 key and address pairs; past that it forgets a quarter of them at once,
+the least recently used pairs that are not failing first. With more than
+1,024 pairs failing at once, failing pairs are forgotten too, and a forgotten
+pair's records are sent and replayed as if it answered until three more
+failures in a row hold it back again. Tool events from
+`@meter_tool` and `report_tool_call` are not held back: `configure()` can send
+them to another endpoint, so they keep being sent, and the buffer replays them
+even while the AI records ahead of them are still failing.
 
 At exit, queued records get the first share of the shutdown budget (see
 [Shutdown](#shutdown)).
@@ -2780,9 +2865,32 @@ answering, are not lost: they are held in a bounded in-memory buffer and
 replayed automatically in the background every 30 seconds, or as soon as a
 delivery succeeds again, reusing each event's original `Idempotency-Key` so
 replays can never double-bill. A backlog replays 16 records at a time, about
-50 a second at a 300 ms round trip next to your live traffic. Permanent
-failures (401/403/404/422) are never buffered, and buffered events expire
-after 24 hours. The buffer is drained on shutdown (see below).
+50 a second at a 300 ms round trip next to your live traffic. Each key and
+address replays on its own, for usage records and tool events alike: while one
+is still failing and not yet held back, a flush tries one batch of its oldest
+records (up to 16, or 32 in the exit flush), sets the rest of that key's
+records aside in order, and replays the records of other keys and addresses
+behind them as usual. Tool events always replay this way, since no tool
+address is ever held back. While a key and address are held
+back after three failures, each replay batch sends just one of their records
+to find out whether they answer again, and fills the rest of the batch from
+the other keys and addresses; while that record waits on an address that
+hangs, the next batches keep replaying the others. However many held-back
+addresses hang at once, their records never take the last 8 slots of a batch,
+so the other keys' records still replay; the held-back keys left without a
+slot wait, in order, for one to free, or replay as usual once a live send finds
+their address answering again. Before those three
+failures, and for tool events, which are never held back, a batch waits for
+each of its records until its send gives up: an address that hangs holds the
+next batch back for `REVENIUM_METERING_TIMEOUT_SECONDS` (10 seconds by
+default), or until a `flush_metering()` runs out of time if that comes first,
+once per flush, after which the flush sets that address's records aside and
+replays the others. With one record of such an address held ahead of another
+customer's 100, `flush_metering(5)` delivered 31 of the 100 at the default
+send timeout and left the rest buffered, and all 100 in 1.1 seconds with the
+send timeout at 1 second. Permanent failures
+(401/403/404/422) are never buffered, and buffered events expire after 24
+hours. The buffer is drained on shutdown (see below).
 
 The buffer holds up to 20,000 events, eleven minutes of an outage at 30
 records a second. A typical LiteLLM record takes about 2.3 KB in memory, so a
@@ -2815,8 +2923,12 @@ background threads to send the records still queued, builds the records that
 overflowed to the store-and-forward buffer, then flushes the buffer, oldest
 first, up to 32 records at a time, one attempt per record. Once a usage record or a tool event fails
 in a way worth retrying (unreachable, timed out, 429 or 5xx), the flush sends
-no more records of that kind, leaving them unsent, and keeps sending the other
-kind, since tool events can go to a different endpoint. Records still queued, being sent, unbuilt
+no more records of that kind under that key to that address, leaving them
+unsent, and keeps sending the rest, since each can go to a different endpoint.
+A batch waits for each of its records until its send gives up, except the one
+record it sends to a key and address already held back after three failures,
+so an address that hangs without having failed three times in a row can use
+up the rest of the budget. Records still queued, being sent, unbuilt
 or unsent at the end are dropped and logged once, as a warning with a count.
 
 A process ended by SIGTERM's default action skips `atexit`, and with it that

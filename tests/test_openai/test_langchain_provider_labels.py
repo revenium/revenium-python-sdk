@@ -36,6 +36,7 @@ from revenium_middleware._core.exceptions import BudgetExceededError
 from revenium_middleware.openai.langchain import _model_call, attach_to, unified_handler
 from revenium_middleware.openai.langchain.unified_handler import UnifiedReveniumCallbackHandler
 from entry_points import calls, mistral
+from provider_stop_reasons import ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM
 
 INPUT_TOKENS = 13
 OUTPUT_TOKENS = 5
@@ -240,13 +241,20 @@ class ChatPerplexity(BaseChatModel):
 
 
 class ChatLiteLLM(ChatPerplexity):
-    """Like langchain-litellm's: sets no ls_provider, so langchain-core derives it from the class name."""
+    """Like langchain-litellm's: sets no ls_provider, so langchain-core derives it from the class name,
+    and leaves its route out of ``_identifying_params``."""
 
     model: str = "gpt-4o-mini"
+    api_base: Optional[str] = None
+    custom_llm_provider: Optional[str] = None
 
     @property
     def _llm_type(self):
         return "litellm-chat"
+
+    @property
+    def _identifying_params(self):
+        return {"model": self.model}
 
 
 def invoke(model):
@@ -273,6 +281,30 @@ def assert_callback_attribution(record):
     assert (record.get("subscriber") or {}).get("id") == "sub-callback"
 
 
+CHAT_LITELLM_ROUTES = [
+    pytest.param({"model": "claude-haiku-4-5"}, "ANTHROPIC", "anthropic", id="claude"),
+    pytest.param({"model": "anthropic/claude-haiku-4-5"}, "ANTHROPIC", "anthropic", id="claude-with-route-prefix"),
+    pytest.param({"model": "gpt-4o-mini"}, "OPENAI", "openai", id="gpt"),
+    pytest.param({"model": "my-private-model"}, "LITELLM", None, id="provider-litellm-cannot-name"),
+    pytest.param({"model": "openai/sonar", "api_base": "https://api.perplexity.ai"}, "PERPLEXITY", "perplexity",
+                 id="openai-route-at-perplexity"),
+    pytest.param({"model": "openai/sonar", "api_base": "https://eu.api.perplexity.ai/v1"}, "PERPLEXITY", "perplexity",
+                 id="openai-route-at-a-perplexity-subdomain"),
+    pytest.param({"model": "sonar", "custom_llm_provider": "openai", "api_base": "https://api.perplexity.ai"},
+                 "PERPLEXITY", "perplexity", id="custom-provider-openai-at-perplexity"),
+    pytest.param({"model": "openai/gpt-4o-mini", "api_base": "https://llm-gw.corp/perplexity/v1"}, "OPENAI", "openai",
+                 id="openai-route-at-a-gateway-whose-path-names-perplexity"),
+    pytest.param({"model": "openai/sonar", "api_base": "https://api.perplexity.ai/v1/it's-a-route"},
+                 "PERPLEXITY", "perplexity", id="address-its-repr-double-quotes"),
+    pytest.param({"model": "openai/sonar", "api_base": "https://api.perplexity.ai/v1/it's-\"a\"-route"},
+                 "PERPLEXITY", "perplexity", id="address-its-repr-escapes"),
+    pytest.param({"model": "openai/gpt-4o-mini", "tags": ["note api_base='https://api.perplexity.ai'"]},
+                 "OPENAI", "openai", id="tag-holding-an-address-assignment"),
+    pytest.param({"model": "gpt-4o-mini", "tags": ["x, custom_llm_provider='perplexity')"]},
+                 "OPENAI", "openai", id="tag-holding-a-provider-assignment"),
+]
+
+
 class TestProviderLabels:
     @pytest.mark.parametrize("ls_provider, model, provider, model_source", [
         pytest.param("openai", "gpt-4o-mini", "OPENAI", "OPENAI", id="openai"),
@@ -294,7 +326,7 @@ class TestProviderLabels:
         pytest.param("cohere", "command-r", "COHERE", "COHERE", id="cohere"),
         pytest.param("huggingface", "HuggingFaceH4/zephyr-7b-beta", "HUGGINGFACE", "HUGGINGFACE",
                      id="huggingface"),
-        pytest.param("litellm", "gpt-4o-mini", "LITELLM", "LITELLM", id="litellm"),
+        pytest.param("litellm", "my-private-model", "LITELLM", "LITELLM", id="litellm-provider-unnamed"),
         pytest.param("perplexity", "sonar", "PERPLEXITY", "PERPLEXITY", id="perplexity"),
         # The Anthropic wrap labels an AnthropicVertex call ANTHROPIC as well.
         pytest.param("anthropicvertex", "claude-sonnet-4-5", "ANTHROPIC", "ANTHROPIC", id="chat-anthropic-vertex"),
@@ -319,17 +351,33 @@ class TestProviderLabels:
         assert sent[0]["cache_read_token_count"] == VERTEX_CACHE_READ
         assert sent[0]["is_streamed"] is True
 
-    @pytest.mark.parametrize("model_class, provider", [
-        pytest.param(ChatPerplexity, "PERPLEXITY", id="perplexity"),
-        pytest.param(ChatLiteLLM, "LITELLM", id="litellm"),
-    ])
-    def test_a_provider_langchain_core_names_from_the_class_is_recorded_under_its_label(
-            self, records, model_class, provider):
-        assert invoke(model_class(callbacks=[attributed_handler()])) == "hi"
+    def test_a_provider_langchain_core_names_from_the_class_is_recorded_under_its_label(self, records):
+        assert invoke(ChatPerplexity(callbacks=[attributed_handler()])) == "hi"
         sent = records()
         assert len(sent) == 1, sent
-        assert (sent[0]["provider"], sent[0]["model_source"]) == (provider, provider)
+        assert (sent[0]["provider"], sent[0]["model_source"]) == ("PERPLEXITY", "PERPLEXITY")
         assert_callback_attribution(sent[0])
+
+    @pytest.mark.parametrize("route, provider, model_host", CHAT_LITELLM_ROUTES)
+    def test_a_chat_litellm_call_is_recorded_under_the_provider_that_serves_its_route(
+            self, records, route, provider, model_host):
+        """BACK-4338: the callback labels a ChatLiteLLM call as the LiteLLM client wrap labels the same call."""
+        assert invoke(ChatLiteLLM(**route, callbacks=[attributed_handler()])) == "hi"
+        sent = records()
+        assert len(sent) == 1, sent
+        assert (sent[0]["provider"], sent[0]["model_source"]) == (provider, "LITELLM")
+        assert sent[0].get("model_host") == model_host
+        assert_callback_attribution(sent[0])
+
+    @pytest.mark.parametrize("route, provider, _model_host", CHAT_LITELLM_ROUTES)
+    def test_a_chat_litellm_call_is_cap_checked_under_its_recorded_provider(
+            self, records, route, provider, _model_host):
+        checked = []
+        with patch.object(unified_handler, "transport_checks_caps", return_value=False), \
+                patch.object(unified_handler, "check_enforcement",
+                             side_effect=lambda metadata, **keywords: checked.append(keywords["provider"])):
+            invoke(ChatLiteLLM(**route, callbacks=[attributed_handler()]))
+        assert checked == [provider]
 
     def test_a_chat_mistralai_call_is_recorded_under_mistral(self, records):
         """BACK-4258: a real ChatMistralAI call is recorded once under Mistral, not OpenAI."""
@@ -352,7 +400,7 @@ class TestProviderLabels:
 
 VENDORS = [
     pytest.param(GeminiStandIn, GeminiNativeAsync, "Google", id="gemini"),
-    pytest.param(LiteLLMStandIn, LiteLLMNativeAsync, "LITELLM", id="litellm"),
+    pytest.param(LiteLLMStandIn, LiteLLMNativeAsync, "OPENAI", id="litellm"),
     pytest.param(PerplexityStandIn, PerplexityNativeAsync, "PERPLEXITY", id="perplexity-native"),
 ]
 
@@ -572,6 +620,21 @@ TRUNCATED_SHAPES = [
 ]
 
 
+
+CLAUDE_STOP_SHAPES = [
+    pytest.param(invoke, "anthropic", "claude-haiku-4-5",
+                 lambda reason: {"response_metadata": {"stop_reason": reason}}, id="anthropic"),
+    pytest.param(invoke, "anthropicvertex", "claude-sonnet-4-5",
+                 lambda reason: {"llm_output": {"stop_reason": reason}}, id="vertex-claude-invoke"),
+    pytest.param(stream, "anthropicvertex", "claude-sonnet-4-5",
+                 lambda reason: {"response_metadata": {"stop_reason": reason}}, id="vertex-claude-stream"),
+    pytest.param(invoke, "amazon_bedrock", "anthropic.claude-3-haiku-20240307-v1:0",
+                 lambda reason: {"llm_output": {"stop_reason": reason}}, id="chat-bedrock"),
+    pytest.param(invoke, "amazon_bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                 lambda reason: {"response_metadata": {"stopReason": reason, "model_provider": "bedrock_converse"}},
+                 id="bedrock-converse"),
+]
+
 class TestStopReasons:
     """BACK-4226: a callback record carries the stop reason the vendor's LangChain class reported."""
 
@@ -633,6 +696,13 @@ class TestStopReasons:
                          for reason, value in GOOGLE_AI_STOP_REASONS.items()
                          if isinstance(reason, str) and _model_call._STOP_REASONS.get(reason.lower(), "END") != value}
         assert not disagreements
+
+    @pytest.mark.parametrize("call, ls_provider, model, shape_for", CLAUDE_STOP_SHAPES)
+    @pytest.mark.parametrize("provider_reason, expected", ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM)
+    def test_a_refused_paused_or_overflowed_claude_answer_is_recorded_as_node_and_go_record_it(
+            self, records, call, ls_provider, model, shape_for, provider_reason, expected):
+        model_stand_in = _stop_stand_in(ls_provider, model, **shape_for(provider_reason))
+        assert _sent_stop_reason(records, call, model_stand_in) == expected
 
     def test_a_tool_call_finish_matches_the_anthropic_wrap(self, records):
         shape = {"response_metadata": {"stop_reason": "tool_use"}}
@@ -1270,3 +1340,22 @@ class TestVertexGeminiImages:
     def test_a_streamed_vertex_gemini_image_answer_stays_one_chat_record(self, records):
         assert stream(_vertex_image_stand_in()) == VERTEX_TEXT
         _assert_recorded_as_chat_only(records)
+
+
+@pytest.mark.parametrize("text, fields", [
+    pytest.param("ChatLiteLLM(model='m', api_base='https://a.example/v1', custom_llm_provider='openai')",
+                 {"api_base": "https://a.example/v1", "custom_llm_provider": "openai"}, id="top-level-fields"),
+    pytest.param("ChatLiteLLM(api_base=\"https://a.example/it's\")", {"api_base": "https://a.example/it's"},
+                 id="double-quoted"),
+    pytest.param("ChatLiteLLM(api_base='https://a.example/\\\\x\\'y')", {"api_base": "https://a.example/\\x'y"},
+                 id="escapes"),
+    pytest.param("ChatLiteLLM(client=Inner(api_base='https://api.perplexity.ai'), model='m')", {},
+                 id="assignment-inside-another-value"),
+    pytest.param("ChatLiteLLM(model_kwargs={'api_base': 'https://api.perplexity.ai'}, model='m')", {},
+                 id="key-inside-a-dict-value"),
+    pytest.param("ChatLiteLLM(api_base=None, custom_llm_provider=None)", {}, id="unset-fields"),
+    pytest.param("ChatLiteLLM(note=<weird it's>, api_base='https://api.perplexity.ai')", {},
+                 id="repr-that-is-not-python-names-nothing"),
+])
+def test_a_chat_litellm_repr_gives_up_only_its_own_string_route_fields(text, fields):
+    assert _model_call._repr_route_fields({"repr": text}) == fields

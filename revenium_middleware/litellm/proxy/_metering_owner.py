@@ -48,8 +48,6 @@ _owner = None
 
 _CALLBACK_MODULE = "revenium_middleware.litellm.proxy.middleware"
 LITELLM_CALLBACK_LISTS = ("callbacks", "success_callback", "_async_success_callback")
-# The provider label every LiteLLM call is metered under, client or proxy.
-LITELLM_PROVIDER = "LITELLM"
 
 
 def register_metering_guardrail(guardrail):

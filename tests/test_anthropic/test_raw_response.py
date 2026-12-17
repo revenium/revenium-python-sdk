@@ -18,6 +18,7 @@ httpx2 = pytest.importorskip("httpx2")
 
 import revenium_middleware.anthropic  # noqa: E402,F401  installs the patches
 from revenium_middleware.anthropic.raw_response import is_raw_response  # noqa: E402
+from provider_stop_reasons import ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM  # noqa: E402
 
 DATED_MODEL = "claude-sonnet-4-5-20250929"
 REQUEST_ID = "req_stub"
@@ -355,6 +356,68 @@ class TestStopSequenceFinish:
 
         assert_one_record(stub, records, streamed=True)
         assert records[0]["stop_reason"] == "END_SEQUENCE"
+
+
+@pytest.mark.parametrize("provider_reason, expected", ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM)
+class TestStopReasonsTheOtherSdksRecord:
+    """A refused answer, a paused turn and a context-window overflow are
+    recorded as the Node and Go SDKs record them (BACK-3602)."""
+
+    @staticmethod
+    def stub_finishing_with(provider_reason):
+        return StubAnthropic(finish={"stop_reason": provider_reason, "stop_sequence": None})
+
+    def test_create(self, records, provider_reason, expected):
+        stub = self.stub_finishing_with(provider_reason)
+        stub.sync_client().messages.create(**REQUEST)
+
+        assert_one_record(stub, records, streamed=False)
+        assert records[0]["stop_reason"] == expected
+
+    def test_async_create(self, records, provider_reason, expected):
+        stub = self.stub_finishing_with(provider_reason)
+        asyncio.run(stub.async_client().messages.create(**REQUEST))
+
+        assert_one_record(stub, records, streamed=False)
+        assert records[0]["stop_reason"] == expected
+
+    def test_create_stream(self, records, provider_reason, expected):
+        stub = self.stub_finishing_with(provider_reason)
+        list(stub.sync_client().messages.create(stream=True, **REQUEST))
+
+        assert_one_record(stub, records, streamed=True)
+        assert records[0]["stop_reason"] == expected
+
+    def test_async_create_stream(self, records, provider_reason, expected):
+        stub = self.stub_finishing_with(provider_reason)
+
+        async def call():
+            return [event async for event in await stub.async_client().messages.create(stream=True, **REQUEST)]
+
+        asyncio.run(call())
+
+        assert_one_record(stub, records, streamed=True)
+        assert records[0]["stop_reason"] == expected
+
+    def test_messages_stream(self, records, provider_reason, expected):
+        stub = self.stub_finishing_with(provider_reason)
+        with stub.sync_client().messages.stream(**REQUEST) as stream:
+            stream.get_final_message()
+
+        assert_one_record(stub, records, streamed=True)
+        assert records[0]["stop_reason"] == expected
+
+    def test_async_messages_stream(self, records, provider_reason, expected):
+        stub = self.stub_finishing_with(provider_reason)
+
+        async def call():
+            async with stub.async_client().messages.stream(**REQUEST) as stream:
+                return await stream.get_final_message()
+
+        asyncio.run(call())
+
+        assert_one_record(stub, records, streamed=True)
+        assert records[0]["stop_reason"] == expected
 
 
 class TestRawResponseDetection:

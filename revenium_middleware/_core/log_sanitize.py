@@ -27,9 +27,10 @@ Usage:
                  sanitize_for_logging(args), sanitize_for_logging(kwargs))
 """
 
+import hashlib
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Optional
 
 from revenium_middleware._core.secret_shapes import (
     SECRET_LABEL_ENDINGS,
@@ -268,5 +269,17 @@ def redact_error_text(text: str, max_len: int) -> str:
 
 def address_without_credentials(url) -> str:
     """Scheme, host, port and path of an ``httpx.URL``: never its userinfo, query or fragment."""
+    return f"{address_origin(url)}{url.path}"
+
+
+def address_origin(url) -> str:
+    """Scheme, host and port of an ``httpx.URL``: for an address whose path can carry a credential."""
     port = f":{url.port}" if url.port is not None else ""
-    return f"{url.scheme}://{url.host}{port}{url.path}"
+    return f"{url.scheme}://{url.host}{port}"
+
+
+def credential_fingerprint(api_key: Optional[str]) -> str:
+    """A digest naming ``api_key`` without revealing it; ``""`` for no key."""
+    if not isinstance(api_key, str) or not api_key:
+        return ""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]

@@ -10,22 +10,22 @@ import fnmatch
 import inspect
 import logging
 import math
-import sys
 from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlparse
 
+from .litellm_proxy_router import running_proxy_router
+
 PERPLEXITY_UPSTREAM = "perplexity"
 PERPLEXITY_HOST = "api.perplexity.ai"
+PERPLEXITY_DOMAIN = "perplexity.ai"
 OPENAI_COMPATIBLE_UPSTREAMS = frozenset({"openai", "openai_like", "custom_openai"})
 # Where LiteLLM 1.110 and later keep an upstream's own usage.cost once they have
 # written their own bill into usage.cost.
 LITELLM_UPSTREAM_USAGE_COST = "upstream_usage_cost"
 LITELLM_PER_REQUEST_DEPLOYMENT_MARKER = "original_model_id"
 LITELLM_CACHE_HIT = "cache_hit"
-# Read from sys.modules, never imported: only a running LiteLLM proxy has loaded it.
-LITELLM_PROXY_SERVER_MODULE = "litellm.proxy.proxy_server"
 
 logger = logging.getLogger("revenium_middleware")
 
@@ -77,13 +77,14 @@ def reported_cost_fields(usage: Any) -> Dict[str, float]:
     return reported
 
 
-def perplexity_serves(litellm_provider: Optional[str], api_base: Any) -> bool:
-    """Whether Perplexity answered a LiteLLM call: through LiteLLM's Perplexity provider, or through
-    an OpenAI-compatible route pointed at Perplexity's address. Any other provider is billed by its
-    own tokens whatever its address says."""
-    if litellm_provider == PERPLEXITY_UPSTREAM:
-        return True
-    return litellm_provider in OPENAI_COMPATIBLE_UPSTREAMS and _names_perplexity(api_base)
+def is_on_perplexity_domain(api_base: Any) -> bool:
+    """Whether ``api_base``'s host is ``perplexity.ai`` or one of its subdomains; a path or another host naming
+    Perplexity is not."""
+    try:
+        host = (urlparse(str(api_base or "")).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return host == PERPLEXITY_DOMAIN or host.endswith("." + PERPLEXITY_DOMAIN)
 
 
 def _names_perplexity(api_base: Any) -> bool:
@@ -128,7 +129,7 @@ def _registered_on_the_proxys_router(deployment: Mapping) -> bool:
     into its own ``user_config`` cannot also make its own deployment's address the operator's."""
     model_info = deployment.get("model_info")
     deployment_id = model_info.get("id") if isinstance(model_info, Mapping) else None
-    router = getattr(sys.modules.get(LITELLM_PROXY_SERVER_MODULE), "llm_router", None)
+    router = running_proxy_router()
     if not isinstance(deployment_id, str) or not deployment_id or router is None:
         return False
     try:
@@ -150,21 +151,25 @@ def _serves_model(registered_model: Any, recorded_model: Any) -> bool:
 
 
 def _deployment_is_perplexitys(deployment: Mapping) -> bool:
-    """Only an operator's own deployment counts, and one with an address must name Perplexity in it:
-    a ``perplexity/`` deployment, a catch-all included, may point at another server."""
+    """Only an operator's own deployment counts: a ``perplexity/`` one, a catch-all included, at no address
+    or one naming Perplexity, since it may point at another server; or an OpenAI-compatible one whose address
+    names Perplexity anywhere, path included, a looser address rule than client mode's
+    ``litellm_provider.perplexity_serves``, which takes Perplexity's domain only. Any other provider is billed
+    by its own tokens whatever its address says."""
     if _built_from_caller_credentials(deployment) or not _registered_on_the_proxys_router(deployment):
         return False
     api_base = deployment.get("api_base")
     if api_base and not _names_perplexity(api_base):
         return False
-    return perplexity_serves(_deployment_provider(deployment), api_base)
+    provider = _deployment_provider(deployment)
+    return provider == PERPLEXITY_UPSTREAM or (provider in OPENAI_COMPATIBLE_UPSTREAMS and bool(api_base))
 
 
 def _same_address(called: Any, recorded: Any) -> bool:
     return isinstance(called, str) and isinstance(recorded, str) and called.rstrip("/") == recorded.rstrip("/")
 
 
-def _is_perplexitys_host(address: Any) -> bool:
+def _is_perplexity_api_host(address: Any) -> bool:
     return isinstance(address, str) and urlparse(address).hostname == PERPLEXITY_HOST
 
 
@@ -179,7 +184,7 @@ def _called_the_recorded_address(recorded_api_base: Any, *call_params_sources: A
             called = params["api_base"]
             if recorded_api_base:
                 return _same_address(called, recorded_api_base)
-            return _is_perplexitys_host(called)
+            return _is_perplexity_api_host(called)
     return False
 
 
@@ -202,18 +207,41 @@ def litellm_reported_cost_fields(hidden_params: Any, usage: Any) -> Dict[str, fl
     return reported_cost_fields(usage)
 
 
-def served_perplexity_cost_fields(response: Any, usage: Any, litellm_params: Any,
-                                  model_call_details: Any = None, logging_obj: Any = None) -> Dict[str, float]:
-    """Perplexity's own charge for a call LiteLLM served, keyed by metering field. Empty unless the
-    operator's deployment is Perplexity's, since LiteLLM serves a caller's own ``custom_llm_provider``
-    over the deployment's, and empty when Perplexity's total is not a positive number: a stream that
-    lost its last chunk's charge keeps the zero skeleton of the interim chunks. Empty for a repeat
-    LiteLLM's response cache answered: Perplexity charged for the first call only."""
+def litellm_bills_streams_itself() -> bool:
+    """Whether the installed LiteLLM writes its own bill into a stream's ``usage.cost``, setting the upstream's
+    figure aside under ``LITELLM_UPSTREAM_USAGE_COST`` only when that was a bare number, which Perplexity's
+    breakdown is not."""
+    try:
+        from litellm.litellm_core_utils import core_helpers
+    except ImportError:
+        return False
+    return getattr(core_helpers, "UPSTREAM_USAGE_COST", None) == LITELLM_UPSTREAM_USAGE_COST
+
+
+def perplexity_deployment_called(litellm_params: Any, model_call_details: Any = None) -> bool:
+    """Whether LiteLLM's router called the operator's own Perplexity deployment, at that deployment's address.
+    The deployment decides, not the caller's ``custom_llm_provider``, which LiteLLM serves over it."""
     nested_params = model_call_details.get("litellm_params") if isinstance(model_call_details, Mapping) else None
     deployment = _routed_deployment(litellm_params, nested_params)
-    if not _deployment_is_perplexitys(deployment) or \
-            not _called_the_recorded_address(deployment.get("api_base"), litellm_params, nested_params) or \
-            _answered_from_cache(response, model_call_details, logging_obj):
+    return _deployment_is_perplexitys(deployment) and \
+        _called_the_recorded_address(deployment.get("api_base"), litellm_params, nested_params)
+
+
+def carries_perplexity_reported_cost(response: Any, litellm_params: Any, model_call_details: Any = None,
+                                     logging_obj: Any = None) -> bool:
+    """Whether the row for a call LiteLLM served carries Perplexity's reported cost, whichever meter writes
+    it: the router called the operator's own Perplexity deployment (``perplexity_deployment_called``), and
+    LiteLLM's response cache did not answer the call, since Perplexity charged for the first call only."""
+    return perplexity_deployment_called(litellm_params, model_call_details) and \
+        not _answered_from_cache(response, model_call_details, logging_obj)
+
+
+def served_perplexity_cost_fields(response: Any, usage: Any, litellm_params: Any,
+                                  model_call_details: Any = None, logging_obj: Any = None) -> Dict[str, float]:
+    """Perplexity's own charge for a call LiteLLM served, keyed by metering field. Empty unless
+    ``carries_perplexity_reported_cost``, and empty when Perplexity's total is not a positive number: a stream
+    that lost its last chunk's charge keeps the zero skeleton of the interim chunks."""
+    if not carries_perplexity_reported_cost(response, litellm_params, model_call_details, logging_obj):
         return {}
     reported = litellm_reported_cost_fields(getattr(response, "_hidden_params", None), usage)
     return reported if reported.get("total_cost", 0) > 0 else {}

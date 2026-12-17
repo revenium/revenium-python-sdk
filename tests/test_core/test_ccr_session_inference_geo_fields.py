@@ -210,6 +210,20 @@ class TestOnlyWhereAnthropicBills:
 
         assert "inferenceGeo" not in body
 
+    @pytest.mark.parametrize("model_host", ["vertex", "bedrock", "foundry"])
+    def test_a_claude_record_labelled_anthropic_that_another_host_bills_is_sent_without_it(self, model_host):
+        body = _metered_body(FIELDS, provider="ANTHROPIC", model="claude-opus-4-8", model_source="LITELLM",
+                             model_host=model_host)
+
+        assert "inferenceGeo" not in body
+        assert (body["provider"], body["modelHost"]) == ("ANTHROPIC", model_host)
+
+    def test_a_claude_record_labelled_anthropic_that_anthropic_hosts_keeps_it(self):
+        body = _metered_body(FIELDS, provider="ANTHROPIC", model="claude-opus-4-8", model_source="LITELLM",
+                             model_host="anthropic")
+
+        assert body["inferenceGeo"] == INFERENCE_GEO
+
     @pytest.mark.parametrize("provider", ["ANTHROPIC", "Anthropic"])
     def test_a_direct_anthropic_record_keeps_it(self, provider):
         body = _metered_body(FIELDS, provider=provider, model="claude-opus-4-8", model_source="ANTHROPIC")

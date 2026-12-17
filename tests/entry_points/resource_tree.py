@@ -99,6 +99,8 @@ def _ollama_roots():
 
 
 def _names_listed_in(value):
+    if _is_host_table(value):
+        return set().union(*(_names_listed_in(names) for names in value.values()))
     if isinstance(value, collections.abc.Mapping):
         return {key for key in value if isinstance(key, str)}
     if isinstance(value, (tuple, list, set, frozenset)):
@@ -106,11 +108,17 @@ def _names_listed_in(value):
     return set()
 
 
+def _is_host_table(value):
+    return (isinstance(value, collections.abc.Mapping) and bool(value)
+            and all(isinstance(names, collections.abc.Mapping) for names in value.values()))
+
+
 def litellm_lazy_names():
     """Every name litellm serves through its module ``__getattr__``, which ``dir(litellm)`` omits until first use."""
-    # The registry module keeps these names as tuples up to litellm 1.109 and as
-    # name-to-location mappings from 1.110, so every listed name is collected and
-    # the walk keeps only the ones that resolve to a litellm function.
+    # The registry module keeps these names as tuples up to litellm 1.109, as
+    # name-to-location mappings from 1.110 and as one host-module-to-mapping
+    # table from 1.113, so every listed name is collected and the walk keeps
+    # only the ones that resolve to a litellm function.
     try:
         registry = importlib.import_module(LITELLM_LAZY_IMPORT_REGISTRY)
     except ImportError:

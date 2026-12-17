@@ -189,6 +189,14 @@ def test_a_registry_module_yields_the_names_it_lists_as_tuples_or_mapping_keys()
     assert resource_tree.names_listed_by(registry) == {"acreate", "completion"}
 
 
+def test_a_registry_module_yields_the_names_under_each_host_of_a_host_table():
+    registry = types.ModuleType("registry")
+    exec("", vars(registry))
+    registry.LAZY_ATTRIBUTES = {"litellm": {"acreate": (".utils", "acreate")},
+                                "litellm.utils": {"token_counter": (".utils", "token_counter")}}
+    assert resource_tree.names_listed_by(registry) == {"acreate", "token_counter"}
+
+
 def test_the_litellm_walk_does_not_depend_on_which_names_were_touched_first():
     _require("litellm")
     import litellm

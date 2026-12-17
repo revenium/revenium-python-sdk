@@ -25,6 +25,7 @@ pytest.importorskip("litellm")
 
 import litellm  # noqa: E402
 
+from revenium_middleware._core import litellm_provider  # noqa: E402
 from revenium_middleware.litellm.client import middleware as mw  # noqa: E402
 
 from . import fake_perplexity_upstream  # noqa: E402
@@ -115,13 +116,27 @@ def test_a_perplexity_answer_through_litellm_is_recorded_at_perplexitys_reported
     CALL_STYLES[style](**call_kwargs(fake_perplexity_upstream.api_base(upstream)))
 
     row = only_row(payloads)
-    assert row["provider"] == "LITELLM"
+    assert row["provider"] == "PERPLEXITY"
     assert row["is_streamed"] is False
     assert sent_cost(row) == {
         "input_token_cost": pytest.approx(REPORTED_INPUT),
         "output_token_cost": pytest.approx(REPORTED_OUTPUT),
         "total_cost": pytest.approx(REPORTED_TOTAL),
     }
+
+
+@pytest.mark.parametrize("style", ["acompletion", "completion", "acompletion-stream"])
+def test_a_perplexity_fallback_answering_a_failed_call_is_recorded_at_perplexitys_reported_cost(
+        style, payloads, upstream):
+    """LiteLLM 1.105.7's own sync stream breaks once a fallback answers, so only the async stream is driven."""
+    fallback = {**call_kwargs(fake_perplexity_upstream.api_base(upstream)), "mock_response": None}
+    del fallback["messages"]
+    CALL_STYLES[style](model="anthropic/claude-haiku-4-5", messages=MESSAGES, api_key="sk-fake",
+                       mock_response=Exception("primary unavailable"), fallbacks=[fallback])
+
+    row = only_row(payloads)
+    assert (row["provider"], row["model_host"]) == ("PERPLEXITY", "perplexity")
+    assert sent_cost(row) == REPORTED_COST
 
 
 @pytest.mark.parametrize("style", STREAM_STYLES)
@@ -322,12 +337,31 @@ def test_a_streamed_perplexity_text_completion_keeps_the_total_on_its_usage_chun
 
 
 @pytest.mark.parametrize("style", sorted(CALL_STYLES))
-def test_an_openai_route_at_perplexitys_address_is_recorded_at_perplexitys_reported_cost(style, payloads, upstream):
+def test_an_openai_route_at_perplexitys_address_is_recorded_at_perplexitys_reported_cost(
+        style, payloads, upstream, monkeypatch):
     perplexity_address = fake_perplexity_upstream.api_base(upstream, "/perplexity")
+    monkeypatch.setattr(litellm_provider, "is_on_perplexity_domain", lambda api_base: api_base == perplexity_address)
 
     CALL_STYLES[style](**call_kwargs(perplexity_address, model="openai/sonar"))
 
-    assert only_row(payloads)["total_cost"] == pytest.approx(REPORTED_TOTAL)
+    row = only_row(payloads)
+    assert row["total_cost"] == pytest.approx(REPORTED_TOTAL)
+    assert row["provider"] == "PERPLEXITY"
+
+
+@pytest.mark.parametrize("style", sorted(CALL_STYLES))
+def test_perplexity_routing_through_a_gateway_path_keeps_perplexitys_label_host_and_reported_cost(
+        style, payloads, upstream):
+    CALL_STYLES[style](**call_kwargs(fake_perplexity_upstream.api_base(upstream, "/perplexity")))
+
+    row = only_row(payloads)
+    assert (row["provider"], row["model_host"]) == ("PERPLEXITY", "perplexity")
+    assert row["total_cost"] == pytest.approx(REPORTED_TOTAL)
+
+
+def stand_in_for_perplexitys_host(monkeypatch, address):
+    """The local upstream plays Perplexity's own host, which BACK-4338 requires of an OpenAI-compatible route."""
+    monkeypatch.setattr(litellm_provider, "is_on_perplexity_domain", lambda api_base: api_base == address)
 
 
 def base_url_call_kwargs(base_url, model, **extra):
@@ -338,8 +372,9 @@ def base_url_call_kwargs(base_url, model, **extra):
 
 @pytest.mark.parametrize("style", sorted(CALL_STYLES))
 def test_an_openai_route_given_base_url_at_perplexitys_address_is_recorded_at_perplexitys_reported_cost(
-        style, payloads, upstream):
+        style, payloads, upstream, monkeypatch):
     perplexity_address = fake_perplexity_upstream.api_base(upstream, "/perplexity")
+    stand_in_for_perplexitys_host(monkeypatch, perplexity_address)
 
     CALL_STYLES[style](**base_url_call_kwargs(perplexity_address, model="openai/sonar"))
 
@@ -347,9 +382,11 @@ def test_an_openai_route_given_base_url_at_perplexitys_address_is_recorded_at_pe
 
 
 @pytest.mark.parametrize("style", PLAIN_STYLES)
-def test_base_url_at_perplexitys_address_wins_over_a_plain_api_base_as_it_does_in_litellm(style, payloads, upstream):
+def test_base_url_at_perplexitys_address_wins_over_a_plain_api_base_as_it_does_in_litellm(style, payloads, upstream,
+                                                                                         monkeypatch):
     plain_address = fake_perplexity_upstream.api_base(upstream)
     perplexity_address = fake_perplexity_upstream.api_base(upstream, "/perplexity")
+    stand_in_for_perplexitys_host(monkeypatch, perplexity_address)
 
     CALL_STYLES[style](**call_kwargs(plain_address, model="openai/sonar", base_url=perplexity_address))
 
@@ -375,7 +412,7 @@ def test_a_non_perplexity_call_given_base_url_still_sends_no_cost(style, payload
                  id="base-url-none-falls-back-to-api-base"),
 ])
 def test_the_requested_address_is_read_the_way_litellm_reads_it(kwargs, expected):
-    assert mw._requested_api_base(kwargs) == expected
+    assert litellm_provider.routed_api_base(kwargs) == expected
 
 
 @pytest.mark.parametrize("style", sorted(CALL_STYLES))
@@ -405,7 +442,7 @@ def test_perplexitys_reported_cost_reaches_the_wire_as_totalCost(style, upstream
     body = _wire_body_of(lambda: CALL_STYLES[style](**call_kwargs(fake_perplexity_upstream.api_base(upstream))))
 
     assert body["totalCost"] == pytest.approx(REPORTED_TOTAL)
-    assert body["provider"] == "LITELLM"
+    assert body["provider"] == "PERPLEXITY"
     assert "requestCost" not in body
     assert "searchQueriesCost" not in body
 
@@ -419,10 +456,15 @@ def test_perplexitys_reported_cost_reaches_the_wire_as_totalCost(style, upstream
     pytest.param("azure", "https://perplexity.openai.azure.com", False, id="azure-at-perplexity-named-host"),
     pytest.param("hosted_vllm", "https://perplexity.internal", False, id="vllm-at-perplexity-named-host"),
     pytest.param("openai", None, False, id="openai-without-address"),
+    pytest.param("openai", "https://gateway.example.com/perplexity-migration/v1", False,
+                 id="openai-gateway-whose-path-names-perplexity"),
+    pytest.param("openai", "https://perplexity.example.com/v1", False, id="openai-at-a-host-named-perplexity"),
+    pytest.param("openai", "https://api.perplexity.ai.example.com/v1", False, id="openai-at-a-lookalike-host"),
+    pytest.param("custom_openai", "https://eu.api.perplexity.ai/v1", True, id="openai-route-at-a-perplexity-subdomain"),
 ])
 def test_only_perplexity_or_an_openai_route_at_its_address_counts_as_served_by_perplexity(
         provider, api_base, expected):
-    assert mw._served_by_perplexity(SimpleNamespace(kwargs={"api_base": api_base}), provider) is expected
+    assert mw._served_by_perplexity({"api_base": api_base}, provider) is expected
 
 
 def close_sync_stream_after_first_chunk(**kwargs):

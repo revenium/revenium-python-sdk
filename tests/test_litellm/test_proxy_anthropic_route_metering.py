@@ -204,7 +204,7 @@ class TestAnthropicShapedRouteIsMetered:
         assert args["cache_creation_token_count"] == EXPECTED_CACHE_CREATION_TOKENS
         assert args["middleware_source"] == "PROXY"
         assert args["model"] == ANTHROPIC_MODEL
-        assert args["provider"] == "LITELLM"
+        assert args["provider"] == "ANTHROPIC"
         assert args["model_source"] == "LITELLM"
 
     def test_transaction_id_is_the_litellm_id_not_the_anthropic_message_id(

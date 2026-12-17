@@ -932,8 +932,8 @@ import revenium_middleware.perplexity
 from revenium_middleware._core import patch_registry
 from revenium_middleware.openai import middleware as mw
 
-print(json.dumps([patch_registry.is_patched(mw._PERPLEXITY_CHAT_WRAP),
-                  patch_registry.is_patched(mw._PERPLEXITY_ASYNC_CHAT_WRAP)]))
+print(json.dumps([patch_registry.is_patched(mw.PERPLEXITY_CHAT_CREATE_PATCH),
+                  patch_registry.is_patched(mw.PERPLEXITY_ASYNC_CHAT_CREATE_PATCH)]))
 """
 
 

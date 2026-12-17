@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Dict, NamedTuple
+from typing import Any, Dict, NamedTuple, Optional
 from revenium_middleware import client, get_client, run_async_in_thread, shutdown_event
 from revenium_middleware._core.call_ownership import (
     LITELLM, claim_call_for_transport, owned_by_outer_wrapper, peek_callback_metadata, take_callback_metadata
@@ -28,14 +28,16 @@ from revenium_middleware._core.cache_tokens import (
     extract_cache_creation_ttl_counts,
     extract_cache_tokens,
     prompt_tokens_fold_cache,
+    serving_provider,
     without_openai_cache_writes,
 )
 from revenium_middleware._core.config import Config, is_capture_prompts_enabled, is_selective_metering_enabled
 from revenium_middleware._core.perplexity_cost import (  # noqa: F401  constants re-exported
     OPENAI_COMPATIBLE_UPSTREAMS,
     PERPLEXITY_UPSTREAM,
+    carries_perplexity_reported_cost,
+    litellm_bills_streams_itself,
     litellm_reported_cost_fields,
-    perplexity_serves,
     reported_cost_fields,
 )
 from revenium_middleware._core.usage_iterations import (
@@ -58,8 +60,12 @@ from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.metering import current_client, recorded_under
 from revenium_middleware._core.patch_registry import wrap_once
 from revenium_middleware._core.selective_metering import reported_if_unmetered
+from revenium_middleware._core.litellm_provider import (
+    LITELLM_PROVIDER, invoicing_provider, litellm_routed_provider, metered_provider, model_host, model_host_field,
+    perplexity_serves, routed_api_base,
+)
 from revenium_middleware.litellm.proxy._metering_owner import (
-    LITELLM_PROVIDER, client_wrapper_records_failure_of, guardrail_meters_request, guardrail_records_failure,
+    client_wrapper_records_failure_of, guardrail_meters_request, guardrail_records_failure,
     guardrail_records_success, proxy_meters_request,
 )
 from revenium_middleware.litellm.proxy._health_check import is_litellm_health_check, note_health_check_skipped
@@ -88,11 +94,22 @@ UNRECORDED_ENTRY_POINTS = (
 OPENAI_INTEGRATION_MODULE = "revenium_middleware.openai"
 
 PROXY_STRIP_STREAM_USAGE = "_litellm_strip_stream_usage"
+FALLBACKS_ATTEMPTED_HEADER = "x-litellm-attempted-fallbacks"
 CHAT_OPERATION = "CHAT"
 EMBED_OPERATION = "EMBED"
 
 _metered_call_in_progress: ContextVar[bool] = ContextVar("revenium_litellm_metered_call", default=False)
 _stream_without_usage_warned = False
+
+
+class _CallRoute(NamedTuple):
+    """Where a call was sent: the LiteLLM provider, its label, the raw provider that invoices it, which only
+    ``model_host_field`` turns into the wire ``model_host``, and whether its record sends the cost Perplexity
+    reported instead of leaving the call to token pricing."""
+    upstream_provider: Any = None
+    provider: Optional[str] = None
+    invoicing_provider: Optional[str] = None
+    perplexity_cost_applies: bool = False
 
 
 class _PreparedCall(NamedTuple):
@@ -103,6 +120,7 @@ class _PreparedCall(NamedTuple):
     caller_requested_usage: bool
     model: Any = None
     metering_client: Any = None
+    route: _CallRoute = _CallRoute()
 
 
 def _selectively_unmetered(metered_by_proxy, kwargs):
@@ -168,9 +186,10 @@ def _with_proxy_usage_read_here(call):
 def _prepare_call(args, kwargs, callback_metadata=None, model=None):
     explicit_metadata = _take_explicit_metadata(kwargs)
     usage_metadata = _merged_usage_metadata(explicit_metadata, callback_metadata)
+    route = _call_route(model, kwargs)
     if _checks_caps_here(kwargs):
         check_enforcement(_caps_identity(usage_metadata, explicit_metadata), model=_cap_check_model(model, kwargs),
-                          provider=LITELLM_PROVIDER)
+                          provider=route.provider)
     request_time_dt = datetime.datetime.now(datetime.timezone.utc)
     logger.debug(
         "Calling LiteLLM with args: %s, kwargs: %s",
@@ -182,7 +201,7 @@ def _prepare_call(args, kwargs, callback_metadata=None, model=None):
     if is_streaming:
         kwargs, caller_requested_usage = _with_forced_usage_reporting(kwargs)
     return _PreparedCall(kwargs, usage_metadata, request_time_dt, is_streaming, caller_requested_usage, model,
-                         current_client())
+                         current_client(), route)
 
 
 def _checks_caps_here(kwargs):
@@ -211,9 +230,9 @@ def _check_unmetered_call(wrapped, args, kwargs):
     if not _checks_caps_here(kwargs):
         return
     usage_metadata = _merged_usage_metadata(explicit_metadata, peek_callback_metadata(LITELLM))
-    check_enforcement(_caps_identity(usage_metadata, explicit_metadata),
-                      model=_cap_check_model(_requested_model(wrapped, args, kwargs), kwargs),
-                      provider=LITELLM_PROVIDER)
+    model = _requested_model(wrapped, args, kwargs)
+    check_enforcement(_caps_identity(usage_metadata, explicit_metadata), model=_cap_check_model(model, kwargs),
+                      provider=_call_route(model, kwargs).provider)
 
 
 def _call_unmetered(wrapped, args, kwargs):
@@ -294,39 +313,151 @@ def _cap_check_model(model, kwargs):
     return f"{vendor}/{model}"
 
 
-def _requested_api_base(kwargs):
-    """The address the call was sent to. LiteLLM takes ``base_url`` as an
-    alias of ``api_base`` and lets it win when both are given."""
-    base_url = kwargs.get("base_url")
-    return base_url if base_url is not None else kwargs.get("api_base")
+def _route_for(upstream_provider, served_by_perplexity, model, proxied=False):
+    """The one rule that turns where a call went into the label it is checked
+    against caps under and recorded under, and the host that invoices it.
+
+    A call the LiteLLM proxy serves takes the label and host the gateway's
+    guardrail checks and records it under, the provider LiteLLM routed it to,
+    so an OpenAI-compatible deployment at Perplexity's host stays ``OPENAI``;
+    whether Perplexity's reported cost is sent is decided apart from the label.
+    """
+    host = upstream_provider if proxied else invoicing_provider(upstream_provider, served_by_perplexity)
+    return _CallRoute(upstream_provider, metered_provider(host, model), host,
+                      perplexity_cost_applies=served_by_perplexity and not proxied)
 
 
-def _upstream_provider(call):
-    """The LiteLLM provider that served ``call``, resolved from the request.
+def _proxied(kwargs):
+    return isinstance(kwargs.get("proxy_server_request"), Mapping)
+
+
+def _labelled(route, model):
+    """``route`` with any label or host it lacks filled in from ``model`` and the provider it went to."""
+    host = route.invoicing_provider or route.upstream_provider
+    return route._replace(provider=route.provider or metered_provider(host, model), invoicing_provider=host)
+
+
+def _loose_route(upstream_provider, served_by_perplexity):
+    """The route the loose ``upstream_provider`` and ``served_by_perplexity`` keywords describe, or None when
+    they describe none."""
+    if upstream_provider is None and not served_by_perplexity:
+        return None
+    return _CallRoute(upstream_provider, invoicing_provider=invoicing_provider(upstream_provider, served_by_perplexity),
+                      perplexity_cost_applies=bool(served_by_perplexity))
+
+
+def _the_one_route(route, other_route):
+    """The single route a caller gave. Given two, one would be dropped unseen, so that is refused."""
+    if route is not None and other_route is not None:
+        raise TypeError("A LiteLLM record takes one route; got two")
+    if route is not None:
+        return route
+    return other_route if other_route is not None else _CallRoute()
+
+
+def _call_route(model, kwargs):
+    """The routing facts one call is checked against caps under, and recorded under unless a fallback
+    answered it (``_served_route``): the metered and the selectively-unmetered paths both read this, so
+    they can never check the same call under two labels.
+
+    Whether Perplexity served a call the LiteLLM proxy serves is known only once LiteLLM has resolved the
+    address it calls, so ``_served_route`` settles it after the call; the label does not depend on it.
+    """
+    upstream_provider = _provider_litellm_routes_to(model, kwargs)
+    if _proxied(kwargs):
+        return _route_for(upstream_provider, False, model, proxied=True)
+    return _route_for(upstream_provider, _served_by_perplexity(kwargs, upstream_provider), model)
+
+
+def _provider_litellm_routes_to(model, kwargs):
+    """The LiteLLM provider a call to ``model`` is routed to, resolved from the request as LiteLLM resolves it.
 
     Read from the request because a non-streamed response does not carry it:
     ``_hidden_params["custom_llm_provider"]`` is set on stream chunks only.
-    LiteLLM has just resolved the same arguments to make the call, so this
-    resolution cannot newly fail; if it does, the response decides alone.
+    None when it cannot be resolved; the response's own hidden params then
+    decide the cache arithmetic alone.
     """
-    if not call.model:
+    if not model:
         return None
     try:
-        from litellm import get_llm_provider
-
-        return get_llm_provider(
-            call.model,
-            custom_llm_provider=call.kwargs.get("custom_llm_provider"),
-            api_base=_requested_api_base(call.kwargs),
-        )[1]
+        return litellm_routed_provider(kwargs, model)
     except Exception as e:  # noqa: BLE001 - metering must never break the caller
         logger.debug("Could not resolve the LiteLLM provider for this call: %s", e)
         return None
 
 
-def _served_by_perplexity(call, upstream_provider):
-    """Whether Perplexity answered ``call``; see ``perplexity_serves``."""
-    return perplexity_serves(upstream_provider, _requested_api_base(call.kwargs))
+def _served_by_perplexity(kwargs, upstream_provider):
+    """Whether Perplexity answered a call client mode made with ``kwargs``, which decides whether its reported
+    cost is sent: client mode's host rule, ``perplexity_serves``."""
+    return perplexity_serves(upstream_provider, routed_api_base(kwargs))
+
+
+def _proxied_row_carries_perplexitys_cost(kwargs, answer):
+    """Whether the row for a call the LiteLLM proxy served carries Perplexity's reported cost. Asked after the
+    call, of ``answer`` and of the logging object the proxy handed down, with the guardrail's own question,
+    ``carries_perplexity_reported_cost``, so the charge does not change with which meter writes the gateway's
+    row. The request alone cannot answer it: a deployment with no address of its own names Perplexity's host
+    only once LiteLLM has resolved it, and only LiteLLM knows whether its response cache answered."""
+    logging_obj = kwargs.get("litellm_logging_obj")
+    logged_call_details = getattr(logging_obj, "model_call_details", None)
+    return carries_perplexity_reported_cost(answer, None, logged_call_details, logging_obj)
+
+
+def _fallbacks_attempted(sources):
+    """How many fallbacks LiteLLM moved through before one answered, read from the header it stamps on the
+    response; 0 when the requested model answered."""
+    for source in sources:
+        attempted = _field(_field(_field(source, "_hidden_params"), "additional_headers"), FALLBACKS_ATTEMPTED_HEADER)
+        if isinstance(attempted, int) and not isinstance(attempted, bool) and attempted > 0:
+            return attempted
+    return 0
+
+
+def _made_by_litellms_router(kwargs):
+    """Whether LiteLLM's Router made this call, as one attempt of its own fallback walk: it stamps the walk's
+    count on the answer it hands back, which names no entry of the request's or LiteLLM's global fallback list.
+    The Router marks its calls with their model group, the test LiteLLM's ``completion`` applies itself."""
+    return any(isinstance(kwargs.get(key), Mapping) and "model_group" in kwargs[key]
+               for key in ("metadata", "litellm_metadata"))
+
+
+def _fallback_that_answered(kwargs, attempted):
+    """The ``attempted``-th entry of the fallback list LiteLLM walked: the request's own, else its global one."""
+    fallbacks = kwargs.get("fallbacks") or litellm.model_fallbacks
+    if isinstance(fallbacks, (list, tuple)) and attempted <= len(fallbacks):
+        return fallbacks[attempted - 1]
+    return None
+
+
+def _served_route(call, *sources):
+    """The route of what answered ``call``, with whether Perplexity's reported cost applies settled for a call
+    the LiteLLM proxy served (``_proxied_row_carries_perplexitys_cost``). ``sources`` end with the answer itself."""
+    route = _route_of_what_answered(call, sources)
+    if _proxied(call.kwargs):
+        return route._replace(perplexity_cost_applies=_proxied_row_carries_perplexitys_cost(call.kwargs, sources[-1]))
+    return route
+
+
+def _route_of_what_answered(call, sources):
+    """The route of what answered ``call``: its own, unless LiteLLM answered it from one of its fallbacks.
+
+    A fallback's provider is the one LiteLLM names on the response. Its
+    address is the fallback's own, else the request's when the fallback stays
+    on the request's host: LiteLLM drops the request's address on a switch of
+    provider, and the response does not carry the address it used.
+    """
+    attempted = _fallbacks_attempted(sources)
+    if not attempted or _made_by_litellms_router(call.kwargs):
+        return call.route
+    fallback = _fallback_that_answered(call.kwargs, attempted)
+    overrides = fallback if isinstance(fallback, Mapping) else {}
+    model = fallback if isinstance(fallback, str) else overrides.get("model", _field(sources[-1], "model"))
+    provider = (serving_provider(*(_field(source, "_hidden_params") for source in sources))
+                or _provider_litellm_routes_to(model, overrides))
+    address = routed_api_base(overrides)
+    if address is None and model_host(provider) == model_host(call.route.upstream_provider):
+        address = routed_api_base(call.kwargs)
+    return _route_for(provider, perplexity_serves(provider, address), model, _proxied(call.kwargs))
 
 
 def _captured_prompt_fields(request_kwargs, response=None, accumulated_content=None):
@@ -367,23 +498,18 @@ def _submit_image_record(chat_payload, image_output, usage_metadata, main_key):
 
 
 def _meter_completion(response, call):
-    upstream_provider = _upstream_provider(call)
-    served_by_perplexity = _served_by_perplexity(call, upstream_provider)
     metered_as_stream = call.is_streaming and _is_stream(response)
     if call.is_streaming and not metered_as_stream and guardrail_records_success(call.kwargs):
         return response
     if metered_as_stream:
         with recorded_under(call.metering_client):
             metered = handle_streaming_response(response, call.request_time_dt, call.usage_metadata,
-                                                call.caller_requested_usage, request_kwargs=call.kwargs,
-                                                upstream_provider=upstream_provider, call=call,
-                                                served_by_perplexity=served_by_perplexity)
+                                                call.caller_requested_usage, request_kwargs=call.kwargs, call=call)
     else:
         metered = handle_response(response, call.request_time_dt, call.usage_metadata, False,
                                   captured_prompts=_captured_prompt_fields(call.kwargs, response=response),
-                                  upstream_provider=upstream_provider,
                                   iteration_request=_iteration_request(call.kwargs),
-                                  served_by_perplexity=served_by_perplexity,
+                                  route=_served_route(call, response),
                                   generated_images=response_image_count(response, call.kwargs))
     if get_client() is not None:
         claim_call_for_transport(LITELLM, None if metered_as_stream else getattr(response, "id", None))
@@ -405,7 +531,8 @@ def _record_failure(failure, call, last_chunk=None, usage=None):
     try:
         with recorded_under(call.metering_client):
             handle_response(last_chunk or _failed_response(call.model), call.request_time_dt, call.usage_metadata,
-                            call.is_streaming, usage=usage, failure=failure)
+                            call.is_streaming, usage=usage, failure=failure, route=call.route,
+                            reported_cost_applies=False)
     except Exception as e:
         logger.warning("Could not record a failed LiteLLM call: %s", e)
 
@@ -555,7 +682,8 @@ def embedding_wrapper(wrapped, _, args, kwargs):
         return _leave_to_guardrail(wrapped, args, kwargs)
     call = _prepare_call(args, kwargs, _proxied_request_attribution(kwargs), _requested_model(wrapped, args, kwargs))
     response = _call_owning_metering(wrapped, args, call.kwargs)
-    return handle_response(response, call.request_time_dt, call.usage_metadata, False, EMBED_OPERATION)
+    return handle_response(response, call.request_time_dt, call.usage_metadata, False, EMBED_OPERATION,
+                           route=call.route, reported_cost_applies=False)
 
 
 def aembedding_wrapper(wrapped, _, args, kwargs):
@@ -573,7 +701,8 @@ def aembedding_wrapper(wrapped, _, args, kwargs):
 async def _metered_aembedding(wrapped, args, kwargs):
     call = _prepare_call(args, kwargs, _proxied_request_attribution(kwargs), _requested_model(wrapped, args, kwargs))
     response = await _await_owning_metering(wrapped, args, call.kwargs)
-    return handle_response(response, call.request_time_dt, call.usage_metadata, False, EMBED_OPERATION)
+    return handle_response(response, call.request_time_dt, call.usage_metadata, False, EMBED_OPERATION,
+                           route=call.route, reported_cost_applies=False)
 
 
 _WRAPPERS_BY_ENTRY_POINT = {
@@ -821,19 +950,29 @@ def _iterations_the_stream_accumulated(provider_iterator):
 
 
 class _StreamMeter:
-    """Collects a LiteLLM stream's chunks and meters the call once."""
+    """Collects a LiteLLM stream's chunks and meters the call once.
 
-    def __init__(self, request_time_dt, usage_metadata, caller_requested_usage, request_kwargs=None,
-                 upstream_provider=None, stream=None, call=None, served_by_perplexity=False):
+    With ``call``, the record is filed under the route of what answered it
+    (``_served_route``): the call's own, unless a fallback answered, though the
+    cap check before the call judged the call's own. ``route`` serves only a
+    stream with no call.
+    """
+
+    def __init__(self, request_time_dt, usage_metadata, caller_requested_usage, *, request_kwargs=None,
+                 stream=None, call=None, route: Optional[_CallRoute] = None):
         self._call = call
-        self._served_by_perplexity = served_by_perplexity
+        self._route = _the_one_route(call.route if call is not None else None, route)
+        self._proxied = call is not None and _proxied(call.kwargs)
+        # A fallback's provider shows only on its chunks, so a stream that may be a fallback's keeps any cost
+        # Perplexity reports; the record sends it only when the route it is filed under says that cost applies.
+        self._watches_perplexity_cost = not self._proxied and (
+            self._route.perplexity_cost_applies or bool(_fallbacks_attempted((stream,))))
         self._stream = stream
         self._provider_iterator = _provider_iterator(stream)
         self._iterations = None
         self._request_time_dt = request_time_dt
         self._metering_client = current_client()
         self._call_context = CallContext()
-        self._upstream_provider = upstream_provider
         self._usage_metadata = usage_metadata
         self._caller_requested_usage = caller_requested_usage
         self._request_kwargs = request_kwargs
@@ -857,7 +996,7 @@ class _StreamMeter:
         self._last_chunk = chunk
         if getattr(chunk, "usage", None) is not None:
             self._usage_chunk = chunk
-        if self._served_by_perplexity:
+        if self._watches_perplexity_cost:
             self._keep_hidden_cost(chunk)
             self._keep_listed_cost()
         self._iterations = _iterations_litellm_attached(chunk) or self._iterations
@@ -893,6 +1032,11 @@ class _StreamMeter:
             logger.debug("Could not read LiteLLM's list of stream pieces", exc_info=True)
 
     def _streamed_cost_fields(self):
+        # A stream the LiteLLM proxy serves is charged from what the gateway's guardrail and callback read, the
+        # answer as LiteLLM finished it, so which meter writes the row never changes the charge. A LiteLLM that
+        # bills streams itself keeps no Perplexity breakdown there, so the row stays token-priced, as theirs does.
+        if self._proxied:
+            return _SEND_NO_COST if litellm_bills_streams_itself() else _NO_STREAMED_COST
         if self._hidden_cost_fields is not _NO_STREAMED_COST:
             return self._hidden_cost_fields
         return self._listed_cost_fields
@@ -928,26 +1072,32 @@ class _StreamMeter:
         litellm_usage = attached if attached is not None else getattr(self._usage_chunk, "usage", None)
         return self._provider_usage.replacing(litellm_usage) or attached
 
+    def _answering_route(self, chunk):
+        return self._route if self._call is None else _served_route(self._call, self._stream, chunk)
+
     def _meter(self, completed, error):
         failure = litellm_call_failure(error, self._outer) if error is not None and self._call is not None else None
         usage = self._usage()
         if failure is not None:
-            _record_failure(failure, self._call, self._usage_chunk or self._last_chunk, usage)
+            chunk = self._usage_chunk or self._last_chunk
+            _record_failure(failure, self._call._replace(route=self._answering_route(chunk)), chunk, usage)
             return
         if self._last_chunk is None:
             return
         if self._usage_chunk is None and usage is None and completed:
             _warn_stream_without_usage()
             return
+        recorded_chunk = self._usage_chunk or self._last_chunk
+        requested_model = (self._request_kwargs or {}).get("model")
         try:
             with recorded_under(self._metering_client):
-                handle_response(self._usage_chunk or self._last_chunk, self._request_time_dt,
+                handle_response(recorded_chunk, self._request_time_dt,
                                 self._usage_metadata, True, usage=usage, captured_prompts=self._captured_prompts(),
-                                upstream_provider=self._upstream_provider,
+                                route=_labelled(self._answering_route(recorded_chunk),
+                                                requested_model or getattr(recorded_chunk, "model", None)),
                                 usage_iterations=self._usage_iterations(),
                                 iteration_request=_iteration_request(self._request_kwargs),
-                                served_by_perplexity=self._served_by_perplexity
-                                and (completed or self._usage_chunk is not None),
+                                reported_cost_applies=completed or self._usage_chunk is not None,
                                 streamed_cost_fields=self._streamed_cost_fields(),
                                 generated_images=counted_images(list(self._image_counts.values()),
                                                                 self._request_kwargs))
@@ -1044,10 +1194,15 @@ def handle_streaming_response(stream, request_time_dt, usage_metadata, caller_re
                               request_kwargs=None, upstream_provider=None, call=None, served_by_perplexity=False):
     """Wrap a LiteLLM stream so the call is metered once, from its usage chunk.
 
-    With ``call``, a stream broken off by an exception is recorded as an error."""
+    With ``call``, a stream broken off by an exception is recorded as an error,
+    and the record is filed under the route of what answered the call, a
+    fallback's when one did (``_served_route``). Without one, it
+    is filed under the route ``upstream_provider`` and ``served_by_perplexity``
+    describe, labelled from the requested model, or the streamed model when the
+    request is not given. Giving both raises TypeError."""
     return _ObservedStream(
-        stream, _StreamMeter(request_time_dt, usage_metadata, caller_requested_usage, request_kwargs,
-                             upstream_provider, stream, call, served_by_perplexity)
+        stream, _StreamMeter(request_time_dt, usage_metadata, caller_requested_usage, request_kwargs=request_kwargs,
+                             stream=stream, call=call, route=_loose_route(upstream_provider, served_by_perplexity))
     )
 
 
@@ -1109,29 +1264,43 @@ def _submit_main_record(payload, idempotency_key):
 
 def handle_response(response, request_time_dt, usage_metadata, is_streaming, operation_type=CHAT_OPERATION,
                     usage=None, captured_prompts=None, upstream_provider=None, usage_iterations=None,
-                    iteration_request=None, failure=None, served_by_perplexity=False, generated_images=None,
-                    streamed_cost_fields=_NO_STREAMED_COST):
+                    iteration_request=None, failure=None, served_by_perplexity=False,
+                    generated_images=None, streamed_cost_fields=_NO_STREAMED_COST,
+                    route: Optional[_CallRoute] = None, reported_cost_applies=True):
     """
     Process a complete response (either streaming or non-streaming) and send metering data.
     Returns the original response.
 
     ``captured_prompts`` holds the prompt capture fields for the row, which
-    only a chat call with capture on has. ``upstream_provider`` is the LiteLLM
-    provider resolved from the request; it decides, ahead of the response's
-    own hidden params, whether ``prompt_tokens`` holds the cache tokens too.
+    only a chat call with capture on has. ``route`` carries the LiteLLM
+    provider the request was routed to, which decides, ahead of the response's
+    own hidden params, whether ``prompt_tokens`` holds the cache tokens too;
+    the label the record is filed under, which differs from the one the call's
+    spending-cap check used when a fallback answered; and the host that
+    invoices the call. A caller with no route passes
+    the loose ``upstream_provider`` and ``served_by_perplexity``, which build
+    one; giving them beside a route raises TypeError. Any label or host
+    missing is worked out from the response's model. The record leaves ``model_host`` out when
+    that host is None.
     ``usage_iterations`` stands in for ``usage.iterations`` when a stream's
     usage chunk dropped them; ``iteration_request`` is what the pass records
     read the advisor's model from. ``failure`` marks the record of a failed
     call: stop reason ERROR, with its error reason and its own key.
-    ``served_by_perplexity`` sends the cost Perplexity reported, whose total
-    holds its request and search fees, instead of leaving it to token pricing;
+    A call Perplexity served sends the cost Perplexity reported, whose total
+    holds its request and search fees, instead of leaving it to token pricing,
+    unless ``reported_cost_applies`` is False: a failed call, an embedding or a
+    stream cut off before its usage chunk has no such cost, and keeps the
+    route's label.
     ``streamed_cost_fields`` is the breakdown a stream's meter kept from Perplexity's answer.
     ``generated_images`` is the image count of a successful answer: a Gemini
     answer with images and their output tokens then sends a chat record with
     the text tokens only, plus an image record priced per image.
     """
+    given_route = _the_one_route(route, _loose_route(upstream_provider, served_by_perplexity))
     if current_client() is None:
         return response  # metering disabled (no API key configured)
+    route = _labelled(given_route, getattr(response, "model", None))
+    sends_reported_cost = route.perplexity_cost_applies and reported_cost_applies
 
     response_time_dt = datetime.datetime.now(datetime.timezone.utc)
     response_time = response_time_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1143,7 +1312,8 @@ def handle_response(response, request_time_dt, usage_metadata, is_streaming, ope
         # Extract token counts from LiteLLM response
         reported_usage = usage if usage is not None else getattr(response, 'usage', None)
         main_usage = _main_record_usage(reported_usage, usage_iterations)
-        image_output = None if failure else gemini_image_output(upstream_provider, generated_images, reported_usage)
+        image_output = None if failure else gemini_image_output(route.upstream_provider, generated_images,
+                                                                reported_usage)
         prompt_tokens = main_usage.prompt_tokens
         completion_tokens = main_usage.completion_tokens
         if image_output is not None:
@@ -1152,7 +1322,7 @@ def handle_response(response, request_time_dt, usage_metadata, is_streaming, ope
         cache_creation_tokens = main_usage.cache_creation_tokens
         total_tokens = prompt_tokens + completion_tokens
         upstream_sources = (
-            {"custom_llm_provider": upstream_provider},
+            {"custom_llm_provider": route.upstream_provider},
             getattr(response, "_hidden_params", None),
             # The caller called LiteLLM directly, so this is the deployment;
             # a stream's usage chunk names it nowhere else.
@@ -1211,7 +1381,8 @@ def handle_response(response, request_time_dt, usage_metadata, is_streaming, ope
                 "cost_type": "AI",
                 "model": getattr(response, 'model', 'litellm-model'),
                 "input_token_count": input_tokens,
-                "provider": LITELLM_PROVIDER,
+                "provider": route.provider,
+                **model_host_field(route.invoicing_provider),
                 "model_source": LITELLM_PROVIDER,
                 "reasoning_token_count": 0,
                 "request_time": request_time,
@@ -1235,7 +1406,7 @@ def handle_response(response, request_time_dt, usage_metadata, is_streaming, ope
                 "middleware_source": "PYTHON",
                 **(captured_prompts or {}),
             }
-            if served_by_perplexity:
+            if sends_reported_cost:
                 completion_args.update(_perplexity_cost_fields(response, reported_usage, is_streaming,
                                                                streamed_cost_fields))
 

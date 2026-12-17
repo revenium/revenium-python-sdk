@@ -24,6 +24,7 @@ from entry_points import calls, perplexity_cost
 from entry_points.perplexity_cost import BATCH_COSTS, INPUT_COST, OUTPUT_COST, TOTAL_COST
 
 TESTS_DIR = Path(__file__).resolve().parents[1]
+GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH = "https://llm-gw.example.com/perplexity/v1"
 REPORTED_COST = {"total_cost": TOTAL_COST, "input_token_cost": INPUT_COST, "output_token_cost": OUTPUT_COST}
 CHAT_COMPLETION_PARSED_BY_THE_PERPLEXITY_SDK = pytest.mark.skipif(
     sys.version_info < (3, 11),
@@ -260,6 +261,9 @@ def test_a_chat_openai_call_to_perplexity_inside_a_metered_function_is_recorded_
     pytest.param(None, "OPENAI", id="no-base-url"),
     pytest.param("https://api.openai.com/v1", "OPENAI", id="openai"),
     pytest.param(perplexity_cost.PERPLEXITY_BASE_URL, "PERPLEXITY", id="perplexity"),
+    pytest.param("https://eu.api.perplexity.ai/v1", "PERPLEXITY", id="perplexity-subdomain"),
+    pytest.param(GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH, "OPENAI", id="gateway-naming-perplexity-in-its-path"),
+    pytest.param("https://perplexity.example.com/v1", "OPENAI", id="another-host-naming-perplexity"),
 ])
 def test_chat_openai_is_labelled_by_the_base_url_it_calls(base_url, provider):
     from langchain_core.load import dumpd
@@ -270,6 +274,53 @@ def test_chat_openai_is_labelled_by_the_base_url_it_calls(base_url, provider):
     labels = {"provider": provider, "model_source": provider}
     assert _model_call.provider_metadata_for(serialized, {}, metadata) == labels
     assert _model_call.transport_scope_for(serialized, {}, metadata) == frozenset({OPENAI})
+
+
+@pytest.mark.parametrize("base_url, provider", [
+    pytest.param(GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH, "PERPLEXITY", id="gateway-naming-perplexity-in-its-path"),
+    pytest.param(perplexity_cost.PERPLEXITY_BASE_URL, "PERPLEXITY", id="perplexity"),
+    pytest.param("https://api.openai.com/v1", "OPENAI", id="openai"),
+])
+def test_with_only_the_perplexity_integration_chat_openai_is_checked_under_the_label_its_transport_records(
+        base_url, provider, monkeypatch):
+    """Without the OpenAI integration the Perplexity integration meters every client whose base URL names
+    Perplexity, so the callback, which checks the caps then, judges the call under the label that record carries."""
+    from types import SimpleNamespace
+
+    from langchain_core.load import dumpd
+    from langchain_openai import ChatOpenAI
+    from revenium_middleware._core import perplexity_usage_metadata
+    from revenium_middleware._core.patch_keys import PERPLEXITY_CHAT_CREATE_PATCH
+    from revenium_middleware.perplexity import middleware as perplexity_middleware
+
+    installed = {PERPLEXITY_CHAT_CREATE_PATCH}
+    monkeypatch.setattr(_model_call, "is_patched", lambda wrap: wrap in installed)
+    monkeypatch.setattr(perplexity_usage_metadata, "is_patched", lambda wrap: wrap in installed)
+    serialized = dumpd(ChatOpenAI(model=perplexity_cost.PERPLEXITY_MODEL, api_key="stub", base_url=base_url))
+    metadata = {"ls_provider": "openai"}
+
+    metered_by_the_perplexity_transport = perplexity_middleware.client_the_perplexity_integration_meters(
+        SimpleNamespace(_client=SimpleNamespace(base_url=base_url))) is not None
+    assert metered_by_the_perplexity_transport is (provider == "PERPLEXITY")
+    assert not _model_call.transport_checks_caps(serialized, {}, metadata)
+    assert _model_call.cap_check_provider(serialized, {}, metadata) == provider
+    assert _model_call.provider_metadata_for(serialized, {}, metadata)["provider"] == provider
+
+
+@pytest.mark.parametrize("stream", [pytest.param(False, id="invoke"), pytest.param(True, id="stream")])
+def test_a_chat_openai_call_at_a_gateway_naming_perplexity_in_its_path_is_openai_with_both_integrations_imported(
+        stream, mock_revenium_client):
+    """The client wraps apply the callback's host rule, so loading them does not change the call's label."""
+    call_ownership.reset_claimed_response_ids()
+    model = perplexity_cost.chat_openai_at(GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH, [UnifiedReveniumCallbackHandler()])
+    if stream:
+        list(model.stream("hi"))
+    else:
+        model.invoke("hi")
+    calls.wait_for_metering()
+    records = perplexity_cost.recorded_costs(mock_revenium_client)
+    assert len(records) == 1, records
+    assert (records[0]["provider"], records[0]["total_cost"]) == ("OPENAI", None)
 
 
 OPENAI_BASE_URL = "https://api.openai.com/v1"

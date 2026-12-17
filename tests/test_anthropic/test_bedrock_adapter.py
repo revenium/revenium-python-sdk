@@ -3,6 +3,7 @@ Tests for Bedrock adapter functionality.
 """
 
 import json
+import re
 import pytest
 from unittest.mock import patch, MagicMock
 from botocore.stub import Stubber
@@ -147,14 +148,14 @@ class TestBedrockInvoke:
         
         # Test the function
         payload = {"messages": [{"role": "user", "content": "Hello"}]}
-        text, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, _ = bedrock_invoke("claude-3-sonnet-20240229", payload)
+        result = bedrock_invoke("claude-3-sonnet-20240229", payload)
 
         # Verify results
-        assert text == "Hello, world!"
-        assert input_tokens == 10
-        assert output_tokens == 5
-        assert cache_creation_tokens == 0
-        assert cache_read_tokens == 0
+        assert result.text == "Hello, world!"
+        assert result.input_tokens == 10
+        assert result.output_tokens == 5
+        assert result.cache_creation_tokens == 0
+        assert result.cache_read_tokens == 0
         
         # Verify client was called correctly
         mock_client.invoke_model.assert_called_once_with(
@@ -187,13 +188,13 @@ class TestBedrockInvoke:
         mock_client.invoke_model.return_value = mock_response
         
         payload = {"messages": [{"role": "user", "content": "Hello"}]}
-        text, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, _ = bedrock_invoke("claude-3-haiku-20240307", payload)
+        result = bedrock_invoke("claude-3-haiku-20240307", payload)
 
-        assert text == "Hello, world!"  # Concatenated text blocks only
-        assert input_tokens == 15
-        assert output_tokens == 8
-        assert cache_creation_tokens == 0
-        assert cache_read_tokens == 0
+        assert result.text == "Hello, world!"  # Concatenated text blocks only
+        assert result.input_tokens == 15
+        assert result.output_tokens == 8
+        assert result.cache_creation_tokens == 0
+        assert result.cache_read_tokens == 0
 
     @patch('revenium_middleware.anthropic.bedrock_adapter.get_bedrock_client')
     def test_bedrock_invoke_error_handling(self, mock_get_client):
@@ -231,15 +232,15 @@ class TestBedrockInvoke:
         mock_client.invoke_model.return_value = mock_response
 
         payload = {"messages": [{"role": "user", "content": "Hello"}]}
-        text, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, _ = bedrock_invoke(
+        result = bedrock_invoke(
             "claude-3-sonnet-20240229", payload
         )
 
-        assert text == "Cached response"
-        assert input_tokens == 20
-        assert output_tokens == 10
-        assert cache_creation_tokens == 150
-        assert cache_read_tokens == 75
+        assert result.text == "Cached response"
+        assert result.input_tokens == 20
+        assert result.output_tokens == 10
+        assert result.cache_creation_tokens == 150
+        assert result.cache_read_tokens == 75
 
     @patch('revenium_middleware.anthropic.bedrock_adapter.get_bedrock_client')
     def test_bedrock_invoke_no_cache_tokens_defaults_to_zero(self, mock_get_client):
@@ -259,12 +260,12 @@ class TestBedrockInvoke:
         mock_client.invoke_model.return_value = mock_response
 
         payload = {"messages": [{"role": "user", "content": "Hello"}]}
-        text, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, _ = bedrock_invoke(
+        result = bedrock_invoke(
             "claude-3-sonnet-20240229", payload
         )
 
-        assert cache_creation_tokens == 0
-        assert cache_read_tokens == 0
+        assert result.cache_creation_tokens == 0
+        assert result.cache_read_tokens == 0
 
     @patch.dict('os.environ', {'AWS_REGION': 'us-west-2'})
     @patch('revenium_middleware.anthropic.bedrock_adapter.get_bedrock_client')
@@ -619,6 +620,7 @@ class TestBedrockStreamWrapper:
         mock_get_client.return_value = mock_client
 
         mock_iterator = MagicMock()
+        mock_iterator.request_id = None
         mock_bedrock_invoke_stream.return_value = mock_iterator
 
         wrapper = BedrockStreamWrapper(
@@ -702,6 +704,7 @@ class TestBedrockStreamWrapper:
         mock_iterator.output_tokens = 8
         mock_iterator.cache_creation_tokens = 0
         mock_iterator.cache_read_tokens = 0
+        mock_iterator.request_id = "aws-req-final"
         mock_bedrock_invoke_stream.return_value = mock_iterator
 
         wrapper = BedrockStreamWrapper(
@@ -726,6 +729,7 @@ class TestBedrockStreamWrapper:
         assert final_message.usage.cache_read_input_tokens == 0
         assert final_message.model == "claude-3-haiku-20240307"
         assert final_message.content[0]["text"] == "Test response"
+        assert final_message.id == "aws-req-final"
 
 
 ONE_HOUR_SPLIT = {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 4696}
@@ -882,3 +886,117 @@ class TestBedrockStreamTicketId:
 
         mock_submit.assert_called_once()
         assert mock_submit.call_args[0][1].get("ticket_id") == "JIRA-456"
+
+
+class TestBedrockTransactionId:
+    """The submitted transaction_id is the AWS request id, so a record can be
+    matched to the customer's AWS invocation logs."""
+
+    @staticmethod
+    def _invoke_response(request_id):
+        body = {
+            "content": [{"type": "text", "text": "Hello"}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        }
+        response = {"body": MagicMock()}
+        response["body"].read.return_value = json.dumps(body).encode()
+        if request_id is not None:
+            response["ResponseMetadata"] = {"RequestId": request_id}
+        return response
+
+    @staticmethod
+    def _stream_response(request_id):
+        events = [
+            {"chunk": {"bytes": json.dumps({
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello"}
+            }).encode()}},
+            {"chunk": {"bytes": json.dumps({
+                "type": "message_delta", "usage": {"input_tokens": 10, "output_tokens": 5}
+            }).encode()}},
+        ]
+        response = {"body": events}
+        if request_id is not None:
+            response["ResponseMetadata"] = {"RequestId": request_id}
+        return response
+
+    @staticmethod
+    def _run_metering_now(coroutine_function, *args):
+        import asyncio
+        asyncio.run(coroutine_function())
+        return MagicMock()
+
+    def _submitted_non_streaming(self, request_id):
+        import datetime
+        from revenium_middleware.anthropic import middleware as mw
+
+        fake_client = MagicMock()
+        fake_client.invoke_model.return_value = self._invoke_response(request_id)
+        submitted = []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        with patch('revenium_middleware.anthropic.bedrock_adapter.get_bedrock_client', return_value=fake_client), \
+                patch.object(mw, '_get_thread_safe_client', return_value=MagicMock()), \
+                patch.object(mw, '_safe_run_async_in_thread', side_effect=self._run_metering_now), \
+                patch.object(mw, 'submit_ai_event',
+                             side_effect=lambda op, payload, **kw: submitted.append(payload)):
+            mw._handle_bedrock_request(
+                (), {"model": "claude-3-sonnet-20240229",
+                     "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 10},
+                {}, now, now.strftime("%Y-%m-%dT%H:%M:%SZ"), region="us-east-1")
+        assert len(submitted) == 1
+        return submitted[0]["transaction_id"]
+
+    def _submitted_streaming(self, request_id):
+        import asyncio
+        import datetime
+
+        fake_client = MagicMock()
+        fake_client.invoke_model_with_response_stream.return_value = self._stream_response(request_id)
+        submitted = []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        wrapper = BedrockStreamWrapper(
+            model="claude-3-haiku-20240307", payload={}, region="us-east-1",
+            usage_metadata={}, request_time_dt=now, request_time=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        with patch('revenium_middleware.anthropic.bedrock_adapter.get_bedrock_client', return_value=fake_client), \
+                patch('revenium_middleware.anthropic.middleware._get_thread_safe_client', return_value=MagicMock()), \
+                patch('revenium_middleware.anthropic.middleware._safe_run_async_in_thread',
+                      side_effect=self._run_metering_now), \
+                patch('revenium_middleware._core.submit_ai_event',
+                      side_effect=lambda op, payload, **kw: submitted.append(payload)):
+            with wrapper as stream:
+                list(stream.text_stream)
+        assert len(submitted) == 1
+        return submitted[0]["transaction_id"]
+
+    def test_non_streaming_meters_under_the_aws_request_id(self):
+        assert self._submitted_non_streaming("aws-req-111") == "aws-req-111"
+
+    def test_streaming_meters_under_the_aws_request_id(self):
+        assert self._submitted_streaming("aws-req-222") == "aws-req-222"
+
+    def test_non_streaming_falls_back_when_metadata_is_absent(self):
+        assert self._submitted_non_streaming(None).startswith("msg_bedrock")
+
+    def test_streaming_falls_back_when_metadata_is_absent(self):
+        assert self._submitted_streaming(None).startswith("msg_bedrock_stream")
+
+    def test_same_request_id_gives_same_transaction_id_and_different_ids_differ(self):
+        assert self._submitted_non_streaming("aws-req-same") == self._submitted_non_streaming("aws-req-same")
+        assert self._submitted_streaming("aws-req-same") == self._submitted_streaming("aws-req-same")
+        assert self._submitted_non_streaming("aws-req-a") != self._submitted_non_streaming("aws-req-b")
+        assert self._submitted_streaming("aws-req-a") != self._submitted_streaming("aws-req-b")
+
+    @pytest.mark.parametrize("aws_request_id", [None, ""], ids=["missing", "empty"])
+    def test_both_paths_fall_back_to_a_made_up_id_without_a_usable_request_id(self, aws_request_id):
+        assert re.fullmatch(r"msg_bedrock_[0-9a-f]{8}_[0-9a-f]{8}", self._submitted_non_streaming(aws_request_id))
+        assert re.fullmatch(r"msg_bedrock_stream_[0-9a-f]{8}_[0-9a-f]{8}", self._submitted_streaming(aws_request_id))
+
+    def test_both_paths_record_the_same_real_request_id(self):
+        assert self._submitted_non_streaming("aws-req-444") == self._submitted_streaming("aws-req-444") == "aws-req-444"
+
+    def test_bedrock_invoke_names_the_request_id(self):
+        fake_client = MagicMock()
+        fake_client.invoke_model.return_value = self._invoke_response("aws-req-333")
+        with patch('revenium_middleware.anthropic.bedrock_adapter.get_bedrock_client', return_value=fake_client):
+            result = bedrock_invoke("claude-3-sonnet-20240229", {"messages": []})
+        assert result.request_id == "aws-req-333"
+        assert result.text == "Hello"

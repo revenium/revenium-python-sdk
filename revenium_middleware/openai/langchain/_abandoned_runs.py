@@ -1,9 +1,10 @@
 """Forgets the LangChain runs a chat model's ``generate`` or ``agenerate``
 started when that call raises (BACK-4379).
 
-langchain-core sends no end hook to a run whose ``agenerate`` is cancelled
-while it waits (a timeout, a dropped request, a stopped agent), nor to the
-other runs of a sync ``generate`` batch once one message list raises. The
+langchain-core before 1.9.2 sends no end hook to a run whose ``agenerate`` is
+cancelled while it waits (a timeout, a dropped request, a stopped agent); 1.9.2
+ends it with ``on_llm_error``. No release sends one to the other runs of a sync
+``generate`` batch once one message list raises. The
 callback registers a ``forget`` for each run it starts inside one of these
 calls; when the call raises anything, every registered ``forget`` runs and the
 exception goes on unchanged. On success nothing runs and nothing is logged.

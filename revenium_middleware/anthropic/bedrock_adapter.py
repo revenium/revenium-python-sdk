@@ -17,11 +17,11 @@ import uuid
 import hashlib
 import threading
 
-from typing import Dict, Any, Optional, Tuple, Generator, Iterator, Union, List
+from typing import Dict, Any, NamedTuple, Optional, Tuple, Generator, Iterator, Union, List
 
 from revenium_middleware.anthropic.bedrock_model_names import anthropic_model_name, bedrock_reported_model_id  # noqa: F401
 from revenium_middleware.anthropic.bedrock_failed_calls import bedrock_failure_of
-from revenium_middleware.anthropic.bedrock_transport import suppress_transport_metering
+from revenium_middleware.anthropic.bedrock_transport import aws_request_id, suppress_transport_metering
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.exceptions import RedirectedRecordDropped
@@ -110,6 +110,11 @@ def _generate_safe_id(prefix: str = "msg_bedrock", content: str = "") -> str:
         return f"{prefix}_{content_hash}_{uuid.uuid4().hex[:8]}"
     else:
         return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def _message_id(request_id: Optional[str], fallback_prefix: str, text: str) -> str:
+    """The AWS request id as read by ``aws_request_id``, or a made-up id when AWS returned none."""
+    return request_id or _generate_safe_id(fallback_prefix, text)
 
 
 # Thread-safe cache configuration
@@ -271,7 +276,17 @@ def _extract_token_counts(usage: Any, metrics: Optional[Any] = None) -> Tuple[Op
     return input_tokens, output_tokens
 
 
-def bedrock_invoke(model: str, payload: dict, region: Optional[str] = None) -> Tuple[str, int, int, int, int, Any]:
+class BedrockInvokeResult(NamedTuple):
+    text: str
+    input_tokens: int
+    output_tokens: int
+    cache_creation_tokens: int
+    cache_read_tokens: int
+    cache_creation: Any
+    request_id: Optional[str]
+
+
+def bedrock_invoke(model: str, payload: dict, region: Optional[str] = None) -> BedrockInvokeResult:
     """
     Invoke Bedrock model with Anthropic-compatible parameters.
 
@@ -281,8 +296,8 @@ def bedrock_invoke(model: str, payload: dict, region: Optional[str] = None) -> T
         region: AWS region (defaults to AWS_REGION, then AWS_DEFAULT_REGION, then us-east-1)
 
     Returns:
-        Tuple of (text_content, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
-        cache_creation), the last being the response's per-TTL cache-write split or None
+        BedrockInvokeResult: cache_creation is the response's per-TTL cache-write split or None,
+        request_id the AWS request id from the response metadata or None when it is absent
 
     Raises:
         BedrockValidationError: For invalid input parameters
@@ -338,7 +353,15 @@ def bedrock_invoke(model: str, payload: dict, region: Optional[str] = None) -> T
         cache_read_tokens = cache_read_tokens if cache_read_tokens is not None else 0
 
         logger.debug(f"Bedrock invoke successful: {input_tokens} input tokens, {output_tokens} output tokens")
-        return text, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, usage.get("cache_creation")
+        return BedrockInvokeResult(
+            text=text,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation=usage.get("cache_creation"),
+            request_id=aws_request_id(resp),
+        )
 
     except BedrockValidationError:
         # Re-raise validation errors as-is
@@ -368,6 +391,7 @@ class BedrockStreamIterator:
         self.cache_creation_tokens = 0
         self.cache_read_tokens = 0
         self.cache_creation = None
+        self.request_id = None
         self._stream = None
         self._started = False
 
@@ -400,6 +424,8 @@ class BedrockStreamIterator:
                     body=json.dumps(self.payload),
                     accept="application/json"
                 )
+
+            self.request_id = aws_request_id(resp)
 
             # Process the streaming response
             stream = resp.get("body")
@@ -659,7 +685,7 @@ def create_anthropic_response(text: str, input_tokens: int, output_tokens: int,
     class Message(HybridAccessMixin):
         def __init__(self, text, input_tokens, output_tokens, model, request_id, cache_creation_tokens=0,
                      cache_read_tokens=0, cache_creation=None):
-            self.id = request_id or _generate_safe_id("msg_bedrock", text)
+            self.id = _message_id(request_id, "msg_bedrock", text)
             self.type = "message"
             self.role = "assistant"
             self.model = model
@@ -812,8 +838,8 @@ class BedrockStreamWrapper:
         self.cache_creation_tokens = getattr(self.stream_iterator, 'cache_creation_tokens', 0)
         self.cache_read_tokens = getattr(self.stream_iterator, 'cache_read_tokens', 0)
 
-        # Generate a response ID
-        self.response_id = _generate_safe_id("msg_bedrock_stream", self.accumulated_text)
+        self.response_id = _message_id(getattr(self.stream_iterator, 'request_id', None),
+                                       "msg_bedrock_stream", self.accumulated_text)
 
         # Create an Anthropic-compatible message object
         self.final_message = create_anthropic_response(

@@ -1,24 +1,33 @@
 """What the LangChain callback reads about a model call: the provider labels
 for the model class, and the facts LangChain kept on the result (provider
 response ids, the served model, whether it was streamed)."""
+import ast
+import io
 import logging
 import re
 import threading
+import tokenize
 from typing import Any, Dict, FrozenSet, List, Optional, Set
 
+from revenium_middleware._core.anthropic_stop_reasons import BEDROCK_CLAUDE_STOP_REASONS
 from revenium_middleware._core.bedrock_arns import bedrock_transport_flag_set, is_application_profile_arn, is_routed_arn
 from revenium_middleware._core.cache_tokens import names_claude_model
 from revenium_middleware._core.call_ownership import ANTHROPIC, BEDROCK, GOOGLE, LITELLM, OLLAMA, OPENAI, PERPLEXITY
+from revenium_middleware._core.litellm_provider import resolved_litellm_provider, routed_api_base, served_attribution
 from revenium_middleware._core.google_finish_reasons import (
     LOWER_CASE_GOOGLE_STOP_REASONS, PROMPT_BLOCKED_STOP_REASON, names_a_prompt_block,
 )
 from revenium_middleware._core.package_versions import installed_version, release_of
+from revenium_middleware._core.perplexity_cost import is_on_perplexity_domain
+from revenium_middleware._core.patch_keys import OPENAI_CHAT_CREATE_PATCH, PERPLEXITY_CHAT_CREATE_PATCH
+from revenium_middleware._core.perplexity_usage_metadata import perplexity_integration_meters_url
 from revenium_middleware._core.patch_registry import is_patched
 from revenium_middleware.openai.azure_model_resolver import recognised_azure_model_name
 
 logger = logging.getLogger("revenium_middleware.langchain")
 
 AMAZON_BEDROCK = "amazon_bedrock"
+_LITELLM_KEY = "litellm"
 
 # Keyed by LangChain's ls_provider. ChatPerplexity, ChatHuggingFace and
 # ChatAnthropicVertex set none, so langchain-core derives "perplexity",
@@ -36,7 +45,7 @@ _PROVIDER_LABELS = {
     "cohere": {"provider": "COHERE", "model_source": "COHERE"},
     "huggingface": {"provider": "HUGGINGFACE", "model_source": "HUGGINGFACE"},
     "mistral": {"provider": "MISTRAL", "model_source": "MISTRAL"},
-    "litellm": {"provider": "LITELLM", "model_source": "LITELLM"},
+    _LITELLM_KEY: {"provider": "LITELLM", "model_source": "LITELLM"},
     "perplexity": {"provider": "PERPLEXITY", "model_source": "PERPLEXITY"},
     "anthropicvertex": {"provider": "ANTHROPIC", "model_source": "ANTHROPIC"},
 }
@@ -59,7 +68,7 @@ _TRANSPORT_SCOPES = {
     "cohere": frozenset(),
     "huggingface": frozenset(),
     "mistral": frozenset(),
-    "litellm": frozenset({LITELLM}),
+    _LITELLM_KEY: frozenset({LITELLM}),
     "perplexity": frozenset({PERPLEXITY, OPENAI}),
     "anthropicvertex": frozenset({ANTHROPIC}),
 }
@@ -70,26 +79,25 @@ _TRANSPORT_SCOPES = {
 # ChatDeepSeek, ChatXAI, ChatTogether, ChatCerebras, ChatUpstage and
 # ChatOpenAIMantle subclass BaseChatOpenAI and build an openai.OpenAI client;
 # ChatAnthropicMantle calls the Anthropic SDK's Bedrock Mantle client.
-_OPENAI_CHAT_WRAP = "openai.resources.chat.completions.Completions.create"
 _ANTHROPIC_WRAP = "anthropic.resources.messages.messages.Messages.create"
 _BEDROCK_TRANSPORT_WRAP = "botocore.client.BaseClient._make_api_call"
 _CAP_CHECKING_WRAPS = {
-    "openai": (_OPENAI_CHAT_WRAP,),
-    "azure": (_OPENAI_CHAT_WRAP,),
+    "openai": (OPENAI_CHAT_CREATE_PATCH,),
+    "azure": (OPENAI_CHAT_CREATE_PATCH,),
     "anthropic": (_ANTHROPIC_WRAP,),
     "anthropic-bedrock": (_ANTHROPIC_WRAP,),
     "anthropicvertex": (_ANTHROPIC_WRAP,),
     "anthropic-mantle": (_ANTHROPIC_WRAP,),
-    "deepseek": (_OPENAI_CHAT_WRAP,),
-    "xai": (_OPENAI_CHAT_WRAP,),
-    "together": (_OPENAI_CHAT_WRAP,),
-    "cerebras": (_OPENAI_CHAT_WRAP,),
-    "upstage": (_OPENAI_CHAT_WRAP,),
-    "openai-mantle": (_OPENAI_CHAT_WRAP,),
+    "deepseek": (OPENAI_CHAT_CREATE_PATCH,),
+    "xai": (OPENAI_CHAT_CREATE_PATCH,),
+    "together": (OPENAI_CHAT_CREATE_PATCH,),
+    "cerebras": (OPENAI_CHAT_CREATE_PATCH,),
+    "upstage": (OPENAI_CHAT_CREATE_PATCH,),
+    "openai-mantle": (OPENAI_CHAT_CREATE_PATCH,),
     "ollama": ("ollama.Client.chat",),
     "google_genai": ("google.genai.models.Models.generate_content",),
-    "litellm": ("litellm.completion",),
-    "perplexity": (f"perplexity:{_OPENAI_CHAT_WRAP}", "perplexity.resources.chat.completions.CompletionsResource.create",
+    _LITELLM_KEY: ("litellm.completion",),
+    "perplexity": (PERPLEXITY_CHAT_CREATE_PATCH, "perplexity.resources.chat.completions.CompletionsResource.create",
                    "perplexity.resources.responses.responses.ResponsesResource.create"),
 }
 
@@ -139,15 +147,92 @@ def _bedrock_model_source(model_name: Optional[str]) -> str:
     return vendor.upper() if _BEDROCK_VENDOR.match(vendor) else "AWS"
 
 
-def _serialized_base_url(serialized: Dict[str, Any]) -> Any:
+def _serialized_fields(serialized: Dict[str, Any]) -> Dict[str, Any]:
     fields = serialized.get('kwargs') if isinstance(serialized, dict) else None
-    if not isinstance(fields, dict):
-        return None
+    return fields if isinstance(fields, dict) else {}
+
+
+def _serialized_base_url(serialized: Dict[str, Any]) -> Any:
+    fields = _serialized_fields(serialized)
     return fields.get('openai_api_base') or fields.get('base_url')
 
 
+# langchain-litellm's ChatLiteLLM is not serializable and leaves its route out
+# of _identifying_params, so a route set on the model is visible to the
+# callback only in the repr langchain-core serializes it as.
+_REPR_ROUTE_FIELDS = frozenset({"api_base", "custom_llm_provider"})
+_OPENING_BRACKETS = frozenset("([{")
+_CLOSING_BRACKETS = frozenset(")]}")
+_ARGUMENT_STARTS = frozenset({"(", ","})
+_ARGUMENT_ENDS = frozenset({",", ")"})
+_LAYOUT_TOKENS = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER})
+
+
+def _repr_tokens(text: str) -> List[tokenize.TokenInfo]:
+    """``text`` as Python tokens, without layout; raises ``ValueError`` for text Python would not tokenize."""
+    try:
+        tokens = [token for token in tokenize.generate_tokens(io.StringIO(text).readline)
+                  if token.type not in _LAYOUT_TOKENS]
+    except (tokenize.TokenError, SyntaxError) as error:
+        raise ValueError(error) from error
+    if any(token.type == tokenize.ERRORTOKEN for token in tokens):
+        raise ValueError("untokenizable repr")
+    return tokens
+
+
+def _is_string_argument(tokens: List[tokenize.TokenInfo], index: int) -> bool:
+    """Whether the name at ``index`` opens a ``name=<one string literal>`` argument."""
+    window = tokens[index - 1:index + 4]
+    return (len(window) == 5 and window[0].string in _ARGUMENT_STARTS and window[2].string == "="
+            and window[3].type == tokenize.STRING and window[4].string in _ARGUMENT_ENDS)
+
+
+def _top_level_string_arguments(text: str, names: FrozenSet[str]) -> Dict[str, str]:
+    """The ``names`` passed a string literal directly in the outermost call ``text`` spells, read as Python reads
+    a string literal; text inside any other value, a quoted one included, is never read."""
+    tokens = _repr_tokens(text)
+    fields = {}
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.string in _OPENING_BRACKETS and token.type == tokenize.OP:
+            depth += 1
+        elif token.string in _CLOSING_BRACKETS and token.type == tokenize.OP:
+            depth -= 1
+        elif (depth == 1 and token.type == tokenize.NAME and token.string in names
+              and _is_string_argument(tokens, index)):
+            value = ast.literal_eval(tokens[index + 2].string)
+            if isinstance(value, str):
+                fields[token.string] = value
+    return fields
+
+
+def _repr_route_fields(serialized: Dict[str, Any]) -> Dict[str, str]:
+    """The route a ChatLiteLLM repr sets, or nothing when the repr is not one Python can read."""
+    text = serialized.get('repr') if isinstance(serialized, dict) else None
+    if not isinstance(text, str):
+        return {}
+    try:
+        return _top_level_string_arguments(text, _REPR_ROUTE_FIELDS)
+    except ValueError as error:
+        logger.debug("Could not read a route from a LangChain model's repr: %s", error)
+        return {}
+
+
+def _litellm_route_labels(serialized: Dict[str, Any], invocation_params: Dict[str, Any],
+                          model_name: Optional[str]) -> Dict[str, str]:
+    """A ChatLiteLLM call's labels as the LiteLLM client wrap records it: the provider that serves the
+    model where LiteLLM routes it, with that host as ``model_host``, and ``LITELLM`` when LiteLLM names none."""
+    params = {**_repr_route_fields(serialized), **_serialized_fields(serialized), **invocation_params}
+    model = params.get('model') or params.get('model_name') or model_name
+    litellm_provider = resolved_litellm_provider(params, model)
+    return dict(_PROVIDER_LABELS[_LITELLM_KEY], **served_attribution(litellm_provider, model, routed_api_base(params)))
+
+
 def _calls_perplexity(serialized: Dict[str, Any], served_by: Optional[str]) -> bool:
-    return served_by == PERPLEXITY or "perplexity" in str(_serialized_base_url(serialized) or "").lower()
+    base_url = _serialized_base_url(serialized)
+    if served_by == PERPLEXITY or is_on_perplexity_domain(base_url):
+        return True
+    return is_patched(PERPLEXITY_CHAT_CREATE_PATCH) and perplexity_integration_meters_url(base_url)
 
 
 def provider_metadata_for(serialized: Dict[str, Any], invocation_params: Optional[Dict[str, Any]] = None,
@@ -163,6 +248,8 @@ def provider_metadata_for(serialized: Dict[str, Any], invocation_params: Optiona
     key = _provider_key(serialized or {}, invocation_params or {}, metadata or {})
     if key == "openai" and _calls_perplexity(serialized or {}, served_by):
         return _PROVIDER_LABELS["perplexity"]
+    if key == _LITELLM_KEY:
+        return _litellm_route_labels(serialized or {}, invocation_params or {}, model_name)
     labels = _PROVIDER_LABELS.get(key)
     if key == AMAZON_BEDROCK and model_name:
         return dict(labels, model_source=_bedrock_model_source(model_name))
@@ -433,31 +520,25 @@ def response_model_provider(response: Any) -> Optional[str]:
 
 # Where LangChain classes report why the answer ended: Anthropic, Vertex
 # Claude and ChatBedrock use stop_reason, ChatBedrockConverse stopReason,
-# Gemini, Cohere and Hugging Face finish_reason, Ollama done_reason. Values
-# copy the Anthropic, Bedrock and OpenAI wraps' maps, which cannot be
-# imported from here because importing those packages installs their patches.
-# The Google values are shared with the Google wrap through _core.
+# Gemini, Cohere and Hugging Face finish_reason, Ollama done_reason. The
+# OpenAI values copy the OpenAI wrap's map, which cannot be imported from here
+# because importing that package installs its patches. The Anthropic, Bedrock
+# and Google values are shared with their wraps through _core.
 _STOP_REASON_KEYS = ("stop_reason", "stopReason", "finish_reason", "done_reason")
 _STOP_REASONS = {
-    "max_tokens": "TOKEN_LIMIT",
     "length": "TOKEN_LIMIT",
     "model_length": "TOKEN_LIMIT",
-    "end_turn": "END",
     "stop": "END",
     "complete": "END",
     "eos_token": "END",
-    "stop_sequence": "END_SEQUENCE",
-    "tool_use": "END_SEQUENCE",
     "tool_calls": "END_SEQUENCE",
     "tool_call": "END_SEQUENCE",
     "function_call": "END_SEQUENCE",
-    "content_filter": "ERROR",
-    "content_filtered": "ERROR",
-    "guardrail_intervened": "ERROR",
     "safety": "ERROR",
     "recitation": "ERROR",
     "error": "ERROR",
     "timeout": "TIMEOUT",
+    **BEDROCK_CLAUDE_STOP_REASONS,
     **LOWER_CASE_GOOGLE_STOP_REASONS,
 }
 

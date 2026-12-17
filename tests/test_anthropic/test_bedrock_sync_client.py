@@ -31,6 +31,7 @@ httpx2 = pytest.importorskip("httpx2")
 
 import revenium_middleware.anthropic  # noqa: E402,F401  installs the patches
 from anthropic.resources.messages.messages import Messages  # noqa: E402
+from provider_stop_reasons import ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM  # noqa: E402
 
 REGION = "eu-west-1"
 BEDROCK_HOST = f"bedrock-runtime.{REGION}.amazonaws.com"
@@ -309,6 +310,33 @@ def test_a_reply_cut_off_at_max_tokens_reports_max_tokens(stub, records, fake_bo
     assert message.stop_reason == baseline.stop_reason == "max_tokens"
     record = assert_metered_once_through_the_sdk(records, fake_boto3)
     assert record["stop_reason"] == "TOKEN_LIMIT"
+
+
+@pytest.mark.parametrize("provider_reason, expected", ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM)
+def test_a_refused_paused_or_overflowed_reply_records_the_stop_reason_node_and_go_record(
+        stub, records, fake_boto3, provider_reason, expected):
+    stub.message = bedrock_message(stop_reason=provider_reason)
+
+    message = anthropic_bedrock_client(stub).messages.create(**REQUEST)
+
+    only_request(stub)
+    assert message.stop_reason == provider_reason
+    record = assert_metered_once_through_the_sdk(records, fake_boto3)
+    assert record["stop_reason"] == expected
+
+
+@pytest.mark.parametrize("provider_reason, expected", ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM)
+def test_a_refused_paused_or_overflowed_stream_records_the_stop_reason_node_and_go_record(
+        stub, records, fake_boto3, provider_reason, expected):
+    stub.message = bedrock_message(stop_reason=provider_reason)
+
+    with anthropic_bedrock_client(stub).messages.stream(**REQUEST) as stream:
+        final = stream.get_final_message()
+
+    only_request(stub)
+    assert final.stop_reason == provider_reason
+    record = assert_metered_once_through_the_sdk(records, fake_boto3, streamed=True)
+    assert record["stop_reason"] == expected
 
 
 def test_create_with_stream_true_yields_bedrock_events_and_meters_once(stub, records, fake_boto3):

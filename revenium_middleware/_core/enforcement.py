@@ -63,19 +63,23 @@ answer (``_FetchedRules.owner``), and is the only owner the answer is installed
 or saved under, and only while it is still the current one; an answer read
 with a key the process has since left, even for a moment, is dropped.
 
-Four inspection calls sit beside the enforcement path without being part of
+The inspection calls sit beside the enforcement path without being part of
 it. ``fetch_enforcement_rule(rule_id)`` reads one rule straight from the
 server, ``fetch_enforcement_rule_roster(rule_id)`` reads the people (or
 departments) that rule is measuring, each with their spend, cap and band,
 ``fetch_enforcement_coverage(subscriber | department_id=...)`` reads which
-limits apply to one person or department and why, and
+limits apply to one person or department and why,
 ``fetch_advisory_budgets()`` reads the team's notify-only budgets (the
-advisory rows the team-wide read serves only when asked). None is cached and
-none is consulted by ``check_enforcement``: they answer "why was this caller
-blocked, who else does this rule cover, which limits apply to this person,
-and which advisory budgets exist?" for a person debugging, and a cached answer
-to that question would be worse than no answer. The polling refresh stays
-team-wide for the reason given on ``_fetch_rules``.
+advisory rows the team-wide read serves only when asked),
+``fetch_blocked_people(department_id=...)`` reads a page of everyone a budget
+is blocking right now, and ``search_blocked_people(query)`` says whether the
+people matching a name, email or subscriber id are blocked. None is cached
+and none is consulted by ``check_enforcement``: they answer "why was this
+caller blocked, who else does this rule cover, which limits apply to this
+person, which advisory budgets exist, who is blocked right now, and is this
+person blocked?" for a person debugging, and a cached answer to that question
+would be worse than no answer. The polling refresh stays team-wide for the
+reason given on ``_fetch_rules``.
 
 Opt-in via ``REVENIUM_CIRCUIT_BREAKER_ENABLED``. Disabled by default so the
 SDK stays no-op for callers who haven't enrolled in cost controls.
@@ -90,6 +94,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from email.utils import parsedate_to_datetime
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -100,10 +105,12 @@ from .call_ownership import peek_callback_metadata
 from .closable_scope import ClosableScope
 from .config import Config, _env_key, env_choice, env_flag_enabled, get_profitstream_base_url
 from .log_sanitize import address_without_credentials
+from .log_sanitize import credential_fingerprint as _credential_fingerprint
 from .context import merge_metadata, overlay_metadata
 from .exceptions import BudgetExceededError
 from .fields import (extract_agentic_job_fields, extract_common_metadata, extract_organization_name,
                      extract_product_name)
+from .litellm_provider import LITELLM_PROVIDER
 from .log_sanitize import sanitize_for_logging
 from .subscriber import extract_subscriber_from_metadata, subscriber_with_credential_alias
 from .trace_fields import get_credential_alias
@@ -142,10 +149,9 @@ _FETCH_RETRYABLE_STATUS = frozenset({408, 429})  # plus any 5xx
 # The number follows the path shape. The rules refresh runs only on the
 # poller thread, where a wait parks nobody, so it gets the 60 s the metering
 # client honours (``_parse_retry_after_header`` in
-# ``_metering/_base_client.py``). The four inspection reads,
-# ``fetch_enforcement_rule``, ``fetch_enforcement_rule_roster``,
-# ``fetch_enforcement_coverage`` and ``fetch_advisory_budgets``, still run on
-# their caller's thread and keep 20 s. Cross-SDK numbers:
+# ``_metering/_base_client.py``). Every inspection read (each read sent on
+# ``_INSPECTION_READ``; the module docstring names them) still runs on its
+# caller's thread and keeps 20 s. Cross-SDK numbers:
 # ``docs/conventions/retry-after.md``.
 _REFRESH_RETRY_AFTER_GIVE_UP_SECONDS = 60.0
 _INSPECTION_RETRY_AFTER_GIVE_UP_SECONDS = 20.0
@@ -198,8 +204,9 @@ _ORG_UNIT_BLOCK_BALANCES_KEYS = ("departmentBudgetBlockBalances", "orgUnitBudget
 # BACK-3077 decision. Absent on a server predating it, which warns nobody.
 _ORG_UNIT_WARNINGS_KEYS = ("departmentBudgetWarnings", "orgUnitBudgetWarnings")
 # Top-level key of the per-person candidate lists: normalized email -> every
-# department cap that could apply to that person, best first, each as
-# ``{ruleId, tier, departmentId, balance}``. Published only for people with at
+# department cap that could apply to that person, best first, each cached with
+# the fields ``_usable_candidates`` keeps, among them the person's own balance
+# and own limit (``threshold``) under that cap. Published only for people with at
 # least one candidate whose rule has a call-scope filter row; for them it
 # replaces the three single-slot maps above, because one slot cannot say
 # whether a second cap, matching a call the first does not cover, is hidden.
@@ -522,13 +529,6 @@ def _fail_mode_is_closed() -> bool:
     return env_choice(Config.ENV_REVENIUM_CB_FAIL_MODE, ("open", "closed"), "open") == "closed"
 
 
-def _credential_fingerprint(api_key: Optional[str]) -> str:
-    """A digest naming ``api_key`` without revealing it; ``""`` for no key."""
-    if not isinstance(api_key, str) or not api_key:
-        return ""
-    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
-
-
 def _process_api_key() -> str:
     client = _process_metering_client()
     return client.api_key if client is not None else ""
@@ -771,25 +771,21 @@ def _coerce_balances(raw) -> Dict[str, float]:
 
     The field is a Kotlin ``BigDecimal`` on the wire, which serializes as a
     JSON number or as a string, so both are coerced once here rather than at
-    every read. An absent or non-dict map, a non-string key, a boolean and an
-    unparseable value all mean "no balance published for that person", which
-    falls back to the rule's own value -- never to an exception on the
-    pre-provider path. Unusable values are dropped before the collision rule
-    applies, so a duplicate key cannot park garbage in a slot whose other
-    spelling carried a real number.
+    every read. An absent or non-dict map, a non-string key and a value that
+    is not a dollar figure (see ``_finite_dollars``) all mean "no balance
+    published for that person", which falls back to the rule's own value --
+    never to an exception on the pre-provider path. Unusable values are
+    dropped before the collision rule applies, so a duplicate key cannot park
+    garbage in a slot whose other spelling carried a real number.
     """
     if not isinstance(raw, dict):
         return {}
     balances: Dict[str, float] = {}
     for key, value in raw.items():
-        # bool is an int subclass; a JSON ``true`` is not a balance.
-        if not isinstance(key, str) or isinstance(value, bool):
+        if not isinstance(key, str):
             continue
-        balance = _coerce_float(value)
-        # A JSON-ish "NaN" or "Infinity" survives float(); a non-finite
-        # balance is not a dollar figure and must fall back to the rule's
-        # own value rather than reach BudgetExceededError.current_value.
-        if balance is None or not math.isfinite(balance):
+        balance = _finite_dollars(value)
+        if balance is None:
             continue
         canonical = _normalize_email(key)
         if canonical in balances:
@@ -813,7 +809,10 @@ def _usable_candidates(raw) -> List[dict]:
     An item is dropped, not guessed at, when it is not an object, its
     ``ruleId`` is not an integer or its ``tier`` is neither ``BLOCK`` nor
     ``WARN``; an unusable ``balance`` becomes ``None``, which reports the
-    rule's own value, as an absent balance always has.
+    rule's own value, as an absent balance always has. An unusable
+    ``threshold``, the person's own limit under the rule, becomes ``None``
+    too, and the limit reported then falls back as ``_reported_threshold``
+    decides: the rule's limit, or none on an ``ownNumbersOnly`` rule.
     """
     if not isinstance(raw, list):
         return []
@@ -826,12 +825,12 @@ def _usable_candidates(raw) -> List[dict]:
             continue
         if not isinstance(tier, str) or tier.strip().upper() not in _CANDIDATE_TIERS:
             continue
-        balance = None if isinstance(item.get("balance"), bool) else _coerce_float(item.get("balance"))
         usable.append({
             "ruleId": rule_id,
             "tier": tier.strip().upper(),
             "departmentId": _json_integer(item.get("departmentId")),
-            "balance": balance if balance is not None and math.isfinite(balance) else None,
+            "balance": _finite_dollars(item.get("balance")),
+            "threshold": _finite_dollars(item.get("threshold")),
         })
     return usable
 
@@ -1390,15 +1389,25 @@ def _fetch_target() -> Optional[_FetchTarget]:
 
 def _get_enforcement(url: str, api_key: str, resource: str,
                      params: Optional[dict], path: _ReadPath,
-                     owner: _CacheOwner) -> Optional["httpx.Response"]:
+                     owner: _CacheOwner, body: Optional[dict] = None) -> Optional["httpx.Response"]:
     """``_get_enforcement_spending`` for a read that has no second address to spend the rest on."""
-    return _get_enforcement_spending(url, api_key, resource, params, path, owner)[0]
+    return _get_enforcement_spending(url, api_key, resource, params, path, owner, body)[0]
+
+
+def _send_enforcement_read(url: str, api_key: str, params: Optional[dict],
+                           body: Optional[dict]) -> "httpx.Response":
+    """One request of an enforcement read: a GET, or a POST carrying ``body`` as JSON."""
+    headers = {"x-api-key": api_key}
+    if body is not None:
+        return httpx.post(url, json=body, headers=headers, timeout=10)
+    return httpx.get(url, params=params, headers=headers, timeout=10)
 
 
 def _get_enforcement_spending(url: str, api_key: str, resource: str,
                               params: Optional[dict], path: _ReadPath,
-                              owner: _CacheOwner) -> Tuple[Optional["httpx.Response"], _ReadPath]:
-    """GET one enforcement resource under the shared retry policy and ``path``'s Retry-After budget.
+                              owner: _CacheOwner,
+                              body: Optional[dict] = None) -> Tuple[Optional["httpx.Response"], _ReadPath]:
+    """Read one enforcement resource under the shared retry policy and ``path``'s Retry-After budget.
 
     Returns the response and ``path`` with the Retry-After budget this read
     left unspent, so a read that goes on to a second address
@@ -1410,13 +1419,16 @@ def _get_enforcement_spending(url: str, api_key: str, resource: str,
     so every caller fails open on what it already holds. ``resource`` names
     the read in the log lines.
 
-    Every enforcement read goes through here rather than calling ``httpx.get``
-    itself: a second unguarded GET against an origin that has already asked
+    Every enforcement read goes through here rather than calling httpx
+    itself: a second unguarded request against an origin that has already asked
     for a Retry-After interval reintroduces the request amplification
     FRONT-1682 fixed.
 
     ``params`` of ``None`` sends the request httpx builds from the URL alone,
-    which is what the unfiltered team-wide read has always sent.
+    which is what the unfiltered team-wide read has always sent. A ``body``
+    makes the read a POST of that JSON object instead, for a read whose
+    question the server takes only in the body; it changes nothing on the
+    server, so it is retried exactly as a GET is.
     ``path.retry_after_budget`` is the server-requested wait this read may
     still spend across every attempt; it depends on whose thread the read
     runs on (see ``_REFRESH_RETRY_AFTER_GIVE_UP_SECONDS``). ``owner`` is whose
@@ -1430,8 +1442,7 @@ def _get_enforcement_spending(url: str, api_key: str, resource: str,
     for attempt in range(_FETCH_MAX_ATTEMPTS):
         backoff = min(_FETCH_BACKOFF_INITIAL * (2 ** attempt), _FETCH_BACKOFF_CAP)
         try:
-            response = httpx.get(url, params=params,
-                                 headers={"x-api-key": api_key}, timeout=10)
+            response = _send_enforcement_read(url, api_key, params, body)
         except (httpx.TimeoutException, httpx.TransportError):
             if attempt == _FETCH_MAX_ATTEMPTS - 1:
                 break
@@ -1639,18 +1650,20 @@ def _fetch_roster(rule_id: str, page: int = 0, size: int = 25,
     return _read_inspection(target, "roster", params)
 
 
-def _read_inspection(target: _FetchTarget, resource: str, params: Dict[str, object]) -> Optional[dict]:
-    """GET ``{team_url}/{resource}`` on the caller's thread and return its JSON object.
+def _read_inspection(target: _FetchTarget, resource: str, params: Optional[Dict[str, object]],
+                     body: Optional[dict] = None) -> Optional[dict]:
+    """Read ``{team_url}/{resource}`` on the caller's thread and return its JSON object.
 
-    Spends the inspection Retry-After budget and honours the inspection
-    reads' cooldown (``_INSPECTION_READ``). ``None`` for any answer but a
-    JSON object:
+    A GET with ``params``, or a POST of ``body`` when one is given (see
+    ``_get_enforcement_spending``). Spends the inspection Retry-After budget
+    and honours the inspection reads' cooldown (``_INSPECTION_READ``).
+    ``None`` for any answer but a JSON object:
     204 (no reading yet), any 4xx or 5xx, a body of another shape, or a
     fetch that gave up.
     """
     response, path_left = _get_enforcement_spending(
         f"{target.team_url}/{resource}", target.api_key, resource, params,
-        _INSPECTION_READ, target.owner)
+        _INSPECTION_READ, target.owner, body)
     if response is None:
         return None
     if response.status_code == 404:
@@ -1662,7 +1675,7 @@ def _read_inspection(target: _FetchTarget, resource: str, params: Dict[str, obje
             return None
         response = _get_enforcement(f"{_team_rules_url(recovered.address, target.owner.team_id)}/{resource}",
                                     target.api_key, resource, params, recovered.path_left,
-                                    target.owner)
+                                    target.owner, body)
         if response is None:
             return None
 
@@ -1757,8 +1770,21 @@ def fetch_enforcement_rule_roster(rule_id: str, page: int = 0, size: int = 25,
     Returns:
         The server's roster object -- ``rows`` plus the rule's window,
         threshold and the whole roster's ``blockedCount`` / ``warnedCount`` /
-        ``underCount`` -- or ``None`` when the rule has no reading yet, groups
-        on nothing, or the read could not be completed.
+        ``underCount`` and, from API 2.30.0, ``notCheckedCount`` -- or
+        ``None`` when the rule has no reading yet, groups on nothing, or the
+        read could not be completed. The counts ignore ``search``, ``band``,
+        ``page`` and ``size``.
+
+        From API 2.30.0 each row carries ``checked``: false for a row shown
+        but never checked against the cap (a person who has left the rule's
+        department, or a deleted department), whose spend still counts
+        toward the rule, and true for every other row. Such a row is never
+        blocked or warned and its ``band`` reads ``UNDER`` whatever its
+        spend. It is counted in ``notCheckedCount``, never in ``underCount``,
+        and ``band="UNDER"`` leaves it out; ``band="ALL"`` lists it. A row's
+        ``limit`` is the cap it is measured against: the response's
+        threshold, or the person's own amount for a person with one, and 0
+        for a person at 0.
 
     Raises:
         ValueError: If ``rule_id`` is empty.
@@ -1818,6 +1844,26 @@ def fetch_enforcement_coverage(subscriber: Optional[str] = None,
         team), the API predates the read, or the read could not be
         completed.
 
+        A ``stack`` row's ``section`` is one of ``BLOCKING_NOW``,
+        ``ENFORCED_UNDER_LIMIT``, ``WARN_ONLY``, ``SHADOW``, ``ALERTS`` and
+        ``SWITCHED_OFF``, in display order. A rule in Shadow is in the
+        ``SHADOW`` section and only records what it would have done. API
+        2.30.0 renamed that section from ``REHEARSAL``, and the
+        ``clearOptions`` entry ``SWITCH_TO_REHEARSAL`` to
+        ``SWITCH_TO_SHADOW``; an API before 2.30.0 sends the old names.
+
+        From API 2.30.0 a row may also carry ``hardLimitUntil``, the ISO
+        instant a period-only raise of the rule ends, sent whenever a return
+        is pending, also once the instant has passed and until the return
+        has run; ``hardLimitAfter``, the hard limit a pending
+        ``RESTORE_LIMIT`` raise returns to, sent only while that return is
+        pending; ``periodEndAction``, what happens at ``hardLimitUntil``
+        (``RESTORE_LIMIT`` or ``RETURN_TO_SHARED_LIMIT``), sent only while a
+        return is pending; and ``periodEndsAt``, the ISO instant (UTC) the
+        rule's current period ends, which is when a period-only raise made
+        now would return, sent on cost control rows, switched-off ones
+        included, and not on alert rows.
+
     Raises:
         ValueError: Unless exactly one of ``subscriber`` and
             ``department_id`` names someone, or when ``blocked_now_offset``
@@ -1828,6 +1874,131 @@ def fetch_enforcement_coverage(subscriber: Optional[str] = None,
     if target is None:
         return None
     return _read_inspection(target, "coverage", params)
+
+
+_BLOCKED_PEOPLE_SORTS = frozenset({"person", "department", "budget", "used", "limit", "resets"})
+_SORT_DIRECTIONS = frozenset({"asc", "desc"})
+_BLOCKED_SEARCH_MIN_LENGTH = 2
+_BLOCKED_SEARCH_MAX_LENGTH = 320
+
+
+def _blocked_people_query(department_id, offset: Optional[int], sort: Optional[str],
+                          direction: Optional[str]) -> Dict[str, object]:
+    """The blocked-people list's query, refusing a value the API answers with 422."""
+    params: Dict[str, object] = {}
+    if offset is not None:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a whole number, 0 or more")
+        params["offset"] = str(offset)
+    if department_id is not None:
+        digits = str(department_id).strip()
+        if not _ASCII_DIGITS.fullmatch(digits):
+            raise ValueError("department_id must be the digits of a department id")
+        params["departmentId"] = digits
+    if sort is not None:
+        if sort not in _BLOCKED_PEOPLE_SORTS:
+            raise ValueError("sort must be one of " + ", ".join(sorted(_BLOCKED_PEOPLE_SORTS)))
+        params["sort"] = sort
+    if direction is not None:
+        if direction not in _SORT_DIRECTIONS:
+            raise ValueError("direction must be asc or desc")
+        params["direction"] = direction
+    return params
+
+
+def fetch_blocked_people(department_id: Optional[Union[str, int]] = None, *,
+                         offset: Optional[int] = None, sort: Optional[str] = None,
+                         direction: Optional[str] = None) -> Optional[dict]:
+    """Read one page of everyone a budget is blocking right now.
+
+    An inspection call for integrators, like ``fetch_enforcement_coverage``:
+    it is off the pre-call path, never cached, and neither reads nor writes
+    the cache ``check_enforcement`` evaluates. It reads
+    ``GET /v2/api/ai/enforcement-rules/{teamId}/blocked-people``, served from
+    API 2.30.0 under the same access rule as the roster read.
+
+    Args:
+        department_id: Only this department and its sub-departments, by its
+            numeric id; the whole team when omitted.
+        offset: Where the page starts, 0 or more, as ``nextOffset`` gives it.
+        sort: ``person``, ``department``, ``budget``, ``used``, ``limit`` or
+            ``resets``; omitted sorts by number of blocking budgets.
+        direction: ``asc`` or ``desc``; ``asc`` when omitted.
+
+    Returns:
+        The server's answer as it sent it (``status``, ``asOf``, ``covers``,
+        ``blockingEveryone``, ``uncountedBudgets``, ``count``, ``people`` and
+        the paging fields ``limit``, ``offset`` and ``nextOffset``, null on
+        the last page), or ``None`` when the read was refused (Check limits
+        not available, outside your departments, or no read access), the
+        team or department was not found, the API predates the read, or the
+        read could not be completed.
+
+    Raises:
+        ValueError: For a negative ``offset``, a ``department_id`` that is
+            not digits, or a ``sort`` or ``direction`` the API does not know.
+    """
+    params = _blocked_people_query(department_id, offset, sort, direction)
+    target = _fetch_target()
+    if target is None:
+        return None
+    return _read_inspection(target, "blocked-people", params)
+
+
+def _utf16_length(text: str) -> int:
+    """How long the server measures ``text``: it counts UTF-16 code units, not characters."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _blocked_search_term(query: str) -> str:
+    """The trimmed search term, refusing one the API answers with 422; never echoes the term."""
+    if not isinstance(query, str):
+        raise ValueError("query must be text")
+    term = query.strip()
+    if any(unicodedata.category(character) == "Cs" for character in term):
+        raise ValueError("query must not hold an unpaired surrogate")
+    if not _BLOCKED_SEARCH_MIN_LENGTH <= _utf16_length(term) <= _BLOCKED_SEARCH_MAX_LENGTH:
+        raise ValueError(f"query must be {_BLOCKED_SEARCH_MIN_LENGTH} to {_BLOCKED_SEARCH_MAX_LENGTH} "
+                         "characters after trimming, where a character outside the Basic Multilingual "
+                         "Plane, such as most emoji, counts as two")
+    if any(unicodedata.category(character) == "Cc" for character in term):
+        raise ValueError("query must not hold a control character")
+    return term
+
+
+def search_blocked_people(query: str) -> Optional[dict]:
+    """Say whether anyone matching a name, email or subscriber id is blocked right now.
+
+    An inspection call for integrators, like ``fetch_blocked_people``. It
+    reads ``POST /v2/api/ai/enforcement-rules/{teamId}/blocked-people/search``,
+    served from API 2.30.0, sending the term only in the JSON body as
+    ``{"query": ...}``, never in the address, and never logging it.
+
+    Args:
+        query: A name, email or subscriber id, or the start of one, 2 to 320
+            characters after trimming, counted as the API counts them: a
+            character outside the Basic Multilingual Plane, such as most
+            emoji, counts as two.
+
+    Returns:
+        The server's answer as it sent it: up to 8 ``people``, blocked people
+        matching the start of the term first, each with ``blocked`` true,
+        false, or null when a source that could block them was not read,
+        plus ``hasMore`` and, for a whole email or subscriber id, an
+        ``exact`` verdict. ``None`` when the read was refused (Check limits
+        not available, or no read access), the API predates the read, or the
+        read could not be completed.
+
+    Raises:
+        ValueError: When the trimmed ``query`` is shorter than 2 or longer
+            than 320 characters, counted as above, or holds a control
+            character.
+    """
+    term = _blocked_search_term(query)
+    target = _fetch_target()
+    if target is None:
+        return None
+    return _read_inspection(target, "blocked-people/search", None, body={"query": term})
 
 
 def _refresh_cache() -> None:
@@ -2087,13 +2258,22 @@ def _get_rules() -> _CachedAnswer:
     return answer
 
 
-def _coerce_float(value) -> Optional[float]:
-    if value is None:
+def _finite_dollars(value) -> Optional[float]:
+    """``value`` as a dollar figure, or ``None`` when it is not a finite number.
+
+    The API sends figures as JSON numbers or as strings. A JSON ``true`` is
+    not a figure, a JSON-ish ``"NaN"`` or ``"Infinity"`` survives ``float()``
+    without being one, and JSON integers parse exactly, so one beyond the
+    float range arrives as an ``int`` that ``float()`` refuses with
+    ``OverflowError``.
+    """
+    if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        figure = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return figure if math.isfinite(figure) else None
 
 
 def _group_index(breakdown: list,
@@ -2253,16 +2433,26 @@ def _is_per_person_rule(rule: dict, breakdown) -> bool:
     return bool(breakdown) or (isinstance(group_by, str) and bool(group_by.strip()))
 
 
+class _RuleVerdict(NamedTuple):
+    """Whether a rule blocks this caller, and the figures to report on ``BudgetExceededError``.
+
+    ``current_value`` is the caller's own group balance for a grouped rule, the
+    pooled balance otherwise. ``own_limit`` is the caller's own amount from
+    their ``groupBreakdown`` entry (``limit``), ``None`` when the entry carries
+    none or the rule is pooled.
+    """
+
+    blocks: bool
+    current_value: Optional[float] = None
+    own_limit: Optional[float] = None
+
+
 def _rule_blocks(
     rule: dict,
     usage_metadata: Optional[dict],
     generation: Optional[int] = None,
-) -> Tuple[bool, Optional[float]]:
-    """Decide whether ``rule`` blocks this caller, and with which balance.
-
-    Returns ``(blocks, current_value)`` where ``current_value`` is the
-    balance to report on ``BudgetExceededError`` — the caller's own group
-    balance for a grouped rule, the pooled balance otherwise.
+) -> _RuleVerdict:
+    """Decide whether ``rule`` blocks this caller, and with which figures.
 
     Chosen semantics for grouped rules: when ``groupBreakdown`` is a
     non-empty list the caller's matching entry is authoritative in both
@@ -2284,18 +2474,19 @@ def _rule_blocks(
     A rule whose window has ended blocks nobody, whatever it last said.
     """
     if _window_has_ended(rule):
-        return False, None
+        return _RuleVerdict(False)
     breakdown = rule.get("groupBreakdown")
     if _is_per_person_rule(rule, breakdown):
         entry = _matching_group_entry(breakdown, usage_metadata, generation)
         if entry is None or not entry.get("breached", False):
-            return False, None
-        return True, _coerce_float(entry.get("currentValue"))
+            return _RuleVerdict(False)
+        return _RuleVerdict(True, _finite_dollars(entry.get("currentValue")),
+                            _finite_dollars(entry.get("limit")))
 
     # Pooled rule: tripped when the server marks it ``breached`` (current
     # nucleus schema) or ``blocked`` (legacy).
     tripped = rule.get("breached", False) or rule.get("blocked", False)
-    return bool(tripped), _coerce_float(rule.get("currentValue"))
+    return _RuleVerdict(bool(tripped), _finite_dollars(rule.get("currentValue")))
 
 
 _FILTER_OPERATORS = frozenset({"IS", "IS_NOT", "CONTAINS", "STARTS_WITH", "ENDS_WITH", "IN"})
@@ -2553,7 +2744,6 @@ _XAI_PROVIDER_LABELS = frozenset({"XAI"})
 _XAI_ROUTE_PREFIXES = ("xai/",)
 _GOOGLE_PROVIDER_LABELS = frozenset({"GOOGLE", "GEMINICLI"})
 _GOOGLE_ROUTE_PREFIXES = ("gemini/", "vertex_ai/", "vertex_ai_beta/")
-_LITELLM_PROVIDER_LABEL = "LITELLM"
 
 
 def _may_reach_vendor(provider, model: str, labels: frozenset, route_prefixes: tuple) -> bool:
@@ -2563,7 +2753,7 @@ def _may_reach_vendor(provider, model: str, labels: frozenset, route_prefixes: t
     must not use to weaken a cap."""
     if not isinstance(provider, str):
         return True
-    if provider.upper() == _LITELLM_PROVIDER_LABEL and "/" not in model:
+    if provider.upper() == LITELLM_PROVIDER and "/" not in model:
         return True
     return provider.upper() in labels or model.lower().startswith(route_prefixes)
 
@@ -2825,12 +3015,9 @@ def _caller_block_balance(balances: dict, usage_metadata: Optional[dict]) -> Opt
         value = balances.get(email)
         # Coerced again here, not only at the ingestion boundary: the cache can
         # also be seeded directly (by a test, or by a future caller), and a bad
-        # value must fall back rather than reach BudgetExceededError as a
-        # string.
-        balance = None if isinstance(value, bool) else _coerce_float(value)
-        # Same finiteness rule as _coerce_balances: a NaN or Infinity seeded
-        # straight into the cache is not a dollar figure either.
-        if balance is not None and math.isfinite(balance):
+        # value must fall back rather than reach BudgetExceededError.
+        balance = _finite_dollars(value)
+        if balance is not None:
             return balance
     return None
 
@@ -2984,11 +3171,27 @@ def _block_message(rule_name, deny: Optional[str]) -> str:
     return message if deny is None else f"{message}. {deny}"
 
 
-def _act_on_breached_rule(rule: dict, current_value: Optional[float]) -> None:
+def _reported_threshold(rule: dict, own_limit: Optional[float] = None) -> Optional[float]:
+    """The limit to tell the caller: ``own_limit`` when the server published one, else the rule's.
+
+    A rule marked ``ownNumbersOnly`` gives each person their own number and has
+    no shared amount: the server documents its ``threshold`` as 0 and not a
+    limit, so without the caller's own figure there is no limit to report.
+    """
+    if own_limit is not None:
+        return own_limit
+    if rule.get("ownNumbersOnly") is True:
+        return None
+    return _finite_dollars(rule.get("threshold"))
+
+
+def _act_on_breached_rule(rule: dict, current_value: Optional[float],
+                          own_limit: Optional[float] = None) -> None:
     """Raise ``BudgetExceededError`` for a breached rule whose action blocks.
 
     A breached rule that only warns is logged instead, once per breach, and
-    the caller's loop goes on to the rules after it.
+    the caller's loop goes on to the rules after it. ``own_limit`` is the
+    caller's own amount under the rule, when the server published one.
     """
     if not _action_blocks(rule):
         _warn_non_blocking_breach(rule)
@@ -2999,7 +3202,7 @@ def _act_on_breached_rule(rule: dict, current_value: Optional[float]) -> None:
         message=_block_message(rule_name, deny),
         rule_name=rule_name,
         current_value=current_value,
-        threshold=_coerce_float(rule.get("threshold")),
+        threshold=_reported_threshold(rule, own_limit),
         resets_at=rule.get("resetsAt"),
         rule_id=_rule_identifier(rule),
         deny_message=deny,
@@ -3019,7 +3222,7 @@ def _refuse_unread_rule(rule: dict) -> None:
                  "Its spend could not be read and REVENIUM_CB_FAIL_MODE=closed."),
         rule_name=rule_name,
         current_value=None,
-        threshold=_coerce_float(rule.get("threshold")),
+        threshold=_reported_threshold(rule),
         resets_at=rule.get("resetsAt"),
         rule_id=_rule_identifier(rule),
         spend_read_at=_held_spend_read_at(rule),
@@ -3102,11 +3305,14 @@ def _raise_org_unit_block(rules: list, departments: _DepartmentBudgets,
         rules, rule_id, _caller_block_balance(departments.balances, usage_metadata))
 
 
-def _raise_department_verdict(rules: list, rule_id: int, own_balance: Optional[float]) -> None:
+def _raise_department_verdict(rules: list, rule_id: int, own_balance: Optional[float],
+                              own_limit: Optional[float] = None) -> None:
     """Act on a department block the server decided for the caller under ``rule_id``.
 
     ``own_balance`` is the balance the server judged the caller against, or
-    ``None`` to report the rule's own ``currentValue``.
+    ``None`` to report the rule's own ``currentValue``. ``own_limit`` is the
+    limit it judged them against, or ``None`` to report the rule's own (see
+    ``_reported_threshold``).
     """
     rule = _rule_by_id(rules, rule_id)
     if rule is None:
@@ -3117,6 +3323,7 @@ def _raise_department_verdict(rules: list, rule_id: int, own_balance: Optional[f
             ),
             rule_name=_ORG_UNIT_FALLBACK_RULE_NAME,
             current_value=own_balance,
+            threshold=own_limit,
             rule_id=rule_id,
         )
 
@@ -3142,8 +3349,8 @@ def _raise_department_verdict(rules: list, rule_id: int, own_balance: Optional[f
         message=_block_message(rule_name, deny),
         rule_name=rule_name,
         current_value=(own_balance if own_balance is not None
-                       else _coerce_float(rule.get("currentValue"))),
-        threshold=_coerce_float(rule.get("threshold")),
+                       else _finite_dollars(rule.get("currentValue"))),
+        threshold=_reported_threshold(rule, own_limit),
         resets_at=rule.get("resetsAt"),
         rule_id=rule.get("ruleId") or rule.get("id") or rule_id,
         deny_message=deny,
@@ -3241,14 +3448,18 @@ def _warn_org_unit_threshold(rules: list, departments: _DepartmentBudgets,
 
 
 def _warn_department_threshold(rules: list, generation: int, caller_key: str, rule_id: int,
-                               balance: Optional[float]) -> None:
-    """Log, once per cache generation, that ``caller_key`` crossed ``rule_id``'s warn tier."""
+                               balance: Optional[float], own_limit: Optional[float] = None) -> None:
+    """Log, once per cache generation, that ``caller_key`` crossed ``rule_id``'s warn tier.
+
+    The line quotes ``own_limit`` when the server published the caller's own
+    limit, else the rule's (see ``_reported_threshold``).
+    """
     if not _claim_org_unit_warning(generation, caller_key, rule_id):
         return
 
     rule = _rule_by_id(rules, rule_id)
     rule_name = (rule.get("name") if isinstance(rule, dict) else None) or str(rule_id)
-    threshold = _coerce_float(rule.get("threshold")) if isinstance(rule, dict) else None
+    threshold = _reported_threshold(rule, own_limit) if isinstance(rule, dict) else own_limit
     clause = _warning_spend_clause(balance, threshold)
     logger.warning(
         "Approaching the Revenium department budget enforced by rule %s%s; "
@@ -3317,10 +3528,11 @@ def _act_on_department_candidates(rules: list, generation: int, caller_key: str,
     chosen = _first_candidate_for_call(rules, candidates, scope)
     if chosen is None:
         return
+    own_limit = chosen.get("threshold")
     if chosen["tier"] == "BLOCK":
-        _raise_department_verdict(rules, chosen["ruleId"], chosen["balance"])
+        _raise_department_verdict(rules, chosen["ruleId"], chosen["balance"], own_limit)
     else:
-        _warn_department_threshold(rules, generation, caller_key, chosen["ruleId"], chosen["balance"])
+        _warn_department_threshold(rules, generation, caller_key, chosen["ruleId"], chosen["balance"], own_limit)
 
 
 def _check_org_unit_block(rules: list, departments: _DepartmentBudgets,
@@ -3455,10 +3667,14 @@ def check_enforcement(usage_metadata: Optional[dict] = None, *,
             All structured fields (``rule_name``, ``current_value``,
             ``threshold``, ``resets_at``, ``rule_id``) are populated when the
             server provides them. For a grouped rule ``current_value`` is the
-            caller's group balance while ``threshold`` stays rule-level; for a
-            department budget it is the caller's own balance from
-            ``departmentBudgetBlockBalances`` when the server publishes one;
-            for a locked rule it is ``None``. With ``REVENIUM_CB_FAIL_MODE=closed``
+            caller's group balance; for a department budget it is the
+            caller's own balance from ``departmentBudgetBlockBalances`` when
+            the server publishes one; for a locked rule it is ``None``.
+            ``threshold`` is the caller's own limit when the server publishes
+            one (their ``groupBreakdown`` entry's ``limit``, or the chosen
+            department candidate's ``threshold``) and the rule's otherwise,
+            except on a rule marked ``ownNumbersOnly``, whose rule-level 0
+            is not a limit: there it is ``None`` without the caller's own. With ``REVENIUM_CB_FAIL_MODE=closed``
             it is also raised, after every known block, for a BLOCK rule that
             covers the call and whose spend the server could not read
             (``spendUnread``), with ``current_value`` ``None``.
@@ -3501,10 +3717,9 @@ def check_enforcement(usage_metadata: Optional[dict] = None, *,
         if _rule_skipped_for_call(rule, credential, scope):
             continue
 
-        blocks, current_value = _rule_blocks(
-            rule, usage_metadata, departments.generation)
-        if blocks:
-            _act_on_breached_rule(rule, current_value)
+        verdict = _rule_blocks(rule, usage_metadata, departments.generation)
+        if verdict.blocks:
+            _act_on_breached_rule(rule, verdict.current_value, verdict.own_limit)
         elif unread is None and _refuses_as_unread(rule, scope):
             unread = rule
 

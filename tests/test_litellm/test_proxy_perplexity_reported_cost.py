@@ -39,6 +39,8 @@ from .test_proxy_client_wrapper_metering import _callback_lists  # noqa: E402
 metered_rows = guardrail_proxy_tests.metered_rows
 
 PERPLEXITY_ALIAS = "pplx-native"
+PERPLEXITY_AT_NO_ADDRESS_ALIAS = "pplx-no-address"
+OPENAI_AT_PERPLEXITYS_HOST_ALIAS = "pplx-host-openai-route"
 OPENAI_ROUTE_ALIAS = "pplx-openai-route"
 NOT_PERPLEXITY_ALIAS = "not-pplx"
 OPENAI_ROUTE_ELSEWHERE_ALIAS = "openai-route-elsewhere"
@@ -50,6 +52,7 @@ CATCH_ALL_ALIAS = "*"
 
 GUARDRAIL_SOURCE = "GUARDRAIL"
 CALLBACK_SOURCE = "PROXY"
+CLIENT_WRAPPER_SOURCE = "PYTHON"
 CALLBACK_PATH = "revenium_middleware.litellm.proxy.middleware.proxy_handler_instance"
 EARLIER_LOGGING_TIMEOUT_SECONDS = 10.0
 
@@ -79,6 +82,12 @@ def _deployment(alias, model, api_base):
     }
 
 
+def _deployment_at_no_address(alias, model):
+    deployment = _deployment(alias, model, None)
+    del deployment["litellm_params"]["api_base"]
+    return deployment
+
+
 def _caller_address_deployment(upstream):
     """An operator lets callers supply their own ``api_base`` for this deployment."""
     deployment = _deployment(CLIENTSIDE_ADDRESS_ALIAS, "openai/gpt-4o", fake_perplexity_upstream.api_base(upstream, "/v1"))
@@ -89,6 +98,8 @@ def _caller_address_deployment(upstream):
 def _model_list(upstream):
     return [
         _deployment(PERPLEXITY_ALIAS, "perplexity/sonar", fake_perplexity_upstream.api_base(upstream, "/perplexity")),
+        _deployment_at_no_address(PERPLEXITY_AT_NO_ADDRESS_ALIAS, "perplexity/sonar"),
+        _deployment(OPENAI_AT_PERPLEXITYS_HOST_ALIAS, "openai/sonar", "https://api.perplexity.ai"),
         _deployment(PERPLEXITY_ELSEWHERE_ALIAS, "perplexity/sonar", fake_perplexity_upstream.api_base(upstream)),
         _deployment(CATCH_ALL_ALIAS, "*", fake_perplexity_upstream.api_base(upstream, "/v1")),
         _caller_address_deployment(upstream),
@@ -118,6 +129,13 @@ def _guardrail_config(upstream):
     }
 
 
+def _pre_call_only_guardrail_config(upstream):
+    """A guardrail that only checks before the call, so the client wrapper writes the gateway's row."""
+    config = _guardrail_config(upstream)
+    config["guardrails"][0]["litellm_params"]["mode"] = ["pre_call"]
+    return config
+
+
 def _callback_config(upstream):
     return {"model_list": _model_list(upstream), "litellm_settings": {"callbacks": CALLBACK_PATH}}
 
@@ -141,7 +159,8 @@ def _serve(config, tmp_path_factory):
     try:
         client = TestClient(proxy_server.app)
         client.upstream = upstream
-        yield client
+        with fake_perplexity_upstream.answering_perplexitys_host(upstream):
+            yield client
     finally:
         for name, value in _callback_lists().items():
             value[:] = callback_lists.get(name, [])
@@ -162,6 +181,11 @@ def callback_proxy(tmp_path_factory):
     yield from _serve(_callback_config, tmp_path_factory)
 
 
+@pytest.fixture(scope="class")
+def pre_call_only_proxy(tmp_path_factory):
+    yield from _serve(_pre_call_only_guardrail_config, tmp_path_factory)
+
+
 def _post(proxy, body):
     response = proxy.post("/v1/chat/completions", json=body, headers=HEADERS)
     assert response.status_code == 200, response.text
@@ -177,8 +201,20 @@ def _sent_cost(row):
     return {field: row.get(field) for field in COST_FIELDS}
 
 
+# BACK-4338: the gateway labels a call by the provider LiteLLM routed it to, while the cost
+# follows the operator's deployment, so an OpenAI-compatible route to Perplexity stays OPENAI.
+PERPLEXITY_LABELS = ("PERPLEXITY", "perplexity")
+OPENAI_ROUTE_LABELS = ("OPENAI", "openai")
+
+
+def _assert_labelled_by_the_routed_provider(row, body):
+    openai_routes = (OPENAI_ROUTE_ALIAS, OPENAI_AT_PERPLEXITYS_HOST_ALIAS)
+    expected = OPENAI_ROUTE_LABELS if body["model"] in openai_routes else PERPLEXITY_LABELS
+    assert (row["provider"], row["model_host"]) == expected
+
+
 def _assert_stored_at_perplexitys_reported_cost(row, body):
-    assert row["provider"] == "LITELLM"
+    _assert_labelled_by_the_routed_provider(row, body)
     if body.get("stream") and LITELLM_BILLS_STREAMS_ITSELF:
         assert _sent_cost(row) == NO_COST
         return
@@ -190,6 +226,12 @@ PERPLEXITY_CALLS = [
     pytest.param({"model": PERPLEXITY_ALIAS, "messages": MESSAGES, "stream": True}, id="chat-streamed"),
     pytest.param({"model": OPENAI_ROUTE_ALIAS, "messages": MESSAGES}, id="openai-route"),
     pytest.param({"model": OPENAI_ROUTE_ALIAS, "messages": MESSAGES, "stream": True}, id="openai-route-streamed"),
+    pytest.param({"model": PERPLEXITY_AT_NO_ADDRESS_ALIAS, "messages": MESSAGES}, id="no-address"),
+    pytest.param({"model": PERPLEXITY_AT_NO_ADDRESS_ALIAS, "messages": MESSAGES, "stream": True},
+                 id="no-address-streamed"),
+    pytest.param({"model": OPENAI_AT_PERPLEXITYS_HOST_ALIAS, "messages": MESSAGES}, id="openai-route-at-the-host"),
+    pytest.param({"model": OPENAI_AT_PERPLEXITYS_HOST_ALIAS, "messages": MESSAGES, "stream": True},
+                 id="openai-route-at-the-host-streamed"),
 ]
 
 NOT_PERPLEXITY_CALLS = [
@@ -367,3 +409,80 @@ class TestTheDeprecatedCallback:
         row = _only_row(metered_rows(CALLBACK_SOURCE), CALLBACK_SOURCE)
 
         assert _sent_cost(row) == NO_COST
+
+
+class TestTheClientWrapperBehindAPreCallOnlyGuardrail:
+    """The client wrapper writes the gateway's row here, and decides on Perplexity's cost as the guardrail and
+    the callback do, so moving the row to another meter never changes which calls carry it, or what they carry."""
+
+    @pytest.mark.parametrize("body", PERPLEXITY_CALLS)
+    def test_a_perplexity_call_is_stored_at_perplexitys_reported_cost(self, pre_call_only_proxy, metered_rows, body):
+        _post(pre_call_only_proxy, body)
+
+        row = _only_row(metered_rows(CLIENT_WRAPPER_SOURCE), CLIENT_WRAPPER_SOURCE)
+
+        _assert_stored_at_perplexitys_reported_cost(row, body)
+
+    @pytest.mark.parametrize("body", NOT_PERPLEXITY_CALLS)
+    def test_a_non_perplexity_proxied_call_still_sends_no_cost(self, pre_call_only_proxy, metered_rows, body):
+        _post(pre_call_only_proxy, body)
+
+        row = _only_row(metered_rows(CLIENT_WRAPPER_SOURCE), CLIENT_WRAPPER_SOURCE)
+
+        assert _sent_cost(row) == NO_COST
+
+    @pytest.mark.parametrize("body", CALLER_SWITCHED_CALLS)
+    def test_a_caller_switching_the_provider_does_not_switch_pricing(self, pre_call_only_proxy, metered_rows, body):
+        _post(pre_call_only_proxy, body)
+
+        row = _only_row(metered_rows(CLIENT_WRAPPER_SOURCE), CLIENT_WRAPPER_SOURCE)
+
+        assert _sent_cost(row) == NO_COST
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["chat", "chat-streamed"])
+    def test_a_call_at_an_address_the_caller_supplied_sends_no_cost(self, pre_call_only_proxy, metered_rows, stream):
+        _post(pre_call_only_proxy, _at_the_callers_perplexity_named_address(pre_call_only_proxy, stream))
+
+        row = _only_row(metered_rows(CLIENT_WRAPPER_SOURCE), CLIENT_WRAPPER_SOURCE)
+
+        assert _sent_cost(row) == NO_COST
+
+
+METERING_OWNERS = [
+    (GUARDRAIL_SOURCE, _guardrail_config),
+    (CALLBACK_SOURCE, _callback_config),
+    (CLIENT_WRAPPER_SOURCE, _pre_call_only_guardrail_config),
+]
+
+
+def _cost_each_metering_owner_sends(body, tmp_path_factory, metered_rows):
+    """The cost fields each meter sends for the same call to the same upstream, on a gateway it alone meters."""
+    sent = {}
+    for source, config in METERING_OWNERS:
+        serving = _serve(config, tmp_path_factory)
+        proxy = next(serving)
+        try:
+            _post(proxy, body)
+            rows = [row for row in metered_rows(source) if row["middleware_source"] == source]
+            assert len(rows) == 1, rows
+            sent[source] = _sent_cost(rows[0])
+        finally:
+            serving.close()
+    return sent
+
+
+@pytest.mark.parametrize("body", PERPLEXITY_CALLS)
+def test_a_perplexity_call_sends_the_same_cost_whichever_meter_writes_its_row(
+        tmp_path_factory, metered_rows, body):
+    sent = _cost_each_metering_owner_sends(body, tmp_path_factory, metered_rows)
+
+    assert sent[CLIENT_WRAPPER_SOURCE] == sent[GUARDRAIL_SOURCE] == sent[CALLBACK_SOURCE], sent
+
+
+def test_a_stream_whose_last_chunk_lost_perplexitys_cost_sends_the_same_cost_whichever_meter_writes_its_row(
+        tmp_path_factory, metered_rows, final_chunk_without_cost):
+    body = {"model": PERPLEXITY_ALIAS, "messages": MESSAGES, "stream": True}
+
+    sent = _cost_each_metering_owner_sends(body, tmp_path_factory, metered_rows)
+
+    assert sent[CLIENT_WRAPPER_SOURCE] == sent[GUARDRAIL_SOURCE] == sent[CALLBACK_SOURCE], sent

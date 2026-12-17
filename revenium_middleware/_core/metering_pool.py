@@ -6,8 +6,9 @@ each worker running coroutines on an event loop it owns for its whole life.
 When the queue is full the task goes to the store-and-forward buffer instead,
 so a slow or unreachable metering endpoint can never grow the thread count,
 block the caller, or hold more than ``queue size + buffer size`` events.
-While the delivery circuit is open the workers build each AI record into the
-buffer without sending it, so an outage does not hold them. Tasks queued
+While the delivery circuit of a record's key and address is open the workers
+build that record into the buffer without sending it, so an outage does not
+hold them, and records for other keys and addresses keep being sent. Tasks queued
 outside the circuit, such as tool events, which may go to another endpoint,
 are always sent.
 """
@@ -27,7 +28,7 @@ import time
 from typing import Any, Callable, Coroutine, Deque, List, Optional, Tuple
 
 from revenium_middleware._core.config import read_env_number
-from revenium_middleware._core.delivery_circuit import get_circuit
+from revenium_middleware._core.delivery_circuit import Destination, get_circuit
 from revenium_middleware._core.metering_buffer import BuildDeadlineExceeded, delivery_deferred_to_buffer, get_buffer
 from revenium_middleware._core.metering_status import record_metering_error
 
@@ -83,7 +84,10 @@ class MeteringTask:
     Joinable like the per-call thread it replaces, so callers that wait for
     delivery (tests, scripts) keep calling ``join``/``is_alive``.
     ``blocks_synchronously`` marks a coroutine that only wraps a synchronous
-    callable, which a build timeout cannot cut short.
+    callable, which a build timeout cannot cut short. ``destination`` is the
+    key and address its record goes to, None for the process-wide client's;
+    ``run_async_in_thread`` sets it once ``new_task`` has built the task, so
+    pools that override ``new_task`` keep their signature.
     """
 
     def __init__(
@@ -99,6 +103,7 @@ class MeteringTask:
         self._ctx = ctx
         self._is_shutting_down = is_shutting_down
         self.gated_by_circuit = gated_by_circuit
+        self.destination: Optional[Destination] = None
         self._done = threading.Event()
         self._settle_lock = threading.Lock()
         self._settled_callbacks: List[Callable[[], None]] = []
@@ -400,8 +405,8 @@ class MeteringWorkerPool:
 
 
 def _may_send(task: MeteringTask) -> bool:
-    """Whether to send ``task`` now; only a gated one asks the circuit, so it never spends a probe."""
-    return not task.gated_by_circuit or get_circuit().allows_send()
+    """Whether to send ``task`` now; only a gated one asks its destination's circuit, so it never spends a probe."""
+    return not task.gated_by_circuit or get_circuit(task.destination).allows_send()
 
 
 _pool: Optional[MeteringWorkerPool] = None

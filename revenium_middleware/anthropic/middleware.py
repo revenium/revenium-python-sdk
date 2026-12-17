@@ -34,6 +34,7 @@ except ImportError:  # anthropic releases that predate the Bedrock client
 # Import decorator support and metering client from core package
 from revenium_middleware import client, run_async_in_thread, shutdown_event, merge_metadata
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.anthropic_stop_reasons import ANTHROPIC_STOP_REASONS
 from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_context import CallContext
@@ -75,14 +76,6 @@ from .raw_response import (
 from .prompt_extractor import captured_prompt_fields, extract_prompt_data_if_enabled
 
 logger = logging.getLogger("revenium_middleware.extension")
-
-_STOP_REASONS = {
-    "end_turn": "END",
-    "tool_use": "END_SEQUENCE",
-    "stop_sequence": "END_SEQUENCE",
-    "max_tokens": "TOKEN_LIMIT",
-    "content_filter": "ERROR",
-}
 
 # Define usage context for thread-safe metadata storage
 usage_context = contextvars.ContextVar('usage_metadata', default={})
@@ -163,19 +156,18 @@ def _handle_bedrock_request(args, kwargs, usage_metadata, request_time_dt, reque
     payload = create_bedrock_payload(messages, **bedrock_kwargs)
 
     # Invoke Bedrock
-    text, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation = bedrock_invoke(
-        model, payload, region=region
-    )
+    invoked = bedrock_invoke(model, payload, region=region)
 
     # Create Anthropic-compatible response
     response = create_anthropic_response(
-        text=text,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
+        text=invoked.text,
+        input_tokens=invoked.input_tokens,
+        output_tokens=invoked.output_tokens,
         model=model,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_creation=cache_creation,
+        request_id=invoked.request_id,
+        cache_creation_tokens=invoked.cache_creation_tokens,
+        cache_read_tokens=invoked.cache_read_tokens,
+        cache_creation=invoked.cache_creation,
     )
 
     # Calculate timing
@@ -186,7 +178,7 @@ def _handle_bedrock_request(args, kwargs, usage_metadata, request_time_dt, reque
     # Create metering call for Bedrock (pass kwargs for vision detection)
     _create_bedrock_metering_call(
         response, usage_metadata, request_time, response_time, request_duration, kwargs,
-        cache_creation_tokens=cache_creation_tokens, cache_read_tokens=cache_read_tokens
+        cache_creation_tokens=invoked.cache_creation_tokens, cache_read_tokens=invoked.cache_read_tokens
     )
 
     return response
@@ -532,7 +524,7 @@ def _meter_raw_stream(state, usage_metadata, request_kwargs, request_time, reque
     cache_creation_ttl_counts = state.cache_creation_ttl_counts
     model = _recorded_model(state.model, request_kwargs, provider) or request_kwargs.get("model")
 
-    stop_reason = failure.stop_reason if failure else _STOP_REASONS.get(state.stop_reason, "END")
+    stop_reason = failure.stop_reason if failure else ANTHROPIC_STOP_REASONS.get(state.stop_reason, "END")
 
     accumulated_content = state.reply.text()
     (system_prompt, input_messages, output_response, prompts_truncated) = (
@@ -777,7 +769,7 @@ def _meter_message_stream(final_message, usage_metadata, request_kwargs, request
     if final_message.stop_reason:
         anthropic_finish_reason = final_message.stop_reason
 
-    stop_reason = failure.stop_reason if failure else _STOP_REASONS.get(anthropic_finish_reason, "END")
+    stop_reason = failure.stop_reason if failure else ANTHROPIC_STOP_REASONS.get(anthropic_finish_reason, "END")
 
     (system_prompt, input_messages, output_response, prompts_truncated) = (
         extract_prompt_data_if_enabled(None if failure else request_kwargs, accumulated_content=accumulated_content)
@@ -1120,7 +1112,7 @@ def _meter_message(response, usage_metadata, request_kwargs, request_time, reque
     if response.stop_reason:
         anthropic_finish_reason = response.stop_reason
 
-    stop_reason = failure.stop_reason if failure else _STOP_REASONS.get(anthropic_finish_reason, "END")
+    stop_reason = failure.stop_reason if failure else ANTHROPIC_STOP_REASONS.get(anthropic_finish_reason, "END")
 
     (system_prompt, input_messages, output_response, prompts_truncated) = (
         extract_prompt_data_if_enabled(None if failure else request_kwargs, response=response)

@@ -203,8 +203,9 @@ class AICreateCompletionParams(TypedDict, total=False):
 
     model_host: Annotated[str, PropertyInfo(alias="modelHost")]
     """
-    The infrastructure that billed this coding assistant invocation (e.g.
-    'bedrock', 'foundry', 'vertex', 'anthropic'), as reported by the client.
+    The host that invoiced this call, as the platform's discount resolver spells
+    it (e.g. 'bedrock', 'foundry', 'vertex', 'anthropic', or from LiteLLM 'azure',
+    'openai', 'gemini', 'perplexity'), as reported by the client.
     """
 
     model_source: Annotated[str, PropertyInfo(alias="modelSource")]

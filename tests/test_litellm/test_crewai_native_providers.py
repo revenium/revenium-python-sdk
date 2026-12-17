@@ -221,7 +221,7 @@ def test_litellm_routed_crew_records_once_with_openai_middleware_loaded(stub, mo
     records = _records(mock_revenium_client)
     assert _ProviderHandler.paths == ["/v1/chat/completions"]
     assert len(records) == 1
-    assert records[0].get("provider") == "LITELLM"
+    assert records[0].get("provider") == "OPENAI"
     assert records[0].get("organization_name") == "AcmeCorp"
     assert records[0].get("trace_id") == wrapper.trace_id
 

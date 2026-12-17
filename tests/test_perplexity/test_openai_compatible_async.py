@@ -12,6 +12,8 @@ import revenium_middleware.openai  # noqa: F401
 import revenium_middleware.perplexity  # noqa: F401
 from entry_points import calls
 from revenium_middleware import JobContext
+from revenium_middleware._core import perplexity_usage_metadata
+from revenium_middleware._core.patch_keys import OPENAI_CHAT_CREATE_PATCH
 from revenium_middleware.perplexity import middleware as perplexity_middleware
 
 
@@ -203,3 +205,60 @@ def test_a_stream_dropped_on_another_thread_is_metered_under_the_job_that_made_i
     dropper.join()
 
     assert _metered_job_ids(recorder) == ["job-a"]
+
+
+GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH = "https://llm-gw.example.com/perplexity/v1"
+GATEWAY_REQUEST = {"model": "sonar", "messages": [{"role": "user", "content": "hi"}]}
+SUBSCRIBER_METADATA = {"subscriber": {"id": "subscriber-4338"}}
+
+
+@pytest.fixture
+def openai_chat_wrap(monkeypatch):
+    """Report the OpenAI integration's chat wrap as installed or not, whatever this process imported."""
+    monkeypatch.delenv("REVENIUM_CIRCUIT_BREAKER_ENABLED", raising=False)
+
+    def install(installed):
+        monkeypatch.setattr(perplexity_usage_metadata, "is_patched",
+                            lambda path: installed and path == OPENAI_CHAT_CREATE_PATCH)
+    return install
+
+
+def _gateway_instance():
+    return SimpleNamespace(_client=SimpleNamespace(base_url=GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH))
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["create", "async-create"])
+def test_without_the_openai_integration_a_gateway_path_naming_perplexity_is_still_metered_here(
+        openai_chat_wrap, is_async):
+    """Nothing else meters such a client then, and openai's own method refuses a ``usage_metadata`` keyword."""
+    openai_chat_wrap(False)
+    response = SimpleNamespace(id="gateway-response")
+    wrapper = perplexity_middleware.async_create_wrapper if is_async else perplexity_middleware.create_wrapper
+
+    async def answer(**_):
+        return response
+    wrapped = MagicMock(side_effect=answer if is_async else (lambda **_: response))
+
+    with patch.object(perplexity_middleware, "meter_call", side_effect=lambda call, result, *_: result) as meter:
+        result = wrapper(wrapped, _gateway_instance(), (), {**GATEWAY_REQUEST, "usage_metadata": SUBSCRIBER_METADATA})
+        if is_async:
+            result = asyncio.run(result)
+
+    assert result is response
+    wrapped.assert_called_once_with(**GATEWAY_REQUEST)
+    assert [call.args[0].usage_metadata["subscriber"] for call in meter.call_args_list] == [
+        SUBSCRIBER_METADATA["subscriber"]]
+
+
+def test_with_the_openai_integration_a_gateway_path_naming_perplexity_is_left_to_it(openai_chat_wrap):
+    openai_chat_wrap(True)
+    returned = object()
+    wrapped = MagicMock(return_value=returned)
+
+    with patch.object(perplexity_middleware, "meter_call") as meter:
+        result = perplexity_middleware.create_wrapper(
+            wrapped, _gateway_instance(), (), {**GATEWAY_REQUEST, "usage_metadata": SUBSCRIBER_METADATA})
+
+    assert result is returned
+    wrapped.assert_called_once_with(**GATEWAY_REQUEST, usage_metadata=SUBSCRIBER_METADATA)
+    meter.assert_not_called()

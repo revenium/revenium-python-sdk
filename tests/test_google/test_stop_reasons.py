@@ -14,6 +14,7 @@ from google.genai import types
 
 from revenium_middleware.google.common.types import normalize_stop_reason, OperationType, Provider
 from revenium_middleware.google.google_ai.middleware import extract_google_ai_usage_data
+from provider_stop_reasons import GOOGLE_FINISH_REASONS_AS_NODE_AND_GO_RECORD_THEM
 
 NOW = datetime.datetime(2026, 11, 22, 12, 0, 0, tzinfo=datetime.timezone.utc)
 
@@ -195,6 +196,23 @@ class TestBlockedGeminiAnswers:
 
         assert usage_data.stop_reason == "ERROR"
 
+
+class TestStopReasonsTheOtherSdksRecord:
+    """A Gemini answer cut at the tool-call limit or blocked for its language is
+    recorded as the Node and Go SDKs record it (BACK-3602)."""
+
+    @pytest.mark.parametrize("finish_reason, expected", GOOGLE_FINISH_REASONS_AS_NODE_AND_GO_RECORD_THEM)
+    def test_a_recorded_answer_carries_the_stop_reason(self, finish_reason, expected):
+        response = types.GenerateContentResponse(
+            model_version="gemini-2.5-flash",
+            candidates=[types.Candidate(finish_reason=getattr(types.FinishReason, finish_reason))],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=12, candidates_token_count=3, total_token_count=15),
+        )
+
+        usage_data = extract_google_ai_usage_data(response, OperationType.CHAT, NOW, NOW)
+
+        assert usage_data.stop_reason == expected
 
 class TestReveniumStopReasons:
     """Test that normalized reasons match Revenium API spec."""

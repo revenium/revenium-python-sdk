@@ -10,7 +10,7 @@ from revenium_middleware._core.context import (
     _is_sendable_idempotency_key,
     next_idempotency_key,
 )
-from revenium_middleware._core.delivery_circuit import get_circuit
+from revenium_middleware._core.delivery_circuit import destination_of, get_circuit
 from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.inference_geo import without_inference_geo_anthropic_does_not_bill
 from revenium_middleware._core.json_safe import json_safe_record
@@ -99,11 +99,12 @@ def _fields_to_send(operation: str, args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _replay_payload(operation: str, merged_args: Dict[str, Any], client: Any) -> Dict[str, Any]:
+    api_key, base_url = destination_of(client) or (None, None)
     return {
         "operation": operation,
         "args": merged_args,
-        "api_key": client.api_key,
-        "base_url": str(client.base_url),
+        "api_key": api_key,
+        "base_url": base_url,
     }
 
 
@@ -213,7 +214,7 @@ def submit_ai_event(
     except Exception as exc:
         record_metering_error(exc, operation=operation)
         if metering_buffer.is_retryable_failure(exc):
-            get_circuit().record_failure()
+            get_circuit(destination_of(client)).record_failure()
             # Retries are exhausted inside the client; keep the event (with
             # its frozen Idempotency-Key) for background replay instead of
             # discarding it.
@@ -225,6 +226,8 @@ def submit_ai_event(
             )
             metering_buffer.get_buffer().push("ai", _replay_payload(operation, merged_args, client))
             return None
+        if metering_buffer.endpoint_answered(exc):
+            _record_answered(client)
         if metering_buffer.warn_if_redirected(exc):
             raise RedirectedRecordDropped(str(exc), response=exc.response, body=getattr(exc, "body", None)) from exc
         if refused_repeat_expected and is_refused_repeat(exc):
@@ -239,11 +242,16 @@ def submit_ai_event(
             args.get("total_token_count"),
         )
         raise
-    _record_delivered()
+    _record_delivered(client)
     return result
 
 
-def _record_delivered() -> None:
+def _record_delivered(client: Any) -> None:
     record_metering_success()
-    if get_circuit().record_success():
+    _record_answered(client)
+
+
+def _record_answered(client: Any) -> None:
+    """The destination answered, even if to refuse the record, so it is reachable and its held records can go."""
+    if get_circuit(destination_of(client)).record_success():
         metering_buffer.request_replay()

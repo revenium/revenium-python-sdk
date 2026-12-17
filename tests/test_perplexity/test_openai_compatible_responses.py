@@ -233,8 +233,8 @@ from revenium_middleware._core import patch_registry
 from revenium_middleware.perplexity import middleware as mw
 
 print(json.dumps([patch_registry.is_patched(key) for key in (
-    mw.OPENAI_RESPONSES_CREATE, mw.OPENAI_ASYNC_RESPONSES_CREATE,
-    mw.OPENAI_RESPONSES_PARSE, mw.OPENAI_ASYNC_RESPONSES_PARSE)]))
+    mw.OPENAI_RESPONSES_CREATE_PATCH, mw.OPENAI_ASYNC_RESPONSES_CREATE_PATCH,
+    mw.OPENAI_RESPONSES_PARSE_PATCH, mw.OPENAI_ASYNC_RESPONSES_PARSE_PATCH)]))
 """
 
 

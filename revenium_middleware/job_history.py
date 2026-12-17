@@ -1,4 +1,4 @@
-"""Reads of agentic jobs: the job list, one job, job types, ROI, transactions, conversion funnel and outcome history."""
+"""Reads of agentic jobs: the job list, one job, job types, ROI, transactions, conversion funnel, outcome history and outcome metric values."""
 
 import urllib.parse
 from contextlib import contextmanager
@@ -200,14 +200,14 @@ def _job_path(job_id: str, suffix: str = "") -> str:
     return "/" + urllib.parse.quote(job_id, safe="") + suffix
 
 
-def _page(data: Any) -> Dict[str, Any]:
+def _page(data: Any, embedded_list: str = "jobResourceList") -> Dict[str, Any]:
     # The API answers a Spring HAL page, which omits ``_embedded`` when empty;
     # a plain ``content`` page is accepted too, as the Go and Node SDKs do.
     body = data if isinstance(data, dict) else {}
     content = body.get("content")
     if not isinstance(content, list):
         embedded = body.get("_embedded")
-        content = embedded.get("jobResourceList") if isinstance(embedded, dict) else None
+        content = embedded.get(embedded_list) if isinstance(embedded, dict) else None
     if not isinstance(content, list):
         content = []
     page = body.get("page")
@@ -295,6 +295,56 @@ def get_job(
         retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
         retry_max_seconds=retry_max_seconds,
     )
+
+
+def list_job_outcome_metrics(
+    job_id: str,
+    *,
+    page: Optional[int] = None,
+    size: Optional[int] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Return one page of a job's outcome metric values as ``{"content": [value, ...], "page": {...}}``.
+
+    These are the values recorded by ``append_outcome_metrics`` and by
+    ``metrics=`` on ``report_outcome`` / ``amend_outcome``. Each value is the
+    API's JSON (camelCase) as the server recorded it: ``key``, ``value``,
+    ``provenance``, ``recordedBy``, ``source``, ``recordedAt``, ``active``
+    and ``reason`` (which may be null). ``page`` is 0-based. ``size`` is the
+    number of values per page, at most 100; a larger size is served as 100.
+    Only the arguments you pass are sent; the server defaults to page 0 and
+    size 100.
+
+    As the API documents it: values are listed by the time the API server
+    recorded each one, then by id, so a correction is not guaranteed to list
+    after the value it replaced. A value you corrected stays in the list with
+    ``active`` set to false. A value being saved while you read a page can
+    appear only on a later read, and a value that commits between two page
+    reads can shift the later pages so that one value repeats and another is
+    skipped; to read every value exactly once, read all pages after writes to
+    the job have stopped. A job with no values returns an empty page with no
+    ``_embedded`` field, returned here with ``content`` empty.
+
+    A job or team that does not exist raises ``httpx.HTTPStatusError`` (404),
+    as does a negative ``page`` or a ``size`` below 1 (422).
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    return _page(_read_jobs_api(
+        _job_path(job_id, "/outcome/metrics"), {"page": page, "size": size},
+        team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    ), embedded_list="jobOutcomeMetricResourceList")
 
 
 def get_job_types(

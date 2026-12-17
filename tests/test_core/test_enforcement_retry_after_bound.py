@@ -18,7 +18,7 @@ parts:
 
 The bound follows the path shape. The rules refresh runs only on the poller
 thread (BACK-3917), where a wait parks nobody, so it gets the metering
-clients' 60 s; the two inspection reads still run on their caller's thread and
+clients' 60 s; the inspection reads still run on their caller's thread and
 keep 20 s. See ``docs/conventions/retry-after.md`` for the numbers in every
 SDK.
 """
@@ -30,7 +30,7 @@ import pytest
 
 from revenium_middleware._core import enforcement
 
-from .conftest import FakeClock, make_response, stale_cache_timestamp, stub_get
+from .conftest import FakeClock, make_response, stale_cache_timestamp, stub_get, stub_get_and_post
 
 
 def throttled(retry_after):
@@ -415,6 +415,8 @@ INSPECTION_READS = {
     "roster": lambda: enforcement.fetch_enforcement_rule_roster("mN3xpQz"),
     "coverage": lambda: enforcement.fetch_enforcement_coverage("tomas@acme.com"),
     "advisory": lambda: enforcement.fetch_advisory_budgets(),
+    "blocked-people": lambda: enforcement.fetch_blocked_people(),
+    "blocked-people-search": lambda: enforcement.search_blocked_people("dev"),
 }
 INSPECTED = {"rules": [{"ruleId": 3}]}
 
@@ -443,7 +445,7 @@ class TestAThrottledInspectionReadPausesInspectionReadsOnly:
 
     def test_the_rules_refresh_still_reads_the_rules(self, clocked, read):
         monkeypatch, sleeps, _ = clocked
-        stub = stub_get(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
+        stub = stub_get_and_post(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
 
         assert read() is None
         enforcement._refresh_cache()
@@ -455,7 +457,7 @@ class TestAThrottledInspectionReadPausesInspectionReadsOnly:
 
     def test_the_next_inspection_read_inside_the_interval_sends_nothing(self, clocked, read):
         monkeypatch, _, clock = clocked
-        stub = stub_get(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
+        stub = stub_get_and_post(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
         read()
 
         clock.advance(119)
@@ -468,7 +470,7 @@ class TestAThrottledInspectionReadPausesInspectionReadsOnly:
 
     def test_an_absurd_retry_after_pauses_inspection_reads_for_the_ceiling_only(self, clocked, read):
         monkeypatch, _, clock = clocked
-        stub = stub_get(monkeypatch, [throttled(999999), make_response(200, json_body=INSPECTED)])
+        stub = stub_get_and_post(monkeypatch, [throttled(999999), make_response(200, json_body=INSPECTED)])
         read()
 
         clock.advance(enforcement._REFRESH_COOLDOWN_CEILING_SECONDS + 1)
@@ -479,7 +481,7 @@ class TestAThrottledInspectionReadPausesInspectionReadsOnly:
     def test_a_rules_refresh_cooldown_does_not_pause_an_inspection_read(self, clocked, read):
         monkeypatch, _, clock = clocked
         monkeypatch.setattr(enforcement, "_refresh_cooldown_until", clock.monotonic() + 300)
-        stub = stub_get(monkeypatch, [make_response(200, json_body=INSPECTED)])
+        stub = stub_get_and_post(monkeypatch, [make_response(200, json_body=INSPECTED)])
 
         read()
 
@@ -487,7 +489,7 @@ class TestAThrottledInspectionReadPausesInspectionReadsOnly:
 
     def test_another_team_is_not_paused_by_this_teams_interval(self, clocked, read):
         monkeypatch, _, _ = clocked
-        stub = stub_get(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
+        stub = stub_get_and_post(monkeypatch, [throttled(120), make_response(200, json_body=INSPECTED)])
         read()
 
         monkeypatch.setenv("REVENIUM_TEAM_ID", "team-2")

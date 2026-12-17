@@ -21,6 +21,8 @@ asserted in passing:
 Rules are seeded straight into the enforcement cache; no network, no poller.
 """
 
+import json
+
 import pytest
 
 pytest.importorskip("litellm")
@@ -190,6 +192,19 @@ class TestBlock:
         assert budget["resetsAt"] == "2026-10-01T00:00:00Z"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("figure", ["NaN", "Infinity", True], ids=repr)
+    async def test_429_body_reports_a_figure_that_is_not_a_number_as_none(
+            self, guardrail, seeded_rules, figure):
+        """The proxy renders the body as strict JSON, which has no NaN or Infinity."""
+        seeded_rules([_rule(currentValue=figure, threshold=figure)])
+        with pytest.raises(HTTPException) as exc_info:
+            await _run(guardrail, guardrail_data())
+        budget = exc_info.value.detail["error"]["budgets"][0]
+        assert budget["currentValue"] is None
+        assert budget["threshold"] is None
+        json.dumps(exc_info.value.detail, allow_nan=False)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("marks, expected", [
         pytest.param({"spendUnread": True, "spendReadAt": "2026-11-28T14:05:00Z"},
                      "2026-11-28T14:05:00Z", id="held-figure"),
@@ -312,11 +327,12 @@ class TestScopedCaps:
     """A cap's filters are judged against what the proxy will meter (BACK-4176)."""
 
     @pytest.mark.asyncio
-    async def test_guardrail_checks_with_the_request_model_and_the_litellm_provider(
+    async def test_guardrail_checks_an_undeployed_alias_with_no_model_and_no_provider(
         self, guardrail, seeded_rules, monkeypatch
     ):
         """The request's ``model`` is the operator's alias for a deployment,
-        not the model the proxy meters, so the check is told it does not know."""
+        not the model the proxy meters, and with no deployment or route prefix
+        naming a vendor, the check is told it knows neither (BACK-4338)."""
         seeded_rules([])
         seen = []
         monkeypatch.setattr(
@@ -324,7 +340,7 @@ class TestScopedCaps:
             lambda metadata=None, **keywords: seen.append(keywords),
         )
         await _run(guardrail, guardrail_data())
-        assert seen == [{"model": None, "provider": "LITELLM", "job_type": gmod.JOB_TYPE_NOT_KNOWN}]
+        assert seen == [{"model": None, "provider": None, "job_type": gmod.JOB_TYPE_NOT_KNOWN}]
 
     @pytest.mark.asyncio
     async def test_a_model_filtered_cap_still_blocks_a_request_to_an_alias(

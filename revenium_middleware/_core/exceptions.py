@@ -22,6 +22,11 @@ class BudgetExceededError(Exception):
     so per-provider ``handle_exception_safely`` decorators never swallow it —
     enforcement must always reach the caller.
 
+    ``threshold`` is the caller's own limit when the server publishes one,
+    else the rule's. It is ``None`` when there is no limit to report, as on a
+    budget that gives each person their own number and publishes none for
+    the caller.
+
     ``spend_read_at`` is set only while Revenium cannot read the rule's spend:
     the ISO-8601 time it last read it, as the server sent it. It is ``None``
     whenever the figure is current.

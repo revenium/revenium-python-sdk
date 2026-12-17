@@ -23,7 +23,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("yaml")
 
 from litellm.integrations.custom_logger import CustomLogger  # noqa: E402
-from litellm.proxy import litellm_pre_call_utils  # noqa: E402
+from litellm.proxy import litellm_pre_call_utils, proxy_server  # noqa: E402
 
 from . import fake_perplexity_upstream  # noqa: E402
 from . import test_proxy_perplexity_cost_ownership as ownership  # noqa: E402
@@ -197,22 +197,30 @@ class TestTheCallbackSendsNoCostForATestAnswer:
 
 
 RESPONSE_CACHE = {"cache": True, "cache_params": {"type": "local"}}
+# From LiteLLM 1.113.6 the proxy partitions its response cache by caller and
+# answers nobody from it when the caller has no key, so the cached proxy has one.
+CACHE_MASTER_KEY = "sk-pplx-cache-master"
+KEYED_PROXY = {"general_settings": {"master_key": CACHE_MASTER_KEY}}
 
 
 def _guardrail_with_response_cache(upstream):
-    return {**_guardrail_config(upstream), "litellm_settings": dict(RESPONSE_CACHE)}
+    return {**_guardrail_config(upstream), **KEYED_PROXY, "litellm_settings": dict(RESPONSE_CACHE)}
 
 
 def _callback_with_response_cache(upstream):
-    return {"model_list": _model_list(upstream), "litellm_settings": {"callbacks": CALLBACK_PATH, **RESPONSE_CACHE}}
+    return {"model_list": _model_list(upstream), **KEYED_PROXY,
+            "litellm_settings": {"callbacks": CALLBACK_PATH, **RESPONSE_CACHE}}
 
 
 def _serve_with_response_cache(config, tmp_path_factory):
-    previous_cache = litellm.cache
+    previous_cache, previous_master_key = litellm.cache, proxy_server.master_key
     try:
-        yield from _serve(config, tmp_path_factory)
+        for client in _serve(config, tmp_path_factory):
+            client.headers["Authorization"] = "Bearer " + CACHE_MASTER_KEY
+            yield client
     finally:
         litellm.cache = previous_cache
+        proxy_server.master_key = previous_master_key
 
 
 @pytest.fixture(scope="class")

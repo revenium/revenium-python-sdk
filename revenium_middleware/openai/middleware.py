@@ -52,7 +52,16 @@ from revenium_middleware._core.failed_calls import (
 from revenium_middleware._core.langchain_settings import langchain_usage_metadata
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.perplexity_cost import extract_reported_cost, read_reported_usage, reported_cost_of
-from revenium_middleware._core.perplexity_usage_metadata import perplexity_bound_client, take_usage_metadata
+from revenium_middleware._core.patch_keys import (
+    OPENAI_ASYNC_CHAT_CREATE_PATCH, OPENAI_ASYNC_CHAT_PARSE_PATCH, OPENAI_ASYNC_EMBEDDINGS_CREATE_PATCH,
+    OPENAI_ASYNC_RESPONSES_CREATE_PATCH, OPENAI_ASYNC_RESPONSES_PARSE_PATCH, OPENAI_CHAT_COMPLETIONS_MODULE,
+    OPENAI_CHAT_CREATE_PATCH, OPENAI_CHAT_PARSE_PATCH, OPENAI_EMBEDDINGS_CREATE_PATCH, OPENAI_EMBEDDINGS_MODULE,
+    OPENAI_RESPONSES_CREATE_PATCH, OPENAI_RESPONSES_MODULE, OPENAI_RESPONSES_PARSE_PATCH,
+    PERPLEXITY_ASYNC_CHAT_CREATE_PATCH, PERPLEXITY_CHAT_CREATE_PATCH, PERPLEXITY_CHAT_PARSE_PATCH, attribute_in,
+)
+from revenium_middleware._core.perplexity_usage_metadata import (
+    client_naming_perplexity, perplexity_bound_client, take_usage_metadata,
+)
 from revenium_middleware._core.cache_tokens import (
     billable_input_tokens,
     extract_cache_creation_ttl_counts,
@@ -495,6 +504,7 @@ async def log_token_usage(
         error_reason: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         error_code: Optional[int] = None,
+        model_host: Optional[str] = None,
 ) -> None:
     """Log token usage to Revenium.
 
@@ -502,7 +512,8 @@ async def log_token_usage(
     hold Claude advisor or compaction passes, each of which is sent as its own
     record after the main one; ``iteration_request`` is the request those
     passes take their model from. ``error_reason``, ``idempotency_key`` and
-    ``error_code`` are set only on the record of a failed call.
+    ``error_code`` are set only on the record of a failed call. ``model_host``,
+    the host that invoices the call, is sent only when given.
     """
     if current_client() is None:
         return  # metering disabled (no API key configured)
@@ -642,6 +653,8 @@ async def log_token_usage(
         completion_args["error_reason"] = error_reason
     if error_code is not None:
         completion_args["error_code"] = error_code
+    if model_host:
+        completion_args["model_host"] = model_host
 
     # Log the arguments at debug level (redact sensitive prompt data)
     safe_args = {k: v for k, v in completion_args.items()
@@ -712,7 +725,8 @@ def create_metering_call(
     Unified function to create and execute metering calls for any operation
     type. Reduces duplication between chat and embeddings wrappers.
 
-    ``provider_metadata`` (``provider`` and ``model_source``) replaces the
+    ``provider_metadata`` (``provider`` and ``model_source``, plus
+    ``model_host`` when the caller knows the invoicing host) replaces the
     labels detected from ``client_instance``, for callers that know the
     provider without holding its client. ``stop_reason`` likewise replaces the
     one read from the response, for callers that know it without an OpenAI
@@ -881,6 +895,7 @@ def create_metering_call(
             error_reason=failure.error_reason if failure else None,
             idempotency_key=failure.idempotency_key if failure else None,
             error_code=failure.error_code if failure else None,
+            model_host=usage_data.get("model_host"),
         )
 
     # Start metering thread
@@ -1255,9 +1270,9 @@ def _tagged_by_stream_helper(usage_metadata):
 def _take_call_metadata(instance, kwargs):
     """Remove the call's own Revenium metadata from ``kwargs`` and return it.
 
-    A Perplexity-bound call also carries it inside ``extra_body``, which
-    must not reach Perplexity either."""
-    if _is_perplexity_bound(instance):
+    A call whose ``extra_body`` metadata the transport strips also carries it
+    there, so it is read before the strip loses it."""
+    if _strips_metadata_from_extra_body(instance):
         return take_usage_metadata(kwargs)
     return kwargs.pop("usage_metadata", None)
 
@@ -1265,10 +1280,10 @@ def _take_call_metadata(instance, kwargs):
 def _pop_usage_metadata(kwargs, instance=None):
     """The call's own ``usage_metadata``, else the one its ``stream()`` helper was given.
 
-    A Perplexity-bound call merges the two field by field instead: the
-    helper's keyword wins over the call's own ``extra_body`` metadata, as the
-    keyword wins everywhere else on Perplexity."""
-    if _is_perplexity_bound(instance):
+    A call whose ``extra_body`` metadata the transport strips merges the two
+    field by field instead: the helper's keyword wins over the call's own
+    ``extra_body`` metadata, as a keyword does in ``take_usage_metadata``."""
+    if _strips_metadata_from_extra_body(instance):
         return {**take_usage_metadata(kwargs), **(_stream_helper_usage_metadata.get() or {})}
     return kwargs.pop("usage_metadata", None) or _stream_helper_usage_metadata.get()
 
@@ -1361,18 +1376,22 @@ def _tell_langchain_when_perplexity_serves(instance):
         mark_model_call_served_by(OPENAI, PERPLEXITY)
 
 
+def _strips_metadata_from_extra_body(instance):
+    """Whether this client's requests have Revenium metadata stripped from ``extra_body``: one whose base URL
+    names Perplexity anywhere, the rule ``_sends_to_perplexity`` strips by, wider than ``_is_perplexity_bound``."""
+    return client_naming_perplexity(instance) is not None
+
+
 def _is_perplexity_bound(instance):
     """Whether this chat call targets Perplexity through the OpenAI client.
 
     The Perplexity middleware patches the same Completions.create slot. When
     both middlewares are loaded the wrappers chain via wrapt, so Perplexity-bound
-    calls are left to the Perplexity wrapper to avoid double-metering.
+    calls are left to the Perplexity wrapper to avoid double-metering; while
+    this integration is installed, that wrapper takes a call by the same
+    ``perplexity_bound_client`` rule, so every call is metered by exactly one of them.
     """
     return perplexity_bound_client(instance) is not None
-
-
-_PERPLEXITY_CHAT_WRAP = "perplexity:openai.resources.chat.completions.Completions.create"
-_PERPLEXITY_ASYNC_CHAT_WRAP = "perplexity:openai.resources.chat.completions.AsyncCompletions.create"
 
 
 def _call_perplexity_bound(wrapped, instance, args, kwargs, perplexity_wrap):
@@ -1595,7 +1614,7 @@ def create_wrapper(wrapped, instance, args, kwargs):
     if _parse_call_in_progress.get():
         return wrapped(*args, **kwargs)
     if _is_perplexity_bound(instance):
-        return _call_perplexity_bound(wrapped, instance, args, kwargs, _PERPLEXITY_CHAT_WRAP)
+        return _call_perplexity_bound(wrapped, instance, args, kwargs, PERPLEXITY_CHAT_CREATE_PATCH)
     if _left_unmetered():
         return _call_unmetered(wrapped, instance, args, kwargs)
 
@@ -2363,9 +2382,6 @@ def _parse_wrappers(begin_call, meter_response, meter_body_when_read, cap_provid
     return parse_wrapper, async_parse_wrapper
 
 
-PERPLEXITY_CHAT_PARSE_PATCH = "perplexity:openai.resources.chat.completions.Completions.parse"
-
-
 def _perplexity_meters_parse(instance):
     return _is_perplexity_bound(instance) and is_patched(PERPLEXITY_CHAT_PARSE_PATCH)
 
@@ -2876,7 +2892,7 @@ def async_create_wrapper(wrapped, instance, args, kwargs):
     if _parse_call_in_progress.get():
         return wrapped(*args, **kwargs)
     if _is_perplexity_bound(instance):
-        return _call_perplexity_bound(wrapped, instance, args, kwargs, _PERPLEXITY_ASYNC_CHAT_WRAP)
+        return _call_perplexity_bound(wrapped, instance, args, kwargs, PERPLEXITY_ASYNC_CHAT_CREATE_PATCH)
     if _left_unmetered():
         return _call_unmetered(wrapped, instance, args, kwargs)
 
@@ -2974,27 +2990,21 @@ def _openai_defines(module_path, attribute_path):
     return True
 
 
-wrap_once('openai.resources.chat.completions.Completions.create',
-          'openai.resources.chat.completions', 'Completions.create', create_wrapper)
-
-wrap_once('openai.resources.chat.completions.AsyncCompletions.create',
-          'openai.resources.chat.completions', 'AsyncCompletions.create', async_create_wrapper)
-
-wrap_once('openai.resources.embeddings.Embeddings.create',
-          'openai.resources.embeddings', 'Embeddings.create', embeddings_create_wrapper)
-
-wrap_once('openai.resources.embeddings.AsyncEmbeddings.create',
-          'openai.resources.embeddings', 'AsyncEmbeddings.create', async_embeddings_create_wrapper)
+for _module_path, _patch_key, _wrapper in (
+    (OPENAI_CHAT_COMPLETIONS_MODULE, OPENAI_CHAT_CREATE_PATCH, create_wrapper),
+    (OPENAI_CHAT_COMPLETIONS_MODULE, OPENAI_ASYNC_CHAT_CREATE_PATCH, async_create_wrapper),
+    (OPENAI_EMBEDDINGS_MODULE, OPENAI_EMBEDDINGS_CREATE_PATCH, embeddings_create_wrapper),
+    (OPENAI_EMBEDDINGS_MODULE, OPENAI_ASYNC_EMBEDDINGS_CREATE_PATCH, async_embeddings_create_wrapper),
+):
+    wrap_once(_patch_key, _module_path, attribute_in(_module_path, _patch_key), _wrapper)
 
 # An install without the openai extra can sit on any openai release, so methods
 # added after the oldest one are wrapped only where that release defines them.
-if _openai_defines('openai.resources.chat.completions', 'Completions.parse'):
-    wrap_once('openai.resources.chat.completions.Completions.parse',
-              'openai.resources.chat.completions', 'Completions.parse', chat_parse_wrapper)
-
-if _openai_defines('openai.resources.chat.completions', 'AsyncCompletions.parse'):
-    wrap_once('openai.resources.chat.completions.AsyncCompletions.parse',
-              'openai.resources.chat.completions', 'AsyncCompletions.parse', async_chat_parse_wrapper)
+for _patch_key, _wrapper in ((OPENAI_CHAT_PARSE_PATCH, chat_parse_wrapper),
+                             (OPENAI_ASYNC_CHAT_PARSE_PATCH, async_chat_parse_wrapper)):
+    _attribute = attribute_in(OPENAI_CHAT_COMPLETIONS_MODULE, _patch_key)
+    if _openai_defines(OPENAI_CHAT_COMPLETIONS_MODULE, _attribute):
+        wrap_once(_patch_key, OPENAI_CHAT_COMPLETIONS_MODULE, _attribute, _wrapper)
 
 for _module_path, _class_name, _wrapper in (
     ('openai.resources.chat.completions', 'Completions', stream_helper_wrapper),
@@ -3005,25 +3015,19 @@ for _module_path, _class_name, _wrapper in (
     if _openai_defines(_module_path, f'{_class_name}.stream'):
         wrap_once(f'{_module_path}.{_class_name}.stream', _module_path, f'{_class_name}.stream', _wrapper)
 
-for _class_name, _method, _wrapper in (
-    ('Responses', 'create', responses_create_wrapper),
-    ('AsyncResponses', 'create', async_responses_create_wrapper),
-    ('Responses', 'retrieve', responses_retrieve_wrapper),
-    ('AsyncResponses', 'retrieve', async_responses_retrieve_wrapper),
-    ('Responses', 'cancel', responses_cancel_wrapper),
-    ('AsyncResponses', 'cancel', async_responses_cancel_wrapper),
+for _patch_key, _wrapper in (
+    (OPENAI_RESPONSES_CREATE_PATCH, responses_create_wrapper),
+    (OPENAI_ASYNC_RESPONSES_CREATE_PATCH, async_responses_create_wrapper),
+    (f'{OPENAI_RESPONSES_MODULE}.Responses.retrieve', responses_retrieve_wrapper),
+    (f'{OPENAI_RESPONSES_MODULE}.AsyncResponses.retrieve', async_responses_retrieve_wrapper),
+    (f'{OPENAI_RESPONSES_MODULE}.Responses.cancel', responses_cancel_wrapper),
+    (f'{OPENAI_RESPONSES_MODULE}.AsyncResponses.cancel', async_responses_cancel_wrapper),
+    (OPENAI_RESPONSES_PARSE_PATCH, responses_parse_wrapper),
+    (OPENAI_ASYNC_RESPONSES_PARSE_PATCH, async_responses_parse_wrapper),
 ):
-    if _openai_defines('openai.resources.responses', f'{_class_name}.{_method}'):
-        wrap_once(f'openai.resources.responses.{_class_name}.{_method}',
-                  'openai.resources.responses', f'{_class_name}.{_method}', _wrapper)
-
-if _openai_defines('openai.resources.responses', 'Responses.parse'):
-    wrap_once('openai.resources.responses.Responses.parse',
-              'openai.resources.responses', 'Responses.parse', responses_parse_wrapper)
-
-if _openai_defines('openai.resources.responses', 'AsyncResponses.parse'):
-    wrap_once('openai.resources.responses.AsyncResponses.parse',
-              'openai.resources.responses', 'AsyncResponses.parse', async_responses_parse_wrapper)
+    _attribute = attribute_in(OPENAI_RESPONSES_MODULE, _patch_key)
+    if _openai_defines(OPENAI_RESPONSES_MODULE, _attribute):
+        wrap_once(_patch_key, OPENAI_RESPONSES_MODULE, _attribute, _wrapper)
 
 from .audio import AUDIO_WRAPPERS  # noqa: E402  (audio.py builds on the helpers defined above)
 
@@ -3033,18 +3037,19 @@ for _module_path, _attribute_path, _audio_wrapper in AUDIO_WRAPPERS:
 
 from revenium_middleware._core.client_address import client_base_url  # noqa: E402
 from revenium_middleware._core.perplexity_usage_metadata import (  # noqa: E402
-    is_perplexity_base_url, model_copy_of, request_to_send,
+    base_url_names_perplexity, model_copy_of, request_to_send,
 )
 
 _openai_model_copy = model_copy_of('openai')
 
 
 def _sends_to_perplexity(client):
-    return is_perplexity_base_url(client_base_url(client))
+    return base_url_names_perplexity(client_base_url(client))
 
 
 def perplexity_request_strip_wrapper(wrapped, instance, args, kwargs):
-    """No request a Perplexity-bound client sends carries Revenium metadata, whichever method made it."""
+    """No request a client whose base URL names Perplexity sends carries Revenium metadata, whichever method
+    made it."""
     args, kwargs = request_to_send(instance, args, kwargs, _sends_to_perplexity, _openai_model_copy)
     return wrapped(*args, **kwargs)
 
