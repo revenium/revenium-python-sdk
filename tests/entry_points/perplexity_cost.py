@@ -138,11 +138,11 @@ def _openai_clients_at_perplexity():
     return openai_clients_at(PERPLEXITY_BASE_URL)
 
 
-def _chat_openai_given_the_base_url(**fields):
+def _chat_openai_given_the_base_url(base_url=PERPLEXITY_BASE_URL, **fields):
     from langchain_openai import ChatOpenAI
 
     transport = httpx.MockTransport(_handler)
-    return ChatOpenAI(base_url=PERPLEXITY_BASE_URL, http_client=httpx.Client(transport=transport),
+    return ChatOpenAI(base_url=base_url, http_client=httpx.Client(transport=transport),
                       http_async_client=httpx.AsyncClient(transport=transport), **fields)
 
 
@@ -175,6 +175,12 @@ def chat_openai_at_perplexity(callbacks, base_url_source="argument", **fields):
     """LangChain's ChatOpenAI calling Perplexity, with the base URL given the way ``base_url_source`` names."""
     return _CHAT_OPENAI_BASE_URL_SOURCES[base_url_source](
         model=PERPLEXITY_MODEL, api_key="stub", max_retries=0, callbacks=callbacks, **fields)
+
+
+def chat_openai_at(base_url, callbacks):
+    """LangChain's ChatOpenAI calling ``base_url``, answered with Perplexity's bodies."""
+    return _chat_openai_given_the_base_url(base_url, model=PERPLEXITY_MODEL, api_key="stub", max_retries=0,
+                                           callbacks=callbacks)
 
 
 def recorded_costs(recording_client):

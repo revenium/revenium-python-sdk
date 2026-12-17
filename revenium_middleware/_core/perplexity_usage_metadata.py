@@ -5,6 +5,9 @@ from collections.abc import Mapping
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .client_address import client_base_url
+from .patch_keys import OPENAI_CHAT_CREATE_PATCH
+from .patch_registry import is_patched
+from .perplexity_cost import is_on_perplexity_domain
 
 logger = logging.getLogger("revenium_middleware")
 
@@ -32,24 +35,48 @@ def take_usage_metadata(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return {**from_extra_body, **top_level}
 
 
-def is_perplexity_base_url(base_url: Any) -> bool:
-    """Whether a client with this base URL sends its requests to Perplexity."""
+def base_url_names_perplexity(base_url: Any) -> bool:
+    """Whether this base URL names Perplexity anywhere, host or path. Such a client's requests may reach
+    Perplexity, so Revenium metadata is kept off them; whether its calls are metered as Perplexity's is
+    ``perplexity_bound_client``'s narrower rule."""
     return base_url is not None and "perplexity" in str(base_url).lower()
 
 
-def perplexity_bound_client(instance: Any) -> Optional[Any]:
-    """The OpenAI client behind ``instance`` when its base URL is Perplexity's, else None.
-
-    Never raises: when the base URL cannot be read, the answer is None, so the
-    call is handled as one that does not go to Perplexity.
-    """
+def _client_whose_base_url(instance: Any, rule: Callable[[Any], bool]) -> Optional[Any]:
+    """The OpenAI client behind ``instance`` when ``rule`` accepts its base URL, else None. Never raises: when
+    the base URL cannot be read, the answer is None, so the call is handled as one that does not go to Perplexity."""
     try:
         client = getattr(instance, "_client", None)
-        if client and is_perplexity_base_url(client_base_url(client)):
+        if client and rule(client_base_url(client)):
             return client
     except Exception as e:
         logger.debug("Could not tell whether a call goes to Perplexity, so it is handled as not going there: %s", e)
     return None
+
+
+def perplexity_bound_client(instance: Any) -> Optional[Any]:
+    """The OpenAI client behind ``instance`` when its base URL's host is on Perplexity's domain, else None."""
+    return _client_whose_base_url(instance, is_on_perplexity_domain)
+
+
+def client_naming_perplexity(instance: Any) -> Optional[Any]:
+    """The OpenAI client behind ``instance`` when its base URL names Perplexity anywhere, else None."""
+    return _client_whose_base_url(instance, base_url_names_perplexity)
+
+
+def perplexity_integration_meters_url(base_url: Any) -> bool:
+    """Whether the Perplexity integration meters a call an OpenAI client at ``base_url`` makes: one on
+    Perplexity's domain, or, while the OpenAI integration's chat wrap is not installed to meter it as
+    OpenAI's, one that names Perplexity only in a gateway's path or host name."""
+    if is_patched(OPENAI_CHAT_CREATE_PATCH):
+        return is_on_perplexity_domain(base_url)
+    return base_url_names_perplexity(base_url)
+
+
+def client_the_perplexity_integration_meters(instance: Any) -> Optional[Any]:
+    """The OpenAI client behind ``instance`` when ``perplexity_integration_meters_url`` accepts its base URL,
+    else None."""
+    return _client_whose_base_url(instance, perplexity_integration_meters_url)
 
 
 def model_copy_of(client_package: str) -> Optional[Callable[[Any], Any]]:

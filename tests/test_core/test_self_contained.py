@@ -28,6 +28,8 @@ EXPECTED_ALL = {
     "get_job_transactions", "get_conversion_funnel",
     # FRONT-4528: a large job's transactions, page by page
     "get_job_transactions_page", "iter_job_transactions",
+    # BACK-7504: a job's outcome metric values, read back
+    "list_job_outcome_metrics",
     # BACK-2746: job-type economics, baselines and period facts
     "OutcomeMetricProvenance", "PeriodFactEntry", "Baseline",
     "BaselineProvenance", "JobTypeEconomics", "JobTypeMetricDirection",

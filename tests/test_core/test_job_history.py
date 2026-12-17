@@ -512,6 +512,116 @@ class TestJobReads:
         assert seen["url"].startswith("https://cfg.example.test/profitstream/v2/api/jobs")
 
 
+SUPERSEDED_METRIC = {
+    "key": "quality_rate", "value": 0.93, "provenance": "MEASURED",
+    "recordedBy": "service:claims-bot", "source": "sdk", "reason": None,
+    "recordedAt": "2026-12-01T11:00:00Z", "active": False,
+}
+CORRECTING_METRIC = {
+    "key": "quality_rate", "value": 0.87, "provenance": "ATTESTED",
+    "recordedBy": "service:grader", "source": "api", "reason": "graded sample of 200 cases",
+    "recordedAt": "2026-12-03T09:30:00Z", "active": True,
+}
+METRICS_PAGE = {"size": 100, "totalElements": 2, "totalPages": 1, "number": 0}
+
+
+def _list_job_outcome_metrics(*args, **kwargs):
+    return _read("list_job_outcome_metrics")(*args, profitstream_base_url=BASE, **kwargs)
+
+
+class TestListJobOutcomeMetrics:
+    def test_list_job_outcome_metrics_is_public(self):
+        assert revenium_middleware.list_job_outcome_metrics is job_history.list_job_outcome_metrics
+        assert "list_job_outcome_metrics" in revenium_middleware.__all__
+
+    def test_outcome_metrics_read_sends_one_get_with_the_team_and_write_key(self):
+        http, seen = _client({"_links": {}, "page": METRICS_PAGE})
+        with patch.dict(os.environ, ENV, clear=True):
+            _list_job_outcome_metrics("job-1", http_client=http)
+        assert seen["method"] == "GET"
+        assert seen["raw_path"] == JOBS + "/job-1/outcome/metrics"
+        assert seen["query"] == {"teamId": "team-1"}
+        assert seen["headers"]["x-api-key"] == WRITE_KEY
+        assert seen["requests"] == 1
+
+    def test_outcome_metrics_job_id_is_escaped_into_one_path_segment(self):
+        http, seen = _client({})
+        with patch.dict(os.environ, ENV, clear=True):
+            _list_job_outcome_metrics("claim/42 a", http_client=http)
+        assert seen["raw_path"] == JOBS + "/claim%2F42%20a/outcome/metrics"
+
+    @pytest.mark.parametrize(
+        "paging, query",
+        [
+            ({"page": 2, "size": 50}, {"teamId": "team-1", "page": "2", "size": "50"}),
+            ({"size": 5}, {"teamId": "team-1", "size": "5"}),
+            ({"page": 0}, {"teamId": "team-1", "page": "0"}),
+        ],
+        ids=["page-and-size", "size-only", "page-zero-only"],
+    )
+    def test_outcome_metrics_sends_page_and_size_only_when_given(self, paging, query):
+        http, seen = _client({})
+        with patch.dict(os.environ, ENV, clear=True):
+            _list_job_outcome_metrics("job-1", http_client=http, **paging)
+        assert seen["query"] == query
+
+    def test_outcome_metrics_hal_page_maps_to_content_and_page(self):
+        body = {
+            "_embedded": {"jobOutcomeMetricResourceList": [SUPERSEDED_METRIC, CORRECTING_METRIC]},
+            "_links": {"self": {"href": "https://api.revenium.example/jobs/job-1/outcome/metrics"}},
+            "page": METRICS_PAGE,
+        }
+        http, _ = _client(body)
+        with patch.dict(os.environ, ENV, clear=True):
+            result = _list_job_outcome_metrics("job-1", http_client=http)
+        assert result == {"content": [SUPERSEDED_METRIC, CORRECTING_METRIC], "page": METRICS_PAGE}
+
+    def test_a_corrected_outcome_metrics_value_stays_listed_with_active_false(self):
+        body = {"_embedded": {"jobOutcomeMetricResourceList": [SUPERSEDED_METRIC]}, "page": METRICS_PAGE}
+        http, _ = _client(body)
+        with patch.dict(os.environ, ENV, clear=True):
+            [value] = _list_job_outcome_metrics("job-1", http_client=http)["content"]
+        assert value == SUPERSEDED_METRIC
+        assert value["active"] is False
+
+    def test_outcome_metrics_of_a_job_with_no_values_is_an_empty_page(self):
+        empty_page = {"size": 100, "totalElements": 0, "totalPages": 0, "number": 0}
+        http, _ = _client({"_links": {}, "page": empty_page})
+        with patch.dict(os.environ, ENV, clear=True):
+            result = _list_job_outcome_metrics("job-1", http_client=http)
+        assert result == {"content": [], "page": empty_page}
+
+    def test_outcome_metrics_read_only_their_own_embedded_list(self):
+        http, _ = _client({"_embedded": {"jobResourceList": [JOB]}, "page": METRICS_PAGE})
+        with patch.dict(os.environ, ENV, clear=True):
+            result = _list_job_outcome_metrics("job-1", http_client=http)
+        assert result["content"] == []
+
+    def test_missing_job_outcome_metrics_raise_without_retrying(self):
+        http, seen = _client({"status": 404, "message": "Job not found"}, status=404)
+        with patch.dict(os.environ, ENV, clear=True):
+            with pytest.raises(httpx.HTTPStatusError) as raised:
+                _list_job_outcome_metrics("nope", http_client=http)
+        assert raised.value.response.status_code == 404
+        assert seen["requests"] == 1
+
+    @pytest.mark.parametrize("job_id", ["", "   "], ids=["empty", "blank"])
+    def test_outcome_metrics_blank_job_id_is_rejected_before_any_request(self, job_id):
+        http, seen = _client({})
+        with patch.dict(os.environ, ENV, clear=True):
+            with pytest.raises(ValueError, match="job_id"):
+                _list_job_outcome_metrics(job_id, http_client=http)
+        assert seen["requests"] == 0
+
+    def test_outcome_metrics_read_rejects_a_metering_key_before_any_request(self):
+        http, seen = _client({})
+        env = {Config.ENV_REVENIUM_WRITE_API_KEY: METERING_KEY, "REVENIUM_TEAM_ID": "team-1"}
+        with patch.dict(os.environ, env, clear=True):
+            with pytest.raises(ValueError, match="write-scope"):
+                _list_job_outcome_metrics("job-1", http_client=http)
+        assert seen["requests"] == 0
+
+
 class FakeTransactionsServer:
     """The jobs API's transactions read after hypercurrent#8503: cursor paging, size clamped to 1..1000."""
 

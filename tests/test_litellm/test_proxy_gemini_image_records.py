@@ -30,7 +30,6 @@ from revenium_middleware._core.package_versions import installed_version, releas
 from revenium_middleware.litellm.proxy import _metering_owner  # noqa: E402
 from revenium_middleware.litellm.proxy import guardrail as guardrail_module  # noqa: E402
 from revenium_middleware.litellm.proxy import middleware as deprecated_callback  # noqa: E402
-from revenium_middleware.litellm.proxy._metering_owner import LITELLM_PROVIDER  # noqa: E402
 from revenium_middleware.litellm.proxy.guardrail import ReveniumGuardrail  # noqa: E402
 
 from . import fake_gemini_upstream as upstream_answers  # noqa: E402
@@ -189,7 +188,7 @@ def only_chat(sent):
 def assert_text_only_chat(chat):
     assert chat["output_token_count"] == upstream_answers.TEXT_TOKENS
     assert chat["total_token_count"] == TEXT_ONLY_TOTAL
-    assert chat["provider"] == LITELLM_PROVIDER
+    assert (chat["provider"], chat["model_host"]) == ("Google", "gemini")
 
 
 def assert_one_image(image, chat, middleware_source, image_count=1):
@@ -343,10 +342,11 @@ def undetailed_vertex_answer(upstream):
 
 UNCHANGED_ANSWERS = {
     "gemini-without-images": (lambda upstream: gemini_answer(upstream, model=upstream_answers.TEXT_MODEL),
-                              "gemini", upstream_answers.TEXT_ONLY_CANDIDATES_TOKENS),
-    "openai-with-images": (openai_answer_with_images, "openai", upstream_answers.CANDIDATES_TOKENS),
+                              "gemini", upstream_answers.TEXT_ONLY_CANDIDATES_TOKENS, ("Google", "gemini")),
+    "openai-with-images": (openai_answer_with_images, "openai", upstream_answers.CANDIDATES_TOKENS,
+                           ("OPENAI", "openai")),
     "vertex-image-without-its-token-share": (undetailed_vertex_answer, "vertex_ai",
-                                             upstream_answers.CANDIDATES_TOKENS),
+                                             upstream_answers.CANDIDATES_TOKENS, ("Google", "vertex")),
 }
 
 
@@ -355,7 +355,7 @@ UNCHANGED_ANSWERS = {
 @pytest.mark.asyncio
 async def test_an_answer_the_image_gate_does_not_split_sends_one_unchanged_chat_record(
         meter, case, metering, upstream):
-    answer, upstream_provider, output_tokens = UNCHANGED_ANSWERS[case]
+    answer, upstream_provider, output_tokens, attribution = UNCHANGED_ANSWERS[case]
     response = answer(upstream)
     if meter == "guardrail":
         data = guardrail_data(model="alias", custom_llm_provider=upstream_provider)
@@ -366,7 +366,7 @@ async def test_an_answer_the_image_gate_does_not_split_sends_one_unchanged_chat_
     chat = only_chat(sent)
     assert chat["output_token_count"] == output_tokens
     assert chat["total_token_count"] == upstream_answers.PROMPT_TOKENS + output_tokens
-    assert chat["provider"] == LITELLM_PROVIDER
+    assert (chat["provider"], chat["model_host"]) == attribution
 
 
 @pytest.mark.parametrize("meter", sorted(METERS))

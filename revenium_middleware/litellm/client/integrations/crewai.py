@@ -30,6 +30,7 @@ import logging
 from contextlib import contextmanager
 from typing import List, Optional, Dict, Any
 from ...._core.context import injected_metadata_scope
+from ...._core.patch_keys import OPENAI_CHAT_CREATE_PATCH
 from ...._core.patch_registry import is_patched
 from ....job_context import JobContext
 from ..context import metadata_context
@@ -39,7 +40,7 @@ logger = logging.getLogger("revenium_middleware.crewai")
 # CrewAI 1.x native LLM classes, keyed by class name so no CrewAI provider
 # module (each needs its own optional vendor SDK) is imported to match them.
 _NATIVE_LLM_MIDDLEWARE = {
-    "OpenAICompletion": ("openai.resources.chat.completions.Completions.create", "revenium_middleware.openai"),
+    "OpenAICompletion": (OPENAI_CHAT_CREATE_PATCH, "revenium_middleware.openai"),
     "AnthropicCompletion": ("anthropic.resources.messages.messages.Messages.create", "revenium_middleware.anthropic"),
     "GeminiCompletion": ("google.genai.models.Models.generate_content", "revenium_middleware.google.google_ai"),
 }

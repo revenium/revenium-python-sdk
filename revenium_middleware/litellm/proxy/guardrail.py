@@ -116,10 +116,13 @@ from revenium_middleware._core.cache_tokens import (
     without_openai_cache_writes,
 )
 from revenium_middleware._core.config import is_shared_call_id_enabled, shared_call_id_setting
-from revenium_middleware._core.enforcement import JOB_TYPE_NOT_KNOWN, check_enforcement, normalize_email
+from revenium_middleware._core.enforcement import (
+    JOB_TYPE_NOT_KNOWN, check_enforcement, is_bypass_enabled, is_circuit_breaker_enabled, normalize_email
+)
 from revenium_middleware._core.exceptions import BudgetExceededError
 from revenium_middleware._core.failed_calls import is_spending_cap_refusal
 from revenium_middleware._core.fields import merge_extra_body
+from revenium_middleware._core.litellm_provider import LITELLM_PROVIDER, recorded_attribution
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.perplexity_cost import served_perplexity_cost_fields
 from revenium_middleware._core.usage_iterations import submit_iteration_records
@@ -134,7 +137,8 @@ from .._gemini_images import (
     without_image_tokens,
 )
 from ._health_check import is_litellm_health_check, note_health_check_skipped
-from ._metering_owner import LITELLM_PROVIDER, register_metering_guardrail
+from ._metering_owner import register_metering_guardrail
+from ._routed_provider import routed_provider
 from .middleware import (
     ANTHROPIC_MESSAGES_CALL_TYPE,
     prompt_tokens_fold_cache,
@@ -391,39 +395,6 @@ def _reasoning_token_count(usage):
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
             return count
     return 0
-
-
-# LiteLLM's provider names are short lower-case slugs such as ``openai``,
-# ``azure``, ``bedrock`` or ``vertex_ai``; anything else is not sent.
-_MODEL_HOST_MAX_LENGTH = 64
-# LiteLLM provider names that differ from the ones coding-assistant records
-# already carry in ``modelHost``, so one host groups as one value.
-_MODEL_HOST_NAMES = {
-    "vertex_ai": "vertex",
-    "vertex_ai_beta": "vertex",
-    "azure_ai": "foundry",
-}
-
-
-def _model_host(upstream_sources):
-    """``modelHost``: the LiteLLM provider that served the call, when known.
-
-    The row's ``provider`` stays ``LITELLM``, the gateway that metered it,
-    because provider-scoped spending caps and existing breakdowns key on that
-    label. ``modelHost`` says where the model actually ran, so an
-    ``azure/gpt-4o`` call and an ``openai/gpt-4o`` call can be told apart.
-    Read only from the LiteLLM-populated ``upstream_sources``, never the
-    caller's body. Omitted rather than sent as null when unknown.
-    """
-    host = serving_provider(*upstream_sources)
-    host = _MODEL_HOST_NAMES.get(host, host)
-    if (
-        isinstance(host, str)
-        and 0 < len(host) <= _MODEL_HOST_MAX_LENGTH
-        and all(c.isascii() and (c.isalnum() or c in "_.-") for c in host)
-    ):
-        return {"model_host": host}
-    return {}
 
 
 def _reported_totals(usage):
@@ -1220,6 +1191,13 @@ def _enforcement_metadata(data, headers, metadata, user_api_key_dict):
     return usage_metadata
 
 
+def _cap_check_provider(data):
+    """The provider the pre-call check judges ``data`` under, read off the router only when a check runs."""
+    if not is_circuit_breaker_enabled() or is_bypass_enabled():
+        return None
+    return routed_provider(data)
+
+
 def _budget_exception(error, model):
     """Render a ``BudgetExceededError`` as the 429 LiteLLM returns to the caller.
 
@@ -1573,7 +1551,7 @@ class ReveniumGuardrail(CustomGuardrail):
             # The request's model is the operator's alias for a deployment;
             # the model metered is known only after routing.
             check_enforcement(
-                usage_metadata, model=None, provider=LITELLM_PROVIDER,
+                usage_metadata, model=None, provider=_cap_check_provider(data),
                 job_type=self._recorded_job_type(data, headers, metadata, user_api_key_dict),
             )
         except BudgetExceededError as error:
@@ -2188,7 +2166,8 @@ class ReveniumGuardrail(CustomGuardrail):
                 only on itself, silently metering a streamed call as
                 non-streamed.
             upstream_sources: The LiteLLM-populated surfaces, in lookup order,
-                that say whether this upstream's ``prompt_tokens`` contains the
+                that name the provider the row is filed under and say whether
+                this upstream's ``prompt_tokens`` contains the
                 cache tokens the row also reports in their own fields. Chosen
                 per hook from what LiteLLM handed it, because no two hooks see
                 the same surfaces, and a wrong answer in either direction costs
@@ -2250,6 +2229,7 @@ class ReveniumGuardrail(CustomGuardrail):
         # LiteLLM's naive local start_time and end_time. format_utc_timestamp
         # is what keeps the published "Z" honest for both.
         response_time_str = format_utc_timestamp(response_time)
+        model = _upstream_model(data)
 
         # Order: the x-revenium-trace-id header, the LiteLLM session id the
         # caller supplied, then Claude Code's session id. A session id groups
@@ -2285,12 +2265,11 @@ class ReveniumGuardrail(CustomGuardrail):
             "total_cost": None,
             "output_token_count": completion_tokens,
             "cost_type": "AI",
-            "model": _upstream_model(data),
+            "model": model,
             "input_token_count": input_tokens,
-            "provider": LITELLM_PROVIDER,
+            **recorded_attribution(upstream_sources, model),
             "model_source": LITELLM_PROVIDER,
             "reasoning_token_count": reasoning_tokens,
-            **_model_host(upstream_sources),
             "request_time": format_utc_timestamp(request_time),
             "response_time": response_time_str,
             "completion_start_time": response_time_str,

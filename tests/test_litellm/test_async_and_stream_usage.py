@@ -290,7 +290,7 @@ class TestExactlyOnce:
         call(api_base=openai_compatible_upstream)
 
         rows = rows_once_settled(mock_revenium_client)
-        assert [(row["provider"], row.get("organization_name")) for row in rows] == [("LITELLM", ORGANIZATION)]
+        assert [(row["provider"], row.get("organization_name")) for row in rows] == [("OPENAI", ORGANIZATION)]
 
     def test_a_stream_served_through_the_openai_sdk_reaches_the_caller_and_is_recorded_once(
         self, openai_compatible_upstream, mock_revenium_client
@@ -299,7 +299,7 @@ class TestExactlyOnce:
 
         assert "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices) == "hi"
         rows = rows_once_settled(mock_revenium_client)
-        assert [(row["provider"], row.get("organization_name")) for row in rows] == [("LITELLM", ORGANIZATION)]
+        assert [(row["provider"], row.get("organization_name")) for row in rows] == [("OPENAI", ORGANIZATION)]
 
     def test_a_perplexity_call_served_through_the_openai_sdk_is_recorded_once_with_the_callers_metadata(
         self, openai_compatible_upstream, mock_revenium_client
@@ -307,7 +307,7 @@ class TestExactlyOnce:
         sync_openai_sdk_completion(model="perplexity/sonar", api_base=openai_compatible_upstream + "/perplexity")
 
         rows = rows_once_settled(mock_revenium_client)
-        assert [(row["provider"], row.get("organization_name")) for row in rows] == [("LITELLM", ORGANIZATION)]
+        assert [(row["provider"], row.get("organization_name")) for row in rows] == [("PERPLEXITY", ORGANIZATION)]
 
     @pytest.mark.parametrize("model, upstream_path, patch_path", [
         pytest.param(OPENAI_SDK_MODEL, "", "openai.resources.chat.completions.Completions.create", id="openai"),
@@ -367,7 +367,7 @@ class TestExactlyOnce:
         copied_contexts[0].run(openai_client.chat.completions.create, model="gpt-4.1-nano", messages=MESSAGES)
 
         rows = rows_once_settled(mock_revenium_client, expected_count=2)
-        assert sorted(row["provider"] for row in rows) == ["LITELLM", "OPENAI"]
+        assert sorted(row["model_source"] for row in rows) == ["LITELLM", "OPENAI"]
 
 
 class TestEmbedding:
@@ -1261,3 +1261,68 @@ class TestWhatCountsAsAStream:
     ])
     def test_only_a_litellm_stream_is_a_stream(self, response, is_stream):
         assert mw._is_stream(response) is is_stream
+
+
+runs_deployments_in_turn = pytest.mark.skipif(
+    not hasattr(litellm, "acompletion_from_deployments"),
+    reason="this LiteLLM has no acompletion_from_deployments",
+)
+DEPLOYMENT_GROUP = "support-models"
+SECOND_MODEL = "gpt-4o"
+
+
+def deployment(model, answer):
+    return {"model": model, "mock_response": answer}
+
+
+def deployment_down():
+    return litellm.InternalServerError(message="deployment down", llm_provider="openai", model=MODEL)
+
+
+def model_list(*deployments):
+    return [{"model_name": DEPLOYMENT_GROUP, "litellm_params": params} for params in deployments]
+
+
+def recorded_calls(payloads):
+    return [(payload["model"], payload["stop_reason"]) for payload in payloads]
+
+
+@runs_deployments_in_turn
+class TestAsyncCompletionOverAModelList:
+
+    def test_the_deployment_that_answers_is_recorded_once(self, payloads):
+        response = asyncio.run(litellm.acompletion(
+            model=DEPLOYMENT_GROUP, messages=MESSAGES,
+            model_list=model_list(deployment(MODEL, "from first"), deployment(SECOND_MODEL, "from second")),
+        ))
+
+        assert response.choices[0].message.content == "from first"
+        assert recorded_calls(payloads) == [(MODEL, "END")]
+
+    def test_a_fallback_to_the_next_deployment_is_recorded_once(self, payloads):
+        response = asyncio.run(litellm.acompletion(
+            model=DEPLOYMENT_GROUP, messages=MESSAGES,
+            model_list=model_list(deployment(MODEL, deployment_down()), deployment(SECOND_MODEL, "from second")),
+        ))
+
+        assert response.choices[0].message.content == "from second"
+        assert recorded_calls(payloads) == [(SECOND_MODEL, "END")]
+
+    def test_calling_the_deployment_runner_directly_is_recorded_once(self, payloads):
+        response = asyncio.run(litellm.acompletion_from_deployments(
+            deployments=[deployment(MODEL, "from first"), deployment(SECOND_MODEL, "from second")],
+            request={"messages": MESSAGES}, nested_kwargs={},
+        ))
+
+        assert response.choices[0].message.content == "from first"
+        assert recorded_calls(payloads) == [(MODEL, "END")]
+
+    def test_a_failed_attempt_through_the_runner_adds_an_error_record_and_no_second_success(self, payloads):
+        response = asyncio.run(litellm.acompletion_from_deployments(
+            deployments=[deployment(MODEL, deployment_down()), deployment(SECOND_MODEL, "from second")],
+            request={"messages": MESSAGES}, nested_kwargs={},
+        ))
+
+        assert response.choices[0].message.content == "from second"
+        assert recorded_calls(payloads) == [(MODEL, "ERROR"), (SECOND_MODEL, "END")]
+        assert payloads[0]["input_token_count"] == 0

@@ -384,15 +384,18 @@ class TestRuleRoster:
             "ruleId": "mN3xpQz",
             "dimension": "SUBSCRIBER",
             "threshold": 100.0,
-            "total": 2,
+            "total": 3,
             "blockedCount": 1,
             "warnedCount": 1,
             "underCount": 0,
+            "notCheckedCount": 1,
             "rows": [
                 {"key": "jane@acme.test", "label": "Jane Smith", "spend": 105.5,
-                 "limit": 100.0, "band": "BLOCKED"},
+                 "limit": 100.0, "band": "BLOCKED", "checked": True},
                 {"key": "bob@acme.test", "label": "Bob", "spend": 85.0,
-                 "limit": 100.0, "band": "WARNED"},
+                 "limit": 100.0, "band": "WARNED", "checked": True},
+                {"key": "ana@acme.test", "label": "Ana", "spend": 140.0,
+                 "limit": 100.0, "band": "UNDER", "checked": False},
             ],
         }
         stub_get(monkeypatch, [make_response(200, json_body=payload)])

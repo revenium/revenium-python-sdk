@@ -10,7 +10,7 @@ from openai._compat import model_copy
 from openai._models import FinalRequestOptions
 
 from revenium_middleware._core.perplexity_usage_metadata import (
-    is_perplexity_base_url,
+    base_url_names_perplexity,
     request_without_usage_metadata,
     without_usage_metadata,
 )
@@ -205,7 +205,7 @@ class TestOpenAIIntegrationRequestStrip:
     (None, False),
 ], ids=["perplexity", "httpx_url", "proxy", "openai", "none"])
 def test_a_base_url_is_perplexity_bound_when_it_names_perplexity(base_url, bound):
-    assert is_perplexity_base_url(base_url) is bound
+    assert base_url_names_perplexity(base_url) is bound
 
 
 PERPLEXITY_WRAPPERS = (
@@ -215,6 +215,28 @@ PERPLEXITY_WRAPPERS = (
     "async_parse_wrapper",
     "embeddings_strip_wrapper",
 )
+
+
+class TestPerplexityEmbeddingsStrip:
+    """The Perplexity integration's embeddings wrap removes Revenium metadata by the strip rule, a base URL naming
+    Perplexity anywhere, not by the rule deciding which integration meters a call. The two differ only while the
+    OpenAI integration's chat wrap is installed, and then its embeddings wrap is too, which the public path skips
+    this wrap for (``_unless_openai_integration_wraps``), so the case is built here directly."""
+
+    def test_an_embeddings_call_through_a_gateway_naming_perplexity_goes_out_without_revenium_metadata(
+            self, monkeypatch):
+        from revenium_middleware._core import perplexity_usage_metadata
+        from revenium_middleware._core.patch_keys import OPENAI_CHAT_CREATE_PATCH
+        from revenium_middleware.perplexity import middleware
+        monkeypatch.setattr(perplexity_usage_metadata, "is_patched", lambda key: key == OPENAI_CHAT_CREATE_PATCH)
+        instance = SimpleNamespace(_client=SimpleNamespace(base_url="https://llm-gateway.example.com/perplexity/v1"))
+        sent = []
+
+        middleware.embeddings_strip_wrapper(lambda *args, **kwargs: sent.append(kwargs), instance, (),
+                                            {"model": "sonar-embed", "input": "hi", "usage_metadata": METADATA})
+
+        assert perplexity_usage_metadata.client_the_perplexity_integration_meters(instance) is None
+        assert sent == [{"model": "sonar-embed", "input": "hi"}]
 
 
 def _instance_whose_address_cannot_be_read():

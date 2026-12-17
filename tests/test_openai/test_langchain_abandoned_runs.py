@@ -2,9 +2,10 @@
 no run behind in the Revenium callback, and answered calls are still recorded
 exactly as before (BACK-4379).
 
-langchain-core sends no end hook to a run whose ``agenerate`` is cancelled
-while it waits for the model, nor to the other runs of a sync ``generate``
-batch once one message list raises. Stand-in chat models report a provider no
+langchain-core before 1.9.2 sends no end hook to a run whose ``agenerate`` is
+cancelled while it waits for the model (1.9.2 ends it with ``on_llm_error``),
+and no release sends one to the other runs of a sync ``generate`` batch once
+one message list raises. Stand-in chat models report a provider no
 Revenium transport wrap meters, so every record comes from the callback.
 """
 import asyncio
@@ -146,6 +147,14 @@ def _batch(*prompts):
 
 def _active_runs(handler):
     return handler.get_stats()["active_runs"]
+
+
+def _abandon_one_run(model, prompt):
+    """A sync batch whose first message list raises leaves the run of
+    ``prompt`` with no end hook on every langchain-core release, which a
+    cancelled ``agenerate`` no longer does from 1.9.2."""
+    with pytest.raises(RuntimeError):
+        model.generate(_batch(FAILING_PROMPT, prompt))
 
 
 def test_two_thousand_cancelled_ainvoke_calls_leave_no_run_and_no_memory_behind():
@@ -313,15 +322,12 @@ def test_a_failing_nested_model_call_does_not_forget_the_outer_call(records):
 
 def test_the_abandoned_run_memory_is_bounded():
     handler = UnifiedReveniumCallbackHandler()
-    model = Hanging(callbacks=[handler])
+    model = StandIn(callbacks=[handler])
     kept = []
 
-    async def main():
-        for call in range(300):
-            await _cancelled(model.ainvoke(f"prompt {call}"))
-            kept.append(len(handler._abandoned_runs_with_no_end_on_its_way))
-
-    asyncio.run(main())
+    for call in range(300):
+        _abandon_one_run(model, f"prompt {call}")
+        kept.append(len(handler._abandoned_runs_with_no_end_on_its_way))
 
     assert max(kept) == 256
     assert kept[-1] == 256

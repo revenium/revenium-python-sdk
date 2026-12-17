@@ -437,7 +437,7 @@ class TestOracle:
 
     def test_approximate_usage_still_rejects_zero_tokens(self):
         row = {"id": "synthetic", "provider": "litellm", "operation": "completion"}
-        good = {**self.GOOD, "provider": "LITELLM", "input_token_count": 10, "output_token_count": 20}
+        good = {**self.GOOD, "provider": "OPENAI", "input_token_count": 10, "output_token_count": 20}
         check_oracle(row, [good])
         with pytest.raises(OracleMismatch):
             check_oracle(row, [{**good, "output_token_count": 0}])

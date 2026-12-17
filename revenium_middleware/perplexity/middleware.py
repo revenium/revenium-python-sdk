@@ -30,7 +30,16 @@ from revenium_middleware._core.metering import current_client
 from revenium_middleware._core.parse_failures import metering_failed_parse
 from revenium_middleware._core.patch_registry import is_patched
 from revenium_middleware._core.client_address import client_base_url
-from revenium_middleware._core.perplexity_usage_metadata import perplexity_bound_client
+from revenium_middleware._core.patch_keys import (
+    OPENAI_ASYNC_EMBEDDINGS_CREATE_PATCH, OPENAI_ASYNC_RESPONSES_CREATE_PATCH, OPENAI_ASYNC_RESPONSES_PARSE_PATCH,
+    OPENAI_CHAT_COMPLETIONS_MODULE, OPENAI_EMBEDDINGS_CREATE_PATCH, OPENAI_EMBEDDINGS_MODULE,
+    OPENAI_RESPONSES_CREATE_PATCH, OPENAI_RESPONSES_MODULE, OPENAI_RESPONSES_PARSE_PATCH,
+    PERPLEXITY_ASYNC_CHAT_CREATE_PATCH, PERPLEXITY_ASYNC_CHAT_PARSE_PATCH, PERPLEXITY_CHAT_CREATE_PATCH,
+    PERPLEXITY_CHAT_PARSE_PATCH, PERPLEXITY_WRAP_PREFIX, attribute_in, perplexity_wrap_of,
+)
+from revenium_middleware._core.perplexity_usage_metadata import (
+    client_naming_perplexity, client_the_perplexity_integration_meters,
+)
 from revenium_middleware._core.responses_status import responses_stop_reason
 from revenium_middleware._core.fields import (
     extract_org_and_product,
@@ -314,11 +323,6 @@ def send_metering_data(
     logger.debug(f"Metering thread started: {thread}")
 
 
-def _perplexity_client(instance) -> Optional[Any]:
-    """The OpenAI client behind ``instance`` when its base URL is Perplexity's, else None."""
-    return perplexity_bound_client(instance)
-
-
 class _CompatibleCall:
     """The request-side facts of one Perplexity call made through the OpenAI client."""
 
@@ -400,7 +404,7 @@ def create_wrapper(wrapped, instance, args, kwargs):
     # middleware. Without this guard, calls made by a plain OpenAI client would
     # be metered and tagged as PERPLEXITY. Defer non-Perplexity calls, metadata
     # and all, to the next wrapper (or original).
-    client_instance = _perplexity_client(instance)
+    client_instance = client_the_perplexity_integration_meters(instance)
     if client_instance is None or _parse_call_in_progress.get():
         return wrapped(*args, **kwargs)
 
@@ -417,7 +421,7 @@ def create_wrapper(wrapped, instance, args, kwargs):
 def async_create_wrapper(wrapped, instance, args, kwargs):
     # Same guard as create_wrapper: the OpenAI middleware wraps this
     # AsyncCompletions.create slot too and defers Perplexity-bound calls here.
-    client_instance = _perplexity_client(instance)
+    client_instance = client_the_perplexity_integration_meters(instance)
     if client_instance is None or _parse_call_in_progress.get():
         return wrapped(*args, **kwargs)
 
@@ -447,7 +451,7 @@ def _meter_parsed_response(response, call) -> None:
 def parse_wrapper(wrapped, instance, args, kwargs):
     """``parse()`` posts its request itself rather than calling ``create()``,
     so a Perplexity-bound structured-output call is checked and metered here."""
-    client_instance = _perplexity_client(instance)
+    client_instance = client_the_perplexity_integration_meters(instance)
     if client_instance is None or _parse_call_in_progress.get():
         return wrapped(*args, **kwargs)
 
@@ -467,7 +471,7 @@ def parse_wrapper(wrapped, instance, args, kwargs):
 
 
 def async_parse_wrapper(wrapped, instance, args, kwargs):
-    client_instance = _perplexity_client(instance)
+    client_instance = client_the_perplexity_integration_meters(instance)
     if client_instance is None or _parse_call_in_progress.get():
         return wrapped(*args, **kwargs)
 
@@ -495,21 +499,10 @@ def async_parse_wrapper(wrapped, instance, args, kwargs):
     return invoke()
 
 
-OPENAI_COMPLETIONS_MODULE = "openai.resources.chat.completions"
-OPENAI_RESPONSES_MODULE = "openai.resources.responses"
-OPENAI_RESPONSES_CREATE = f"{OPENAI_RESPONSES_MODULE}.Responses.create"
-OPENAI_ASYNC_RESPONSES_CREATE = f"{OPENAI_RESPONSES_MODULE}.AsyncResponses.create"
-OPENAI_RESPONSES_PARSE = f"{OPENAI_RESPONSES_MODULE}.Responses.parse"
-OPENAI_ASYNC_RESPONSES_PARSE = f"{OPENAI_RESPONSES_MODULE}.AsyncResponses.parse"
-OPENAI_EMBEDDINGS_MODULE = "openai.resources.embeddings"
-OPENAI_EMBEDDINGS_CREATE = f"{OPENAI_EMBEDDINGS_MODULE}.Embeddings.create"
-OPENAI_ASYNC_EMBEDDINGS_CREATE = f"{OPENAI_EMBEDDINGS_MODULE}.AsyncEmbeddings.create"
-
-
 def embeddings_strip_wrapper(wrapped, instance, args, kwargs):
     """An embeddings call to Perplexity is not metered here, but its Revenium metadata
     must still not reach Perplexity."""
-    if _perplexity_client(instance) is not None:
+    if client_naming_perplexity(instance) is not None:
         take_usage_metadata(kwargs)
     return wrapped(*args, **kwargs)
 
@@ -534,28 +527,30 @@ def _openai_defines(module: str, attribute_path: str) -> bool:
     return True
 
 
-wrap_registered(f"perplexity:{OPENAI_COMPLETIONS_MODULE}.Completions.create",
-                OPENAI_COMPLETIONS_MODULE, "Completions.create", create_wrapper)
-wrap_registered(f"perplexity:{OPENAI_COMPLETIONS_MODULE}.AsyncCompletions.create",
-                OPENAI_COMPLETIONS_MODULE, "AsyncCompletions.create", async_create_wrapper)
-for _attribute, _wrapper in (("Completions.parse", parse_wrapper), ("AsyncCompletions.parse", async_parse_wrapper)):
-    if _openai_defines(OPENAI_COMPLETIONS_MODULE, _attribute):
-        wrap_registered(f"perplexity:{OPENAI_COMPLETIONS_MODULE}.{_attribute}",
-                        OPENAI_COMPLETIONS_MODULE, _attribute, _wrapper)
-for _openai_wrap, _wrapper in ((OPENAI_RESPONSES_CREATE, create_wrapper),
-                               (OPENAI_ASYNC_RESPONSES_CREATE, async_create_wrapper),
-                               (OPENAI_RESPONSES_PARSE, parse_wrapper),
-                               (OPENAI_ASYNC_RESPONSES_PARSE, async_parse_wrapper)):
-    _attribute = _openai_wrap[len(OPENAI_RESPONSES_MODULE) + 1:]
+for _patch_key, _wrapper in ((PERPLEXITY_CHAT_CREATE_PATCH, create_wrapper),
+                             (PERPLEXITY_ASYNC_CHAT_CREATE_PATCH, async_create_wrapper)):
+    wrap_registered(_patch_key, OPENAI_CHAT_COMPLETIONS_MODULE, attribute_in(OPENAI_CHAT_COMPLETIONS_MODULE, _patch_key),
+                    _wrapper)
+for _patch_key, _wrapper in ((PERPLEXITY_CHAT_PARSE_PATCH, parse_wrapper),
+                             (PERPLEXITY_ASYNC_CHAT_PARSE_PATCH, async_parse_wrapper)):
+    _attribute = attribute_in(OPENAI_CHAT_COMPLETIONS_MODULE, _patch_key)
+    if _openai_defines(OPENAI_CHAT_COMPLETIONS_MODULE, _attribute):
+        wrap_registered(_patch_key, OPENAI_CHAT_COMPLETIONS_MODULE, _attribute, _wrapper)
+for _openai_wrap, _wrapper in ((OPENAI_RESPONSES_CREATE_PATCH, create_wrapper),
+                               (OPENAI_ASYNC_RESPONSES_CREATE_PATCH, async_create_wrapper),
+                               (OPENAI_RESPONSES_PARSE_PATCH, parse_wrapper),
+                               (OPENAI_ASYNC_RESPONSES_PARSE_PATCH, async_parse_wrapper)):
+    _attribute = attribute_in(OPENAI_RESPONSES_MODULE, _openai_wrap)
     if _openai_defines(OPENAI_RESPONSES_MODULE, _attribute):
-        wrap_registered(f"perplexity:{_openai_wrap}", OPENAI_RESPONSES_MODULE, _attribute,
+        wrap_registered(perplexity_wrap_of(_openai_wrap), OPENAI_RESPONSES_MODULE, _attribute,
                         _unless_openai_integration_wraps(_openai_wrap, _wrapper))
-for _openai_wrap in (OPENAI_EMBEDDINGS_CREATE, OPENAI_ASYNC_EMBEDDINGS_CREATE):
-    _attribute = _openai_wrap[len(OPENAI_EMBEDDINGS_MODULE) + 1:]
-    wrap_registered(f"perplexity:{_openai_wrap}", OPENAI_EMBEDDINGS_MODULE, _attribute,
+for _openai_wrap in (OPENAI_EMBEDDINGS_CREATE_PATCH, OPENAI_ASYNC_EMBEDDINGS_CREATE_PATCH):
+    wrap_registered(perplexity_wrap_of(_openai_wrap), OPENAI_EMBEDDINGS_MODULE,
+                    attribute_in(OPENAI_EMBEDDINGS_MODULE, _openai_wrap),
                     _unless_openai_integration_wraps(_openai_wrap, embeddings_strip_wrapper))
 
-from revenium_middleware._core.perplexity_usage_metadata import is_perplexity_base_url  # noqa: E402
+from revenium_middleware._core.perplexity_usage_metadata import base_url_names_perplexity  # noqa: E402
 from .patching import wrap_client_requests  # noqa: E402
 
-wrap_client_requests("perplexity:", "openai", lambda api_client: is_perplexity_base_url(client_base_url(api_client)))
+wrap_client_requests(PERPLEXITY_WRAP_PREFIX, "openai",
+                     lambda api_client: base_url_names_perplexity(client_base_url(api_client)))

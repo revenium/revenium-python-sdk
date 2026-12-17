@@ -61,6 +61,9 @@ DEFINED_SINCE_OPENAI_2 = (
     "responses_input_tokens_count", "async_responses_input_tokens_count",
 )
 RAW_OPENAI_CLIENT_CALLS = ("raw_post", "async_raw_post")
+GATEWAY_CHAT_CALLS = ("gateway_chat_create", "gateway_async_chat_create")
+GATEWAY_EMBEDDINGS_CALLS = ("gateway_embeddings", "gateway_async_embeddings")
+GATEWAY_CALLS = GATEWAY_CHAT_CALLS + GATEWAY_EMBEDDINGS_CALLS
 RAW_NATIVE_CALLS = ("native_raw_post", "async_native_raw_post")
 ABSENT = "absent"
 PERPLEXITY_INTEGRATION_LOADED = "perplexity_integration_loaded"
@@ -84,6 +87,7 @@ _PROBE = textwrap.dedent("""
     )
 
     OPENAI_BASE_URL = "https://api.openai.com/v1"
+    GATEWAY_BASE_URL = "https://llm-gw.example.com/perplexity/v1"
     PERPLEXITY_INTEGRATION_LOADED = "perplexity_integration_loaded"
     SETUP = json.loads(sys.argv[1])
     META = SETUP["metadata"]
@@ -132,9 +136,9 @@ _PROBE = textwrap.dedent("""
                              http_client=httpx.Client(transport=httpx.MockTransport(handler)))
 
 
-    def async_openai_client():
+    def async_openai_client(base_url=PERPLEXITY_BASE_URL):
         import openai
-        return openai.AsyncOpenAI(base_url=PERPLEXITY_BASE_URL, api_key="stub", max_retries=0,
+        return openai.AsyncOpenAI(base_url=base_url, api_key="stub", max_retries=0,
                                   http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
@@ -248,6 +252,12 @@ _PROBE = textwrap.dedent("""
         "native_raw_post": lambda m: raw_post(native_client(), m),
         "async_native_raw_post": lambda m: raw_post(async_native_client(), m),
         "plain_openai_raw_post": lambda m: raw_post(openai_client(OPENAI_BASE_URL), m),
+        "gateway_chat_create": lambda m: openai_client(GATEWAY_BASE_URL).chat.completions.create(**CHAT, **m),
+        "gateway_async_chat_create": lambda m: run(
+            async_openai_client(GATEWAY_BASE_URL).chat.completions.create(**CHAT, **m)),
+        "gateway_embeddings": lambda m: openai_client(GATEWAY_BASE_URL).embeddings.create(**EMBEDDINGS, **m),
+        "gateway_async_embeddings": lambda m: run(
+            async_openai_client(GATEWAY_BASE_URL).embeddings.create(**EMBEDDINGS, **m)),
     }
 
 
@@ -342,6 +352,8 @@ def _scenarios():
                   for call in RAW_OPENAI_CLIENT_CALLS + RAW_NATIVE_CALLS + ("plain_openai_raw_post",)]
     scenarios += [_scenario(f"raw_without_metadata:{call}", call, shared_kwargs={"extra_body": WITHOUT_METADATA})
                   for call in RAW_OPENAI_CLIENT_CALLS + RAW_NATIVE_CALLS]
+    scenarios += [_scenario(f"gateway:{call}", call) for call in GATEWAY_CALLS]
+    scenarios += [_scenario(f"gateway_cap:{call}", call, rules=[BREACHED_FOR_THE_SUBSCRIBER]) for call in GATEWAY_CALLS]
     return scenarios
 
 
@@ -584,3 +596,50 @@ def test_a_plain_openai_raw_post_keeps_extra_body_untouched(outcomes, config):
 
     assert outcome["errors"] == [None]
     assert [json.loads(body) for body in outcome["bodies"]] == [{"model": "sonar", "usage_metadata": METADATA}]
+
+
+@pytest.mark.parametrize("config", WITH_THE_OPENAI_INTEGRATION)
+def test_a_gateway_path_naming_perplexity_records_the_extra_body_subscriber_under_openai(outcomes, config):
+    """The OpenAI integration meters such a client as OpenAI's, and its transport strips the metadata the call
+    carries in ``extra_body``, so the integration reads it there before the strip."""
+    result = outcomes(config)
+
+    for call in GATEWAY_CALLS:
+        outcome = result[f"gateway:{call}"]
+        _assert_recorded_with_the_subscriber(outcome, call)
+        assert [record["provider"] for record in outcome["records"]] == ["OPENAI"], call
+        _assert_clean(outcome, call)
+
+
+@pytest.mark.parametrize("config", WITH_THE_OPENAI_INTEGRATION)
+def test_a_breached_subscriber_cap_refuses_a_gateway_call_with_metadata_in_extra_body(outcomes, config):
+    result = outcomes(config)
+
+    for call in GATEWAY_CALLS:
+        outcome = result[f"gateway_cap:{call}"]
+        assert outcome["errors"] == ["BudgetExceededError"], call
+        assert outcome["records"] == [], call
+        assert outcome["bodies"] == [], call
+
+
+def test_with_only_the_perplexity_integration_a_gateway_chat_call_records_the_extra_body_subscriber(outcomes):
+    result = outcomes(PERPLEXITY_ONLY)
+
+    for call in GATEWAY_CHAT_CALLS:
+        outcome = result[f"gateway:{call}"]
+        _assert_recorded_with_the_subscriber(outcome, call)
+        assert [record["provider"] for record in outcome["records"]] == ["PERPLEXITY"], call
+        _assert_clean(outcome, call)
+        refused = result[f"gateway_cap:{call}"]
+        assert (refused["errors"], refused["records"], refused["bodies"]) == (["BudgetExceededError"], [], []), call
+
+
+def test_with_only_the_perplexity_integration_gateway_embeddings_send_no_metadata_and_no_record(outcomes):
+    """Nothing meters an embeddings call there; its metadata is still kept off the request."""
+    result = outcomes(PERPLEXITY_ONLY)
+
+    for call in GATEWAY_EMBEDDINGS_CALLS:
+        outcome = result[f"gateway:{call}"]
+        assert outcome["errors"] == [None], call
+        assert outcome["records"] == [], call
+        _assert_clean(outcome, call)

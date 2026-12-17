@@ -30,7 +30,7 @@ from litellm.proxy import proxy_server  # noqa: E402
 
 from revenium_middleware.litellm.proxy import _metering_owner  # noqa: E402
 
-from .fake_openai_upstream import REFUSED_MODEL, start_upstream  # noqa: E402
+from .fake_openai_upstream import DROPPED_STREAM_MODEL, REFUSED_MODEL, start_upstream  # noqa: E402
 from .test_proxy_callback_metering import (  # noqa: E402
     ATTRIBUTION_HEADERS,
     ORGANIZATION,
@@ -58,6 +58,8 @@ from .test_proxy_client_wrapper_metering import (  # noqa: E402
 __all__ = ["metered_rows"]
 
 REFUSED_EMBEDDING_ALIAS = "back-6256-refused-embedding"
+REFUSED_OPENAI_ALIAS = "back-4338-refused-openai"
+DROPPED_OPENAI_STREAM_ALIAS = "back-4338-dropped-openai-stream"
 
 NOT_DEFAULT_ON = "not-default-on"
 DEFAULT_ON = "default-on"
@@ -104,7 +106,11 @@ GUARDRAILS_BY_GATEWAY = {
 
 def _gateway_config(upstream, gateway):
     config = _readme_config(upstream, {})
-    config["model_list"].append(_deployment(REFUSED_EMBEDDING_ALIAS, "hosted_vllm/" + REFUSED_MODEL, upstream))
+    config["model_list"] += [
+        _deployment(REFUSED_EMBEDDING_ALIAS, "hosted_vllm/" + REFUSED_MODEL, upstream),
+        _deployment(REFUSED_OPENAI_ALIAS, "openai/" + REFUSED_MODEL, upstream),
+        _deployment(DROPPED_OPENAI_STREAM_ALIAS, "openai/" + DROPPED_STREAM_MODEL, upstream),
+    ]
     config["guardrails"] = GUARDRAILS_BY_GATEWAY[gateway]
     if not config["guardrails"]:
         del config["guardrails"]
@@ -161,6 +167,10 @@ CALLS = {
     "responses-streamed-bridge": ("/v1/responses", {"model": RESPONSES_BRIDGE_ALIAS, "input": "hi", "stream": True}, 200),
     "chat-dropped-stream": (
         "/v1/chat/completions", {"model": DROPPED_STREAM_ALIAS, "messages": MESSAGES, "stream": True}, 200
+    ),
+    "chat-failed-openai": ("/v1/chat/completions", {"model": REFUSED_OPENAI_ALIAS, "messages": MESSAGES}, 400),
+    "chat-dropped-stream-openai": (
+        "/v1/chat/completions", {"model": DROPPED_OPENAI_STREAM_ALIAS, "messages": MESSAGES, "stream": True}, 200
     ),
 }
 
@@ -443,3 +453,37 @@ class TestASecondGuardrailBesideADefaultOnOne:
         rows = metered_rows(GUARDRAIL_SOURCE, expected_count=2)
 
         assert _outcomes(rows) == [_guardrail(NO_TOKENS, "ERROR")] * 2
+
+
+def _attributions(rows):
+    return [(row["middleware_source"], row["stop_reason"], row["provider"], row.get("model_host")) for row in rows]
+
+
+class TestEveryRowNamesTheProviderThatServedIt:
+    """BACK-4338: the guardrail's rows and the client wrapper's rows on a gateway name the provider LiteLLM
+    routed the call to, the client wrapper's error rows for a guardrail without ``pre_call`` included, and a
+    provider without a label keeps ``LITELLM`` with LiteLLM's name for it as the host."""
+
+    @pytest.mark.parametrize("call, source, stop_reason", [
+        pytest.param("chat-failed-openai", CLIENT_WRAPPER_SOURCE, "ERROR", id="client-wrapper-failure"),
+        pytest.param("chat-dropped-stream-openai", CLIENT_WRAPPER_SOURCE, "ERROR", id="client-wrapper-dropped-stream"),
+        pytest.param("text", GUARDRAIL_SOURCE, "END", id="guardrail-success"),
+    ])
+    def test_a_row_for_an_openai_deployment_is_openais(self, gateway, metered_rows, call, source, stop_reason):
+        proxy = _only_on(gateway, POST_CALL_ONLY)
+        _send(proxy, call, True)
+
+        assert _attributions(metered_rows(source)) == [(source, stop_reason, "OPENAI", "openai")]
+
+    @pytest.mark.parametrize("call, names_the_guardrail, provider, model_host", [
+        pytest.param("text", False, "OPENAI", "openai", id="text-completion"),
+        pytest.param("embedding", False, "LITELLM", "hosted_vllm", id="embedding-on-a-provider-without-a-label"),
+        pytest.param("responses-streamed-bridge", True, "LITELLM", "ovhcloud", id="bridged-responses-stream"),
+    ])
+    def test_a_row_the_client_wrapper_records_on_a_gateway(self, gateway, metered_rows, call, names_the_guardrail,
+                                                           provider, model_host):
+        proxy = _only_on(gateway, NOT_DEFAULT_ON)
+        _send(proxy, call, names_the_guardrail)
+
+        assert _attributions(metered_rows(CLIENT_WRAPPER_SOURCE)) == [
+            (CLIENT_WRAPPER_SOURCE, "END", provider, model_host)]

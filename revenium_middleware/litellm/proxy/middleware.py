@@ -42,6 +42,7 @@ from revenium_middleware._core.config import (
     organization_pin_setting_unrecognised,
 )
 from revenium_middleware._core import submit_ai_event
+from revenium_middleware._core.litellm_provider import LITELLM_PROVIDER, recorded_attribution
 from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.perplexity_cost import served_perplexity_cost_fields
@@ -75,7 +76,7 @@ from .._gemini_images import (
     without_image_tokens,
 )
 from ._health_check import is_litellm_health_check, note_health_check_skipped
-from ._metering_owner import LITELLM_PROVIDER, guardrail_owns_metering
+from ._metering_owner import guardrail_owns_metering
 
 logger = logging.getLogger("revenium_middleware.extension")
 
@@ -798,7 +799,7 @@ class MiddlewareHandler(CustomLogger):
             "cost_type": "AI",
             "model": model,
             "input_token_count": input_tokens,
-            "provider": LITELLM_PROVIDER,
+            **recorded_attribution(upstream_sources, model),
             "model_source": LITELLM_PROVIDER,
             "reasoning_token_count": 0,
             "request_time": format_utc_timestamp(start_time),
@@ -952,7 +953,7 @@ class MiddlewareHandler(CustomLogger):
             "cost_type": "AI",
             "model": model,
             "input_token_count": input_tokens,
-            "provider": LITELLM_PROVIDER,
+            **recorded_attribution(upstream_sources, model),
             "model_source": LITELLM_PROVIDER,
             "reasoning_token_count": 0,
             "request_time": format_utc_timestamp(start_time),

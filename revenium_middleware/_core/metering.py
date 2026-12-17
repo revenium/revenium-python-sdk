@@ -21,6 +21,12 @@ from revenium_middleware._metering._base_client import DefaultHttpxClient
 from revenium_middleware._core.config import Config, read_env_number, validate_api_key
 from revenium_middleware._core.log_sanitize import redact_error_text
 from revenium_middleware._core import metering_buffer, metering_pool
+from revenium_middleware._core.delivery_circuit import (
+    Destination,
+    as_destination,
+    destination_of,
+    follow_process_destination,
+)
 from revenium_middleware._core.metering_pool import MeteringTask
 from revenium_middleware._core.shutdown_signals import install_requested_signal_handlers, terminate_if_deferred
 
@@ -232,15 +238,31 @@ def process_client() -> Optional[ReveniumMetering]:
     return client
 
 
+def process_destination() -> Optional[Destination]:
+    """The key and address of the process-wide client, or of the one a forked child will rebuild; None without one."""
+    # Read the settings before the client: the fork rebuild assigns the client
+    # before it clears the settings, so one of the two is always seen.
+    settings = _client_settings_from_parent
+    current = client
+    if current is not None:
+        return destination_of(current)
+    return as_destination(*settings) if settings else None
+
+
+follow_process_destination(process_destination)
+
+
 def _rebuild_client_inherited_at_fork() -> None:
     global client, _client_settings_from_parent
     with _client_rebuild_lock:
         settings = _client_settings_from_parent
         if client is not None or settings is None:
             return
-        _client_settings_from_parent = None
-        new_client = _new_client(*settings)
-        client = new_client
+        try:
+            new_client = _new_client(*settings)
+            client = new_client
+        finally:
+            _client_settings_from_parent = None
         _sync_client_reexports(new_client)
 
 
@@ -516,7 +538,7 @@ def _drain_within(budget: float, deadline: float) -> None:
     shutdown_event.set()
     # Last, so events that exhausted retries, including those of the queue
     # drain above, get a final attempt.
-    undelivered = queued + _drain_buffer(deadline) + _overflow_lost_to_deadlines() - lost_before
+    undelivered = queued + _drain_buffer(deadline, exit_drain=True) + _overflow_lost_to_deadlines() - lost_before
     _warn_if_undelivered(undelivered, budget)
     logger.debug("Shutdown complete")
 
@@ -553,13 +575,13 @@ def _overflow_lost_to_deadlines() -> int:
     return 0 if buffer is None else buffer.overflow_lost_to_deadlines()
 
 
-def _drain_buffer(deadline: float) -> int:
+def _drain_buffer(deadline: float, exit_drain: bool = False) -> int:
     """Flush the buffer until ``deadline``; return how many events it still holds or is still building."""
     buffer = metering_buffer._buffer
     if buffer is None:
         return 0
     try:
-        remaining = buffer.flush(deadline_seconds=_seconds_left(deadline))["remaining"]
+        remaining = buffer.flush(deadline_seconds=_seconds_left(deadline), exit_drain=exit_drain)["remaining"]
     except Exception as e:
         logger.debug("Metering buffer drain during shutdown failed: %s", e)
         remaining = buffer.undelivered()
@@ -730,12 +752,14 @@ def run_async_in_thread(coroutine_or_func, *, gated_by_circuit: bool = True) -> 
     # Capture the current context so contextvars (e.g. idempotency_key) propagate
     # into the worker thread, which otherwise runs in its own context.
     ctx = contextvars.copy_context()
-    ctx.run(_enqueued_client.set, current_client())
+    pinned = current_client()
+    ctx.run(_enqueued_client.set, pinned)
     pool = metering_pool.get_pool(shutdown_event.is_set)
     task = pool.new_task(
         coro, ctx,
         blocks_synchronously=blocks_synchronously, gated_by_circuit=gated_by_circuit,
     )
+    task.destination = destination_of(pinned)
     try:
         pool.submit(task)
     except RuntimeError as e:

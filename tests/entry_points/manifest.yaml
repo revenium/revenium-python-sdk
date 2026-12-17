@@ -69,7 +69,7 @@ providers:
   litellm:
     extra: litellm
     stub: litellm mock_response
-    expected_provider: LITELLM
+    expected_provider: OPENAI
     model: gpt-4o-mini
     usage: approximate
     usage_reason: mock_response computes its own token counts from the prompt and the mocked text

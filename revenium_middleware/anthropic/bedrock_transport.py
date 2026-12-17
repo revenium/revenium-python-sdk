@@ -33,6 +33,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, Optional
 
+from revenium_middleware._core.anthropic_stop_reasons import BEDROCK_CLAUDE_STOP_REASONS
 from revenium_middleware._core.bedrock_arns import bedrock_transport_flag_set
 from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts
 from revenium_middleware._core.call_ownership import (
@@ -77,16 +78,6 @@ _PROVIDER_LABEL = "Bedrock"
 _internal_adapter_call = contextvars.ContextVar(
     "revenium_bedrock_internal_call", default=False
 )
-
-_STOP_REASON_MAP = {
-    "end_turn": "END",
-    "stop_sequence": "END_SEQUENCE",
-    "tool_use": "END_SEQUENCE",
-    "max_tokens": "TOKEN_LIMIT",
-    "content_filtered": "ERROR",
-    "guardrail_intervened": "ERROR",
-}
-
 
 def is_transport_enabled() -> bool:
     """Re-read the flag on every call: this is also the runtime kill switch."""
@@ -162,7 +153,7 @@ def held_records() -> HeldRecords:
     return _held_records
 
 
-def _request_id(response: Any) -> Optional[str]:
+def aws_request_id(response: Any) -> Optional[str]:
     try:
         request_id = response["ResponseMetadata"]["RequestId"]
     except (KeyError, TypeError):
@@ -173,7 +164,7 @@ def _request_id(response: Any) -> Optional[str]:
 def _transaction_id(response: Any) -> str:
     """Prefer the AWS request ID so retries and native-log collection map to
     one record; fall back to a UUID when the metadata is absent."""
-    return _request_id(response) or str(uuid.uuid4())
+    return aws_request_id(response) or str(uuid.uuid4())
 
 
 def _ambient_usage_metadata() -> Dict[str, Any]:
@@ -278,7 +269,7 @@ def _emit_completion(
         "completion_start_time": completion_start_time,
         "request_duration": duration_ms,
         "time_to_first_token": time_to_first_token,
-        "stop_reason": ERROR_STOP_REASON if broke_off else _STOP_REASON_MAP.get(stop_reason, "END"),
+        "stop_reason": ERROR_STOP_REASON if broke_off else BEDROCK_CLAUDE_STOP_REASONS.get(stop_reason, "END"),
         **(failure.record_fields() if failure else {}),
         "total_token_count": input_tokens + output_tokens,
         "transaction_id": transaction_id,
@@ -871,7 +862,7 @@ def _claim_for_langchain_callback(response: Any) -> None:
     from revenium_middleware import get_client
 
     if get_client() is not None:
-        claim_call_for_transport(BEDROCK, _request_id(response))
+        claim_call_for_transport(BEDROCK, aws_request_id(response))
 
 
 def activate_bedrock_transport() -> bool:

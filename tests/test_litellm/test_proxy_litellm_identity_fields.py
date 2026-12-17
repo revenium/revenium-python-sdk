@@ -11,9 +11,10 @@ used to drop:
    organization (for a key with no team) and the product, below every explicit
    ``x-revenium-*`` source.
 3. **Reasoning tokens and the upstream provider**: ``reasoning_token_count`` is
-   what LiteLLM's normalized usage reports instead of a hard-coded 0, and
-   ``modelHost`` names the LiteLLM provider that served the call, while
-   ``provider`` stays ``LITELLM`` for the caps and breakdowns that key on it.
+   what LiteLLM's normalized usage reports instead of a hard-coded 0,
+   ``provider`` names the vendor that served the call (``LITELLM`` only for a
+   vendor with no label), and ``modelHost`` names the LiteLLM provider that
+   hosted it.
 """
 
 import datetime
@@ -338,21 +339,22 @@ class TestModelHost:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "provider, host",
+        "provider, host, label",
         [
-            ("azure", "azure"),
-            ("bedrock", "bedrock"),
-            ("openai", "openai"),
+            ("azure", "azure", "Azure"),
+            ("bedrock", "bedrock", "Bedrock"),
+            ("openai", "openai", "OPENAI"),
             # The names coding-assistant records already use for these hosts.
-            ("vertex_ai", "vertex"),
-            ("vertex_ai_beta", "vertex"),
-            ("azure_ai", "foundry"),
+            ("vertex_ai", "vertex", "Google"),
+            ("vertex_ai_beta", "vertex", "Google"),
+            ("azure_ai", "foundry", "LITELLM"),
         ],
     )
-    async def test_the_upstream_provider_is_the_model_host(self, guardrail, provider, host):
+    async def test_the_upstream_provider_is_the_model_host(self, guardrail, provider, host, label):
+        """BACK-4338: ``provider`` names the vendor that served the call, while ``model_host`` names the host."""
         args = await success(guardrail, data=guardrail_data(custom_llm_provider=provider))
         assert args["model_host"] == host
-        assert args["provider"] == "LITELLM"
+        assert args["provider"] == label
         assert args["model_source"] == "LITELLM"
 
     @pytest.mark.asyncio
@@ -360,7 +362,7 @@ class TestModelHost:
         args = await success(guardrail, data=guardrail_data(custom_llm_provider="azure"))
         body = wire_body(args)
         assert body["modelHost"] == "azure"
-        assert body["provider"] == "LITELLM"
+        assert body["provider"] == "Azure"
 
     @pytest.mark.asyncio
     async def test_the_upstream_name_is_lower_cased(self, guardrail):

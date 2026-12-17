@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from entry_points.caps import breached_rule, record_cap_checks, scoped, seed_rules
+from provider_stop_reasons import ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM
 from revenium_middleware import revenium_meter
 from revenium_middleware._core.exceptions import BudgetExceededError
 from revenium_middleware.anthropic import bedrock_transport as bt
@@ -50,35 +51,35 @@ def streaming_body(payload: dict):
     return StreamingBody(io.BytesIO(raw), len(raw))
 
 
-def invoke_model_response(request_id="req-invoke-1"):
+def invoke_model_response(request_id="req-invoke-1", stop_reason="end_turn"):
     return {
         "ResponseMetadata": {"RequestId": request_id},
         "body": streaming_body({
             "id": "msg_native",
             "model": "claude-3-5-sonnet",
-            "stop_reason": "end_turn",
+            "stop_reason": stop_reason,
             "usage": {"input_tokens": 12, "output_tokens": 7},
         }),
     }
 
 
-def converse_response(request_id="req-converse-1"):
+def converse_response(request_id="req-converse-1", stop_reason="end_turn"):
     return {
         "ResponseMetadata": {"RequestId": request_id},
         "usage": {"inputTokens": 20, "outputTokens": 9, "totalTokens": 29},
-        "stopReason": "end_turn",
+        "stopReason": stop_reason,
         "output": {"message": {"role": "assistant", "content": []}},
     }
 
 
-def anthropic_chunks():
+def anthropic_chunks(stop_reason="end_turn"):
     events = [
         {"type": "message_start",
          "message": {"usage": {"input_tokens": 15, "cache_read_input_tokens": 4,
                                "cache_creation_input_tokens": 0}}},
         {"type": "content_block_delta", "delta": {"text": "hi"}},
         {"type": "message_delta", "usage": {"output_tokens": 6},
-         "delta": {"stop_reason": "end_turn"}},
+         "delta": {"stop_reason": stop_reason}},
         {"type": "message_stop",
          "amazon-bedrock-invocationMetrics": {"inputTokenCount": 15,
                                               "outputTokenCount": 6}},
@@ -86,20 +87,20 @@ def anthropic_chunks():
     return [{"chunk": {"bytes": json.dumps(e).encode("utf-8")}} for e in events]
 
 
-def invoke_stream_response(request_id="req-stream-1"):
+def invoke_stream_response(request_id="req-stream-1", stop_reason="end_turn"):
     return {
         "ResponseMetadata": {"RequestId": request_id},
-        "body": iter(anthropic_chunks()),
+        "body": iter(anthropic_chunks(stop_reason)),
     }
 
 
-def converse_stream_response(request_id="req-cstream-1"):
+def converse_stream_response(request_id="req-cstream-1", stop_reason="end_turn"):
     return {
         "ResponseMetadata": {"RequestId": request_id},
         "stream": iter([
             {"messageStart": {"role": "assistant"}},
             {"contentBlockDelta": {"delta": {"text": "hi"}}},
-            {"messageStop": {"stopReason": "end_turn"}},
+            {"messageStop": {"stopReason": stop_reason}},
             {"metadata": {"usage": {"inputTokens": 18, "outputTokens": 5,
                                     "totalTokens": 23}}},
         ]),
@@ -2412,6 +2413,19 @@ def throttled_mid_stream(operation):
 
     return ClientError({"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"},
                         "ResponseMetadata": {"HTTPStatusCode": 429}}, operation)
+
+
+class TestStopReasonsTheOtherSdksRecord:
+    """A raw boto3 Claude call that Claude refused, paused or cut at the
+    context window is recorded as the Node and Go SDKs record it (BACK-3602)."""
+
+    @pytest.mark.parametrize("operation, response", RAW_OPERATIONS)
+    @pytest.mark.parametrize("provider_reason, expected", ANTHROPIC_STOP_REASONS_AS_NODE_AND_GO_RECORD_THEM)
+    def test_each_operation_records_the_stop_reason(self, transport_on, operation, response, provider_reason,
+                                                    expected):
+        _, payloads = sent_payloads(operation, response(stop_reason=provider_reason), capture_params(operation))
+
+        assert only_payload(payloads)["stop_reason"] == expected
 
 
 class TestBrokenStreamErrorReason:

@@ -274,6 +274,8 @@ def test_a_litellm_azure_deployment_never_rules_out_a_model_filter(cap):
     (f("MODEL", "IS", "gemini-3.8-flash"), "models/gemini-flash-latest", "GOOGLE"),
     (f("MODEL", "IS", "gemini-3.8-flash"), "publishers/google/models/gemini-flash-latest", "GOOGLE"),
     (f("MODEL", "IS", "gemini-3.8-flash"), "gemini/gemini-flash-latest", "LITELLM"),
+    (f("MODEL", "IS", "gemini-3.8-flash"), "gemini/gemini-flash-latest", "Google"),
+    (f("MODEL", "IS", "gemini-3.8-flash"), "vertex_ai/gemini-flash-latest", "Google"),
     (f("MODEL", "IN", values=["gpt-4o", "gemini-3.8-flash"]), "gemini-flash-latest", "GOOGLE"),
     (f("MODEL", "IS", "gemini-2.5-flash-preview-09-2025"), "gemini-flash-latest", "GOOGLE"),
     (f("MODEL", "IS", "gemini-1.5-flash-002"), "gemini-flash-latest", "GOOGLE"),
@@ -369,6 +371,7 @@ XAI_PUBLISHED_ALIASES = [
 @pytest.mark.parametrize("served, alias, provider", [
     *[(served, alias, "XAI") for served, alias in XAI_PUBLISHED_ALIASES],
     ("grok-4.20-0309-reasoning", "xai/grok-4.20", "LITELLM"),
+    ("grok-4.20-0309-reasoning", "xai/grok-4.20", "XAI"),
 ])
 def test_an_xai_model_filter_holds_every_short_name_xai_publishes_for_it(cap, served, alias, provider):
     """xAI answers and meters a short name as the full model id it lists the
@@ -407,6 +410,8 @@ def test_an_xai_model_filter_still_holds_the_full_model_name(cap):
     ("gemini-3.8-flash", "gemini-flash-latest", "OLLAMA"),
     ("gemini-3.8-flash", "gemini-flash-latest", "OPENAI"),
     ("gemini-3.8-flash", "ollama/gemini-flash-latest", "LITELLM"),
+    ("gemini-3.8-flash", "ollama/gemini-flash-latest", "OLLAMA"),
+    ("grok-4.20-0309-reasoning", "openai/grok-4.20", "OPENAI"),
 ])
 def test_a_vendor_alias_is_held_only_on_a_call_to_that_vendor(cap, capped, model, provider):
     """A vendor's short name means that vendor's model only when the call goes
@@ -440,6 +445,24 @@ def test_a_vendor_alias_is_held_on_a_bare_litellm_model(cap, capped, model):
     cap(filtered_rule([f("MODEL", "IS", capped)]))
 
     assert blocked({}, model=model, provider="LITELLM")
+
+
+@pytest.mark.parametrize("provider, model, held", [
+    ("ANTHROPIC", "anthropic/claude-haiku-4-5", True),
+    ("ANTHROPIC", "vertex_ai/claude-haiku-4-5@20251001", True),
+    ("Foundry", "azure_ai/claude-sonnet-4-5", True),
+    ("Bedrock", "bedrock/anthropic.claude-3-haiku-20240307-v1:0", False),
+    ("LITELLM", "groq/llama-3.1-8b-instant", False),
+])
+def test_a_provider_cap_holds_a_litellm_call_by_the_vendor_label_it_is_recorded_under(cap, provider, model, held):
+    """A LiteLLM call carries the label the SDK's direct integration sends for
+    the host that served it, and LITELLM only for a vendor the SDK has no label
+    for, so a cap on Anthropic holds Claude through Anthropic's API, Vertex AI
+    and Foundry. Claude on Bedrock is held by a cap on Bedrock, as a direct
+    Bedrock call is (BACK-4338)."""
+    cap(filtered_rule([f("PROVIDER", "IS", "Anthropic")]))
+
+    assert blocked({}, model=model, provider=provider) is held
 
 
 # ---- AC3: several filters, IN and the other operators ----------------------

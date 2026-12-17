@@ -15,10 +15,12 @@ from .enforcement import (
     JOB_TYPE_NOT_KNOWN,
     check_enforcement,
     fetch_advisory_budgets,
+    fetch_blocked_people,
     fetch_enforcement_coverage,
     fetch_enforcement_rule,
     fetch_enforcement_rule_roster,
     is_circuit_breaker_enabled,
+    search_blocked_people,
     stop_polling,
 )
 from .context import (
@@ -76,10 +78,12 @@ __all__ = [
     "JOB_TYPE_NOT_KNOWN",
     "check_enforcement",
     "fetch_advisory_budgets",
+    "fetch_blocked_people",
     "fetch_enforcement_coverage",
     "fetch_enforcement_rule",
     "fetch_enforcement_rule_roster",
     "is_circuit_breaker_enabled",
+    "search_blocked_people",
     "stop_polling",
     # Decorators
     "revenium_meter",

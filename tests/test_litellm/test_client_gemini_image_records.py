@@ -143,7 +143,7 @@ def test_a_gemini_answer_without_an_image_through_litellm_is_recorded_as_before(
 
     chat = only_chat(submissions)
     assert chat["output_token_count"] == upstream_answers.TEXT_ONLY_CANDIDATES_TOKENS
-    assert chat["provider"] == "LITELLM"
+    assert (chat["provider"], chat["model_host"]) == ("Google", "gemini")
 
 
 def test_the_image_record_takes_a_derived_key_and_the_next_calls_key_is_unchanged(submissions, upstream):
@@ -264,3 +264,12 @@ def test_a_redirected_image_record_logs_no_second_warning(submissions, upstream,
 
     chat_and_image(submissions)
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+def test_the_chat_record_of_a_gemini_image_call_is_filed_under_google_beside_its_image_record(submissions, upstream):
+    """BACK-4338: both records of one image call sit under the provider that served it."""
+    sync_call(**call_kwargs(upstream))
+
+    chat, image = chat_and_image(submissions)
+    assert (chat["provider"], chat["model_host"], chat["model_source"]) == ("Google", "gemini", "LITELLM")
+    assert image["provider"] == "Google"

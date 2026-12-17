@@ -211,7 +211,8 @@ from .job_context import JobContext  # noqa: E402
 from .job_history import (  # noqa: E402
     JobOutcomeAmendment, get_conversion_funnel, get_job, get_job_roi,
     get_job_transactions, get_job_transactions_page, get_job_types,
-    get_outcome_history, iter_job_transactions, list_jobs,
+    get_outcome_history, iter_job_transactions, list_job_outcome_metrics,
+    list_jobs,
 )
 from .job_type_economics import (  # noqa: E402
     Baseline, BaselineProvenance, BaselineThroughputPeriod,
@@ -282,6 +283,7 @@ __all__ = [
     "OutcomeAlreadyReportedError",
     # Outcome amendment / history exports (BACK-777 Phase 3)
     "get_outcome_history",
+    "list_job_outcome_metrics",
     "JobOutcomeAmendment",
     # Job reads (BACK-4033)
     "list_jobs",

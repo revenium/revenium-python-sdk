@@ -7,13 +7,18 @@ the charge on the last one, as Perplexity's real stream does.
 
 Not a test module (no test_ prefix) so pytest imports it rather than collecting it.
 """
+import contextlib
 import json
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+import httpx
 
 UPSTREAM_MODEL = "sonar"
+PERPLEXITY_DOMAIN = "perplexity.ai"
 COST = {"input_tokens_cost": 0.00124, "output_tokens_cost": 2e-05, "request_cost": 0.0025,
         "search_queries_cost": 0.005, "total_cost": 0.00876}
 ZERO_COST_SKELETON = {"input_tokens_cost": 0.0, "output_tokens_cost": 0.0, "total_cost": 0.0}
@@ -88,3 +93,24 @@ def start_upstream():
 
 def api_base(server, path=""):
     return "http://127.0.0.1:{}{}".format(server.server_address[1], path)
+
+
+@contextlib.contextmanager
+def answering_perplexitys_host(server):
+    """Send every HTTP request for a ``perplexity.ai`` host to ``server`` instead, after LiteLLM has
+    resolved and logged that address, so a deployment with no address of its own runs offline."""
+    sync_send, async_send = httpx.Client.send, httpx.AsyncClient.send
+
+    def redirected(request):
+        if request.url.host == PERPLEXITY_DOMAIN or request.url.host.endswith("." + PERPLEXITY_DOMAIN):
+            request.url = request.url.copy_with(scheme="http", host="127.0.0.1", port=server.server_address[1])
+        return request
+
+    def send(client, request, *args, **kwargs):
+        return sync_send(client, redirected(request), *args, **kwargs)
+
+    async def send_async(client, request, *args, **kwargs):
+        return await async_send(client, redirected(request), *args, **kwargs)
+
+    with mock.patch.object(httpx.Client, "send", send), mock.patch.object(httpx.AsyncClient, "send", send_async):
+        yield

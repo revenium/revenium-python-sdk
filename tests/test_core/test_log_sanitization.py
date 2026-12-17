@@ -1180,7 +1180,9 @@ def _unsafe_log_arguments(package_root):
 ATTRIBUTION = "attribution value the customer set (task type, agent, trace type, rule name)"
 AZURE_CONFIG = "Azure endpoint, deployment and API version; to_dict() leaves the key out"
 CALLABLE = "repr of a function or signal handler"
+DESTINATION = "metering address scheme, host and port, and a key fingerprint, never the key or the path"
 EXCEPTION_TEXT = "SDK exception text"
+FAILURE_KIND = "exception class name and HTTP status, never the exception's text"
 HEADERS = "metering API response status phrase and headers"
 ID_LIST = "field or attribute names, not their values"
 LOCATION = "URL, file path, module path or patch target"
@@ -1202,6 +1204,7 @@ SAFE_LOG_LINES = {
     ('_core/config.py', 'logger.warning("%s=%d is below the minimum; using %d", name, length, MIN_PROMPT_LENGTH)'): SETTING,
     ('_core/config.py', 'logger.warning("%s=%r is not a recognised value; using %s", name, raw, fallback)'): SETTING,
     ('_core/delivery_circuit.py', 'self._failures_to_open, self._probe_interval,'): NUMBER,
+    ('_core/delivery_circuit.py', 'describe_destination(self._destination),'): DESTINATION,
     ('_core/enforcement.py', 'resource, _FETCH_MAX_ATTEMPTS,'): OPERATION,
     ('_core/enforcement.py', 'rule_name, clause,'): ATTRIBUTION,
     ('_core/enforcement.py', '"against the rules snapshot that loaded", description, path,'): LOCATION,
@@ -1235,10 +1238,12 @@ SAFE_LOG_LINES = {
     ('_core/metering.py', 'undelivered, budget, Config.ENV_REVENIUM_SHUTDOWN_TIMEOUT_SECONDS,'): NUMBER,
     ('_core/metering_buffer.py', 'logger.debug("Buffered undelivered %s metering event (buffer depth: %d)", kind, depth)'): NUMBER,
     ('_core/metering_buffer.py', 'deadline_seconds)'): NUMBER,
-    ('_core/metering_buffer.py', 'sent, expired, discarded, remaining,'): NUMBER,
+    ('_core/metering_buffer.py', 'tally.sent, tally.expired, tally.discarded, remaining,'): NUMBER,
     ('_core/metering_buffer.py', 'evicted, total,'): NUMBER,
     ('_core/metering_buffer.py', 'len(blocking), deadline_seconds)'): NUMBER,
-    ('_core/metering_buffer.py', 'event.kind, error)'): OPERATION,
+    ('_core/metering_buffer.py', 'event.kind,'): OPERATION,
+    ('_core/metering_buffer.py', 'describe_destination(lane.destination),'): DESTINATION,
+    ('_core/metering_buffer.py', '_failure_without_address(error),'): FAILURE_KIND,
     ('_core/metering_buffer.py', 'self._max_size,'): NUMBER,
     ('_core/metering_buffer.py', 'asked,'): LOCATION,
     ('_core/metering_buffer.py', '_redirect_target(response),'): LOCATION,

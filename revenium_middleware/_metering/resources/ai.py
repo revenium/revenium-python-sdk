@@ -289,8 +289,9 @@ class AIResource(SyncAPIResource):
 
           middleware_source: The source middleware or SDK that generated this AI completion request
 
-          model_host: The infrastructure that billed this coding assistant invocation (e.g.
-              'bedrock', 'foundry', 'vertex', 'anthropic'), as reported by the client.
+          model_host: The host that invoiced this call, as the platform's discount resolver spells
+              it (e.g. 'bedrock', 'foundry', 'vertex', 'anthropic', or from LiteLLM 'azure',
+              'openai', 'gemini', 'perplexity'), as reported by the client.
 
           model_source: The source of the AI model used for the completion
 
@@ -1628,8 +1629,9 @@ class AsyncAIResource(AsyncAPIResource):
 
           middleware_source: The source middleware or SDK that generated this AI completion request
 
-          model_host: The infrastructure that billed this coding assistant invocation (e.g.
-              'bedrock', 'foundry', 'vertex', 'anthropic'), as reported by the client.
+          model_host: The host that invoiced this call, as the platform's discount resolver spells
+              it (e.g. 'bedrock', 'foundry', 'vertex', 'anthropic', or from LiteLLM 'azure',
+              'openai', 'gemini', 'perplexity'), as reported by the client.
 
           model_source: The source of the AI model used for the completion
 

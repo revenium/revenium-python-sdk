@@ -17,10 +17,11 @@ records, whichever shape LiteLLM hands it:
 * ``callback``: the deprecated ``MiddlewareHandler`` callback, which is handed
   that same converted usage.
 
-Streamed calls are the exception: LiteLLM drops ``usage.iterations`` when it
-assembles a stream for logging, so the gateway has nothing to split and keeps
-sending one folded record. The streamed tests below pin that, against LiteLLM's
-real streaming path and a local Anthropic-shaped upstream.
+Streamed calls are the exception: the gateway keeps sending one folded record.
+Up to 1.113 LiteLLM drops ``usage.iterations`` when it assembles a stream for
+logging; from 1.114 it keeps them, as a tuple, which the netting does not read.
+The streamed tests below pin that, against LiteLLM's real streaming path and a
+local Anthropic-shaped upstream.
 
 The numbers are the client suite's (``test_client_advisor_passes.py``), so a
 gateway record can be read against the client's for the same call.
@@ -448,13 +449,13 @@ STREAMED_SHAPES = {
 async def test_a_streamed_advisor_call_still_sends_one_folded_record(
     shape, metering, metering_owner_reset, anthropic_upstream
 ):
-    """A vendor-shape sentinel: LiteLLM's assembled stream usage carries no ``iterations``.
+    """A vendor-shape sentinel: a streamed advisor call through the gateway is one folded record.
 
-    Follow-up BACK-6213: until LiteLLM keeps ``usage.iterations`` on the usage it
-    assembles from a stream, a streamed advisor call through the gateway is one
-    record with every pass folded in at the main model's price. When a LiteLLM
-    release keeps them, this test fails, and the same netting the unstreamed
-    shapes use then applies to streams too.
+    Follow-up BACK-6213: the record carries every pass at the main model's
+    price. LiteLLM 1.113 and earlier drop ``usage.iterations`` from the usage
+    they assemble from a stream; 1.114 keeps the passes there as a tuple. Any
+    other shape fails here, and so does netting streams the way the unstreamed
+    shapes are netted, which is the change BACK-6213 decides on.
     """
     run_stream, make_hook = STREAMED_SHAPES[shape]
     spy = ThisTestsCallsOnly(make_hook(), called(anthropic_upstream))
@@ -466,7 +467,7 @@ async def test_a_streamed_advisor_call_still_sends_one_folded_record(
         litellm.logging_callback_manager.remove_callback_from_all_lists(spy)
 
     (usage,) = spy.usages
-    assert getattr(usage, "iterations", None) is None
+    assert getattr(usage, "iterations", None) in (None, tuple(REPLAY_ITERATIONS))
     assert (usage.prompt_tokens, usage.completion_tokens) == (1021 + 2603 + 1150, 26 + 202 + 4)
     assert (row["input_token_count"], row["output_token_count"]) == (4774, 232)
     assert "operation_subtype" not in row

@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from revenium_middleware._core.litellm_provider import perplexity_serves
 from revenium_middleware._core.perplexity_cost import (
     litellm_reported_cost_fields,
-    perplexity_serves,
     served_perplexity_cost_fields,
 )
 
@@ -29,6 +29,7 @@ PERPLEXITY_ADDRESS = "https://api.perplexity.ai"
     pytest.param("openai_like", "https://API.PERPLEXITY.AI/v1", True, id="openai-like-at-perplexity"),
     pytest.param("custom_openai", PERPLEXITY_ADDRESS, True, id="custom-openai-at-perplexity"),
     pytest.param("openai", "https://api.openai.com/v1", False, id="openai-elsewhere"),
+    pytest.param("openai", "https://llm-gw.example.com/perplexity/v1", False, id="openai-gateway-path-naming-it"),
     pytest.param("openai", None, False, id="openai-no-address"),
     pytest.param("hosted_vllm", PERPLEXITY_ADDRESS, False, id="other-provider-at-perplexity"),
     pytest.param(None, PERPLEXITY_ADDRESS, False, id="no-provider"),

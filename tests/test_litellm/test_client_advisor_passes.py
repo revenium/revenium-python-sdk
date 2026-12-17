@@ -153,7 +153,7 @@ def test_advisor_pass_is_recorded_under_the_advisor_model(style, submissions, an
     assert advisor["operation_subtype"] == "advisor_message"
     assert advisor["transaction_id"] == main["transaction_id"] + "-iteration-1"
     assert advisor["parent_transaction_id"] == main["transaction_id"]
-    assert advisor["provider"] == "LITELLM"
+    assert (advisor["provider"], advisor["model_host"]) == ("ANTHROPIC", "anthropic")
     assert advisor["is_streamed"] == style.endswith("-stream")
 
 

@@ -63,6 +63,21 @@ def stub_get(monkeypatch, outcomes):
     return stub
 
 
+def stub_post(monkeypatch, outcomes):
+    """``stub_get`` for the reads that POST their question, such as the blocked-people search."""
+    stub = SequencedGet(outcomes)
+    monkeypatch.setattr(enforcement.httpx, "post", stub)
+    return stub
+
+
+def stub_get_and_post(monkeypatch, outcomes):
+    """One scripted sequence answering GET and POST alike, in the order the reads send them."""
+    stub = SequencedGet(outcomes)
+    monkeypatch.setattr(enforcement.httpx, "get", stub)
+    monkeypatch.setattr(enforcement.httpx, "post", stub)
+    return stub
+
+
 def stale_cache_timestamp():
     """A ``_cache_timestamp`` that ``_get_rules`` is guaranteed to treat as stale.
 

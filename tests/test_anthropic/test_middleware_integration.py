@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 from freezegun import freeze_time
+from revenium_middleware.anthropic.bedrock_adapter import BedrockInvokeResult
 from revenium_middleware.anthropic.middleware import create_wrapper, stream_wrapper, _handle_bedrock_request, _handle_bedrock_stream_request
 from revenium_middleware.anthropic.provider import Provider
 
@@ -222,7 +223,9 @@ class TestBedrockRequestHandler:
         """Test _handle_bedrock_request function."""
         # Setup mocks
         mock_create_payload.return_value = {"messages": [{"role": "user", "content": "Hello"}]}
-        mock_bedrock_invoke.return_value = ("Hello from Bedrock!", 10, 5, 0, 0, None)
+        mock_bedrock_invoke.return_value = BedrockInvokeResult(
+            text="Hello from Bedrock!", input_tokens=10, output_tokens=5, cache_creation_tokens=0,
+            cache_read_tokens=0, cache_creation=None, request_id="aws-req-1")
         mock_response = {
             "id": "bedrock-123",
             "model": "claude-3-sonnet-20240229",
@@ -256,6 +259,7 @@ class TestBedrockRequestHandler:
             input_tokens=10,
             output_tokens=5,
             model="claude-3-sonnet-20240229",
+            request_id="aws-req-1",
             cache_creation_tokens=0,
             cache_read_tokens=0,
             cache_creation=None,
@@ -282,8 +286,10 @@ class TestBedrockRequestHandler:
         import asyncio
         import datetime
 
-        # Return the tuple with non-zero cache values and no per-TTL split
-        mock_bedrock_invoke.return_value = ("Hello!", 10, 5, 100, 50, None)
+        # Return non-zero cache values and no per-TTL split
+        mock_bedrock_invoke.return_value = BedrockInvokeResult(
+            text="Hello!", input_tokens=10, output_tokens=5, cache_creation_tokens=100,
+            cache_read_tokens=50, cache_creation=None, request_id=None)
         mock_create_payload.return_value = {"messages": [{"role": "user", "content": "Hello"}]}
 
         mock_response = MagicMock()
