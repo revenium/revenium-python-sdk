@@ -421,3 +421,119 @@ def test_a_chat_openai_responses_call_to_perplexity_inside_a_metered_function_is
     assert records[0]["transaction_id"] == "resp_0001"
     assert _costs(records[0]) == REPORTED_COST
 
+
+SEARCH_PERPLEXITY_RAN = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "search_web",
+                         "arguments": "{}", "status": "completed"}
+CALLERS_FUNCTION = dict(SEARCH_PERPLEXITY_RAN, id="fc_2", call_id="call_2", name="get_weather")
+ANSWERS_WITH_A_FUNCTION_CALL = [
+    pytest.param([SEARCH_PERPLEXITY_RAN], "END", id="search"),
+    pytest.param([SEARCH_PERPLEXITY_RAN, CALLERS_FUNCTION], "END_SEQUENCE", id="search-and-function"),
+    pytest.param([CALLERS_FUNCTION], "END_SEQUENCE", id="function"),
+]
+
+
+def _chat_perplexity_on_the_responses_api(call):
+    def run():
+        model = perplexity_cost.chat_perplexity([UnifiedReveniumCallbackHandler()])
+        model.use_responses_api = True
+        call(model)
+    return run
+
+
+CHAT_PERPLEXITY_RESPONSES_CALLS = [
+    pytest.param(_chat_perplexity_on_the_responses_api(lambda model: model.invoke("hi")), id="chat-perplexity-invoke"),
+    pytest.param(_chat_perplexity_on_the_responses_api(lambda model: asyncio.run(model.ainvoke("hi"))),
+                 id="chat-perplexity-ainvoke"),
+    pytest.param(_chat_perplexity_on_the_responses_api(lambda model: list(model.stream("hi"))),
+                 id="chat-perplexity-stream"),
+    pytest.param(_chat_perplexity_on_the_responses_api(lambda model: asyncio.run(_drain(model.astream("hi")))),
+                 id="chat-perplexity-astream"),
+]
+
+
+def _answer_with(monkeypatch, items):
+    message = perplexity_cost._RESPONSES_BODY["output"][0]
+    monkeypatch.setitem(perplexity_cost._RESPONSES_BODY, "output", [*items, message])
+    call_ownership.reset_claimed_response_ids()
+
+
+def _stop_reasons(recording_client):
+    calls.wait_for_metering()
+    return [entry.kwargs["stop_reason"] for entry in recording_client.ai.create_completion.call_args_list]
+
+
+@pytest.mark.parametrize("items, stop_reason", ANSWERS_WITH_A_FUNCTION_CALL)
+@pytest.mark.parametrize("call", RESPONSES_API_CALLS_TO_PERPLEXITY + CHAT_PERPLEXITY_RESPONSES_CALLS + [
+    pytest.param(_responses_create(GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH), id="gateway-create"),
+    pytest.param(_async_responses_create(GATEWAY_NAMING_PERPLEXITY_IN_ITS_PATH, stream=True),
+                 id="gateway-async-create-stream"),
+])
+def test_only_a_function_the_caller_runs_ends_a_perplexity_answer_with_a_tool_call(
+        call, items, stop_reason, monkeypatch, mock_revenium_client):
+    _answer_with(monkeypatch, items)
+    call()
+    assert _stop_reasons(mock_revenium_client) == [stop_reason]
+
+
+@pytest.mark.parametrize("call", [
+    pytest.param(_responses_create(OPENAI_BASE_URL), id="create"),
+    pytest.param(_responses_create(OPENAI_BASE_URL, stream=True), id="create-stream"),
+])
+def test_a_function_named_like_perplexitys_search_is_the_callers_own_on_openai(
+        call, monkeypatch, mock_revenium_client):
+    _answer_with(monkeypatch, [SEARCH_PERPLEXITY_RAN])
+    call()
+    assert _stop_reasons(mock_revenium_client) == ["END_SEQUENCE"]
+
+
+@pytest.mark.usefixtures("without_openai_responses_middleware")
+@pytest.mark.parametrize("base_url, stop_reason", [
+    pytest.param(perplexity_cost.PERPLEXITY_BASE_URL, "END", id="perplexity"),
+    pytest.param(OPENAI_BASE_URL, "END_SEQUENCE", id="openai"),
+])
+@pytest.mark.parametrize("call", [
+    pytest.param(lambda model: model.invoke("hi"), id="invoke"),
+    pytest.param(lambda model: list(model.stream("hi")), id="stream"),
+])
+def test_the_callback_record_tells_perplexitys_search_by_the_base_url_chat_openai_calls(
+        call, base_url, stop_reason, monkeypatch, mock_revenium_client):
+    _answer_with(monkeypatch, [SEARCH_PERPLEXITY_RAN])
+    call(perplexity_cost._chat_openai_given_the_base_url(
+        base_url, model=perplexity_cost.PERPLEXITY_MODEL, api_key="stub", max_retries=0,
+        callbacks=[UnifiedReveniumCallbackHandler()], use_responses_api=True))
+    calls.wait_for_metering()
+    records = mock_revenium_client.ai.create_completion.call_args_list
+    assert [record.kwargs["transaction_id"].startswith("langchain-") for record in records] == [True]
+    assert _stop_reasons(mock_revenium_client) == [stop_reason]
+
+
+@pytest.mark.parametrize("items, stop_reason", ANSWERS_WITH_A_FUNCTION_CALL)
+@pytest.mark.parametrize("base_url_source", ["env", "root_client"])
+def test_the_callback_record_tells_perplexitys_search_by_what_the_openai_client_calls(
+        base_url_source, items, stop_reason, monkeypatch, mock_revenium_client):
+    """Inside a LiteLLM call the OpenAI wrap leaves the record to the callback. LangChain never sees
+    the base URL here, so only the wrap can tell the callback that Perplexity serves the call."""
+    import litellm
+    import revenium_middleware.litellm  # noqa: F401  installs the LiteLLM client patches
+
+    class LangChainProvider(litellm.CustomLLM):
+        def completion(self, *args, **kwargs):
+            perplexity_cost.chat_openai_at_perplexity(
+                [UnifiedReveniumCallbackHandler()], base_url_source, use_responses_api=True).invoke("hi")
+            return kwargs["model_response"]
+
+    _answer_with(monkeypatch, items)
+    # The env source sets OPENAI_BASE_URL itself; this restores it afterwards.
+    monkeypatch.setenv("OPENAI_BASE_URL", perplexity_cost.PERPLEXITY_BASE_URL)
+    monkeypatch.setattr(litellm, "custom_provider_map",
+                        [{"provider": "langchain-stub", "custom_handler": LangChainProvider()}])
+    # LiteLLM adds the custom provider to these lists in place.
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+
+    litellm.completion(model="langchain-stub/any", messages=calls.USER_MESSAGES)
+
+    calls.wait_for_metering()
+    records = [entry.kwargs for entry in mock_revenium_client.ai.create_completion.call_args_list]
+    assert [record["stop_reason"] for record in records
+            if record["transaction_id"].startswith("langchain-")] == [stop_reason]

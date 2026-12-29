@@ -17,6 +17,7 @@ import time
 import uuid
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 
 import httpx
 import pytest
@@ -1404,6 +1405,98 @@ def test_report_tool_call_sends_a_large_plain_usage_metadata_exactly_as_given(js
 
     assert wait_for_bodies(json_writing_endpoint), "no tool event was posted"
     assert json_writing_endpoint.bodies[0]["usageMetadata"] == usage
+
+
+@pytest.mark.parametrize("cost, written", [
+    pytest.param(37.5, "37.5", id="fraction"),
+    pytest.param(5, "5", id="whole"),
+    pytest.param(0, "0", id="zero"),
+    pytest.param(0.0, "0.0", id="zero-float"),
+    pytest.param(-0.0, "-0.0", id="minus-zero"),
+    pytest.param(Decimal("37.50"), "37.5", id="decimal"),
+    pytest.param(Decimal("1e-400"), "0.0", id="positive-decimal-that-rounds-to-zero"),
+])
+def test_report_tool_call_sends_the_cost_it_was_given(json_writing_endpoint, cost, written):
+    report_tool_call("contract-review", cost_usd=cost)
+
+    assert wait_for_bodies(json_writing_endpoint), "no tool event was posted"
+    assert as_json(json_writing_endpoint.bodies[0].get("costUsd")) == written
+
+
+def test_report_tool_call_without_a_cost_sends_the_fields_it_always_sent(json_writing_endpoint):
+    clear_context()
+
+    report_tool_call("contract-review", operation="review", duration_ms=1234)
+
+    assert wait_for_bodies(json_writing_endpoint), "no tool event was posted"
+    assert set(json_writing_endpoint.bodies[0]) == {
+        "transactionId", "toolId", "operation", "durationMs", "success", "timestamp"}
+
+
+class DecimalThatCannotBeConverted(Decimal):
+    def __float__(self):
+        raise RuntimeError("no plain number")
+
+
+@pytest.mark.parametrize("cost", [
+    pytest.param(-37.5, id="negative"),
+    pytest.param(Decimal("-1"), id="negative-decimal"),
+    pytest.param(Decimal("-1e-400"), id="negative-decimal-that-rounds-to-zero"),
+    pytest.param(Fraction(-1, 10**400), id="negative-fraction-that-rounds-to-zero"),
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(Decimal("sNaN"), id="signaling-nan"),
+    pytest.param(float("inf"), id="infinity"),
+    pytest.param(10**400, id="too-large"),
+    pytest.param("abc", id="text"),
+    pytest.param("12.5", id="number-as-text"),
+    pytest.param(True, id="true"),
+    pytest.param(False, id="false"),
+    pytest.param(DecimalThatCannotBeConverted("1"), id="conversion-raises"),
+])
+def test_report_tool_call_drops_an_unusable_cost_and_still_records_each_call(json_writing_endpoint, caplog, cost):
+    with tool_logs(caplog):
+        report_tool_call("contract-review", cost_usd=cost)
+        report_tool_call("contract-review", cost_usd=cost)
+        assert wait_for_bodies(json_writing_endpoint, count=2), "a tool event was not posted"
+
+    assert all("costUsd" not in body for body in json_writing_endpoint.bodies), json_writing_endpoint.bodies
+    messages = [record.getMessage() for record in caplog.records]
+    warnings_about_cost = [message for message in messages if "contract-review.costUsd" in message]
+    assert len(warnings_about_cost) == 2, messages
+    assert all(str(cost) not in message for message in warnings_about_cost), warnings_about_cost
+
+
+def test_report_tool_call_sends_a_decimal_cost_beside_usage_metadata_too_large_to_check(json_writing_endpoint):
+    report_tool_call("contract-review", usage_metadata={"rows": list(range(10_001))}, cost_usd=Decimal("37.50"))
+
+    assert wait_for_bodies(json_writing_endpoint), "no tool event was posted"
+    assert json_writing_endpoint.bodies[0]["costUsd"] == 37.5
+
+
+def test_report_tool_call_takes_a_cost_by_name_only(json_writing_endpoint):
+    cost_parameter = inspect.signature(report_tool_call).parameters["cost_usd"]
+    assert cost_parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert cost_parameter.default is None
+
+    every_older_argument = ("contract-review", "review", 1234, True) + (None,) * 11
+    with pytest.raises(TypeError):
+        report_tool_call(*every_older_argument, 37.5)
+
+    report_tool_call("contract-review", "review", 1234)
+
+    assert wait_for_bodies(json_writing_endpoint), "no tool event was posted"
+    assert json_writing_endpoint.bodies[0]["durationMs"] == 1234
+    assert "costUsd" not in json_writing_endpoint.bodies[0]
+
+
+def test_report_tool_call_cost_warning_can_be_written_when_the_tool_id_holds_half_an_emoji(json_writing_endpoint,
+                                                                                           caplog):
+    with tool_logs(caplog):
+        report_tool_call("review\ud83d", cost_usd=-1)
+        assert wait_for_bodies(json_writing_endpoint), "no tool event was posted"
+
+    (warning,) = [record.getMessage() for record in caplog.records if "costUsd" in record.getMessage()]
+    assert warning.encode("utf-8")
 
 
 def test_failed_tool_with_half_an_emoji_in_its_error_text_still_sends_the_failure(json_writing_endpoint,

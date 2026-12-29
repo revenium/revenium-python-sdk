@@ -6,6 +6,7 @@ backoff wait recorded rather than taken. The helpers live here so the two files
 cannot drift apart -- an earlier copy of ``SequencedGet`` had silently lost the
 branch that raises connection errors.
 """
+import logging
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-from revenium_middleware._core import enforcement, outcomes, tool_event_transport
+from revenium_middleware._core import enforcement, enforcement_readability, outcomes, tool_event_transport
 
 URL = "https://api.test/v2/api/ai/enforcement-rules/team-1"
 
@@ -146,10 +147,12 @@ def reset_non_blocking_rule_warnings():
     enforcement._warned_non_blocking_rules.clear()
     enforcement._warned_locked_warn_tiers.clear()
     enforcement._noted_unevaluable_filters.clear()
+    enforcement_readability.forget_warned_entries()
     yield
     enforcement._warned_non_blocking_rules.clear()
     enforcement._warned_locked_warn_tiers.clear()
     enforcement._noted_unevaluable_filters.clear()
+    enforcement_readability.forget_warned_entries()
 
 
 @pytest.fixture()
@@ -459,3 +462,44 @@ def reset_recovered_enforcement_addresses():
     enforcement._recovered_enforcement_addresses.clear()
     yield
     enforcement._recovered_enforcement_addresses.clear()
+
+
+class _LogLines(list):
+    """Log lines that show only their count when pytest prints a failing test's arguments."""
+
+    def __repr__(self):
+        return f"<{len(self)} log lines>"
+
+
+class _LineCollector(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = _LogLines()
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+
+class _FixedHandlers(list):
+    """A logger's handlers, closed to pytest, which adds its own to every logger that does not propagate."""
+
+    def append(self, handler):
+        pass
+
+
+@pytest.fixture()
+def sdk_log_lines():
+    """Every line the SDK and httpx log, kept from pytest, which prints captured logs for a failing test.
+
+    The handlers are replaced, not added to: the SDK's own stderr handler prints when propagation is off.
+    """
+    collector = _LineCollector()
+    loggers = [logging.getLogger(name) for name in ("revenium_metering", "revenium_middleware", "httpx")]
+    before = [(logger.handlers, logger.propagate, logger.level) for logger in loggers]
+    for logger in loggers:
+        logger.handlers, logger.propagate = _FixedHandlers([collector]), False
+        logger.setLevel(logging.DEBUG)
+    yield collector.lines
+    for logger, (handlers, propagate, level) in zip(loggers, before):
+        logger.handlers, logger.propagate = handlers, propagate
+        logger.setLevel(level)

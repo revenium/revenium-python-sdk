@@ -15,7 +15,7 @@ advisor and compaction passes are read.
 import inspect
 import logging
 
-from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts
+from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts, extract_thinking_token_count
 from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.config import is_capture_prompts_enabled
 from revenium_middleware._core.failed_calls import exception_in_flight, failure_of
@@ -52,6 +52,7 @@ class StreamUsageState:
         self.cache_creation_input_tokens = 0
         self.cache_read_input_tokens = 0
         self.cache_creation_ttl_counts = {}
+        self.thinking_token_count = {}
         self.iterations = None
         self.stop_reason = None
         self.first_event_time_dt = None
@@ -64,6 +65,12 @@ class StreamUsageState:
     def record_failure(self, error):
         """Mark the stream as broken off by ``error``, so it is recorded as an error."""
         self.failure = self._call_context.run(failure_of, error, self._outer)
+
+    def first_event_epoch_ms(self):
+        """When message_start was ingested, in milliseconds since the epoch, or None."""
+        if self.first_event_time_dt is None:
+            return None
+        return self.first_event_time_dt.timestamp() * 1000
 
     def ingest(self, event, keep_text=True):
         try:
@@ -81,6 +88,7 @@ class StreamUsageState:
                     self.cache_creation_input_tokens = getattr(usage, "cache_creation_input_tokens", 0) or 0
                     self.cache_read_input_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
                     self.cache_creation_ttl_counts = extract_cache_creation_ttl_counts(usage)
+                    self.thinking_token_count = extract_thinking_token_count(usage)
                     self.iterations = getattr(usage, "iterations", None)
                 self.saw_message_start = True
             elif event_type == "message_delta":
@@ -104,6 +112,7 @@ class StreamUsageState:
         delta_cache_creation = getattr(usage, "cache_creation_input_tokens", None)
         if delta_cache_creation is not None and delta_cache_creation != self.cache_creation_input_tokens:
             self.cache_creation_ttl_counts = extract_cache_creation_ttl_counts(usage)
+        self.thinking_token_count = extract_thinking_token_count(usage) or self.thinking_token_count
         for field in self._CUMULATIVE_DELTA_FIELDS:
             value = getattr(usage, field, None)
             if value is not None:

@@ -869,3 +869,66 @@ class TestUsageIterations:
         with stub.sync_client().beta.messages.with_streaming_response.create(stream=True, **BETA_REQUEST) as response:
             b"".join(response.iter_bytes())
         assert_iteration_records(stub, records, streamed=True)
+
+
+THINKING_TOKENS = 1500
+OUTPUT_TOKENS_WITH_THINKING = 2000
+
+
+def thinking_stub(details, iterations=None):
+    """An answer whose usage carries ``details``, which a stream reports on message_delta only."""
+    usage = {**_USAGE, "output_tokens": OUTPUT_TOKENS_WITH_THINKING, "iterations": iterations}
+    reported = {} if details is None else {"output_tokens_details": details}
+    return StubAnthropic(
+        {**usage, **reported},
+        start_usage={**usage, "output_tokens": 1, "iterations": None},
+        delta_usage={"output_tokens": OUTPUT_TOKENS_WITH_THINKING, "iterations": iterations, **reported},
+    )
+
+
+class TestThinkingTokens:
+    @pytest.mark.parametrize("form, resource, request_kwargs", _ITERATION_CELLS)
+    def test_the_thinking_tokens_claude_reports_are_recorded(self, records, form, resource, request_kwargs):
+        _call(form, resource, thinking_stub({"thinking_tokens": THINKING_TOKENS}), request_kwargs)
+        [record] = records
+        assert record["reasoning_token_count"] == THINKING_TOKENS
+        assert record["output_token_count"] == OUTPUT_TOKENS_WITH_THINKING
+        assert record["total_token_count"] == INPUT_TOKENS + OUTPUT_TOKENS_WITH_THINKING
+
+    @pytest.mark.parametrize("form, resource, request_kwargs", _ITERATION_CELLS)
+    def test_an_answer_without_a_thinking_count_leaves_the_field_out(self, records, form, resource, request_kwargs):
+        _call(form, resource, thinking_stub(None), request_kwargs)
+        [record] = records
+        assert "reasoning_token_count" not in record
+        assert record["output_token_count"] == OUTPUT_TOKENS_WITH_THINKING
+
+    @pytest.mark.parametrize("form, resource, request_kwargs", _ITERATION_CELLS)
+    def test_a_reported_zero_is_sent(self, records, form, resource, request_kwargs):
+        _call(form, resource, thinking_stub({"thinking_tokens": 0}), request_kwargs)
+        [record] = records
+        assert record["reasoning_token_count"] == 0
+
+    @pytest.mark.parametrize("resource, request_kwargs", RESOURCES)
+    def test_the_stream_helper_records_thinking_its_final_message_lost(self, records, resource, request_kwargs):
+        client = thinking_stub({"thinking_tokens": THINKING_TOKENS}).sync_client()
+        with resource(client).stream(**request_kwargs) as stream:
+            stream.get_final_message().usage.output_tokens_details = None
+        [record] = records
+        assert record["reasoning_token_count"] == THINKING_TOKENS
+
+    @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+    def test_the_stream_helper_reads_the_final_message_when_its_events_are_not_relayed(
+            self, records, monkeypatch, asynchronous):
+        from anthropic.lib.streaming import AsyncMessageStream, MessageStream
+        _serve_a_plain_event_iterator(monkeypatch, AsyncMessageStream if asynchronous else MessageStream)
+        form = _stream_helper_async if asynchronous else _stream_helper_sync
+        _call(form, _standard, thinking_stub({"thinking_tokens": THINKING_TOKENS}), REQUEST)
+        [record] = records
+        assert record["reasoning_token_count"] == THINKING_TOKENS
+
+    @pytest.mark.parametrize("form, resource, request_kwargs", _ITERATION_CELLS)
+    def test_a_billed_pass_does_not_repeat_the_main_calls_thinking_tokens(self, records, form, resource,
+                                                                          request_kwargs):
+        stub = thinking_stub({"thinking_tokens": THINKING_TOKENS}, iterations=_ITERATIONS)
+        _call(form, resource, stub, request_kwargs)
+        assert [record["reasoning_token_count"] for record in records] == [THINKING_TOKENS, 0, 0]

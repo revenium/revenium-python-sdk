@@ -5,6 +5,8 @@ the input messages and the reply. An advisor or compaction pass record is a
 copy of that record re-scoped to the pass, so without the clearing every such
 call would store the prompt and reply once per pass.
 """
+from types import SimpleNamespace
+
 from revenium_middleware._core.usage_iterations import submit_iteration_records
 
 CAPTURED_PROMPT = {
@@ -99,3 +101,70 @@ def test_unrecognised_totals_or_no_billed_pass_give_no_passes():
     assert passes_billed_apart(5000, 232, ADVISOR_CALL) == (None, IterationUsage())
     assert passes_billed_apart(2171, 30, no_billed_pass) == (None, IterationUsage())
     assert passes_billed_apart(2171, 30, {}) == (None, IterationUsage())
+
+
+LITELLM_RAN_ITS_OWN_COMPACTION = {"iterations": (
+    {"type": "compaction", "input_tokens": 1800, "output_tokens": 350},
+    {"type": "message", "input_tokens": 7, "output_tokens": 3},
+)}
+
+
+def test_a_streams_tuple_of_passes_is_read_as_a_list_is():
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    passes, billed = passes_billed_apart(4890, 232, SimpleNamespace(iterations=tuple(ADVISOR_CALL)))
+
+    assert passes == tuple(ADVISOR_CALL)
+    assert billed == IterationUsage(input_tokens=2603, output_tokens=202, cache_read_tokens=7,
+                                    cache_creation_tokens=9)
+
+
+def test_totals_that_leave_out_only_the_advisor_take_out_only_the_compaction():
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    compaction = {"type": "compaction", "input_tokens": 1800, "output_tokens": 350, "cache_read_input_tokens": 5}
+    call = [compaction, *ADVISOR_CALL]
+
+    passes, billed = passes_billed_apart(4076, 380, call)
+
+    assert passes == call
+    assert billed == IterationUsage(input_tokens=1800, output_tokens=350, cache_read_tokens=5)
+
+
+def test_an_advisor_that_names_no_model_is_taken_out_of_totals_that_hold_it():
+    """LiteLLM 1.115 leaves an advisor out of its totals only when the pass names its model."""
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    call = [
+        {"type": "message", "input_tokens": 1021, "output_tokens": 26},
+        {"type": "advisor_message", "model": "claude-sonnet-5-5", "input_tokens": 2603, "output_tokens": 202},
+        {"type": "advisor_message", "input_tokens": 500, "output_tokens": 40},
+        {"type": "message", "input_tokens": 1150, "output_tokens": 4},
+    ]
+
+    passes, billed = passes_billed_apart(2671, 70, call)
+
+    assert passes == call
+    assert billed == IterationUsage(input_tokens=500, output_tokens=40)
+
+
+def test_an_advisor_with_an_empty_model_name_is_left_in_totals_that_never_held_it():
+    """LiteLLM asks whether the model is text, so an empty name counts as named."""
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    call = [
+        {"type": "compaction", "input_tokens": 1800, "output_tokens": 350},
+        {"type": "message", "input_tokens": 1021, "output_tokens": 26},
+        {"type": "advisor_message", "model": "", "input_tokens": 500, "output_tokens": 40},
+    ]
+
+    passes, billed = passes_billed_apart(2821, 376, call)
+
+    assert passes == call
+    assert billed == IterationUsage(input_tokens=1800, output_tokens=350)
+
+
+def test_a_compaction_litellm_ran_itself_is_not_billed_as_a_pass():
+    from revenium_middleware._core.usage_iterations import IterationUsage, passes_billed_apart
+
+    assert passes_billed_apart(7, 3, LITELLM_RAN_ITS_OWN_COMPACTION) == (None, IterationUsage())

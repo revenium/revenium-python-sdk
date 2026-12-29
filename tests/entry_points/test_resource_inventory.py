@@ -2,10 +2,13 @@
 
 Runs on whatever provider versions are installed, so on a provider bump (and in
 release-verify, against the versions customers resolve that day) a new public
-method that nobody has classified fails here.
+method that nobody has classified fails here. With REVENIUM_INVENTORY_DRIFT=report,
+which CI sets on a pull request that leaves the inventory alone, it is an expected
+failure instead, so a provider release does not fail unrelated work.
 """
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -22,6 +25,10 @@ INVENTORY = yaml.safe_load((HERE / "resource_inventory.yaml").read_text())["prov
 MANIFEST_ROW_IDS = {row["id"] for row in yaml.safe_load((HERE / "manifest.yaml").read_text())["rows"]}
 SDKS_IN_THIS_ENVIRONMENT = frozenset(selected_environment().provider_sdks)
 IMPLEMENTED_HOOKS_REASON = "LangChain callback hook implemented by UnifiedReveniumCallbackHandler"
+DRIFT_MODE_VARIABLE = "REVENIUM_INVENTORY_DRIFT"
+REPORT_DRIFT = "report"
+# scripts/release_verify_ticket.py reads this JUnit property to name the methods in its ticket.
+UNCLASSIFIED_PROPERTY = "unclassified_methods"
 # One method per root that the walk must reach, so a root that silently yields
 # nothing fails instead of passing with an empty unclassified set.
 ANCHORS = {
@@ -100,14 +107,26 @@ def _require(provider):
         pytest.skip(f"{provider} is not installed in this environment")
 
 
-@pytest.mark.parametrize("provider", PROVIDER_PARAMS)
-def test_every_public_method_is_registered_or_allowed(provider):
-    missing = sorted(unclassified(provider))
-    assert missing == [], (
+def _drift_message(provider, missing):
+    return (
         f"{len(missing)} public {provider} method(s) are neither registered nor allow-listed in "
         f"tests/entry_points/resource_inventory.yaml. Add each one to `registered` with the manifest rows "
         f"that execute it, or to an `allowed` group whose reason fits: {missing}"
     )
+
+
+@pytest.mark.parametrize("provider", PROVIDER_PARAMS)
+def test_every_public_method_is_registered_or_allowed(provider, record_property):
+    missing = sorted(unclassified(provider))
+    if missing and not any(method.endswith(resource_tree.TRUNCATED) for method in missing):
+        record_property(UNCLASSIFIED_PROPERTY, json.dumps(missing))
+        # Release-verify installs only the SDKs instrumented.py lists, so a provider found by
+        # import has no ticket behind it and must keep failing here.
+        if (os.environ.get(DRIFT_MODE_VARIABLE) == REPORT_DRIFT
+                and provider not in resource_tree.PACKAGES_FOUND_BY_IMPORT):
+            pytest.xfail(f"Reported, not failed, on a pull request that leaves the inventory alone; "
+                         f"release-verify files a ticket for it. {_drift_message(provider, missing)}")
+    assert missing == [], _drift_message(provider, missing)
 
 
 @pytest.mark.parametrize("provider", PROVIDER_PARAMS)
@@ -126,18 +145,91 @@ def test_every_wrapped_sdk_and_framework_has_anchors():
     assert set(ANCHORS) == set(resource_tree.PROVIDERS)
 
 
-def test_a_new_public_method_fails_the_inventory(monkeypatch):
+def _add_unclassified_openai_method(monkeypatch):
     _require("openai")
     import openai.resources.embeddings as embeddings
     monkeypatch.setattr(embeddings.Embeddings, "brand_new_endpoint", lambda self: None, raising=False)
-    assert unclassified("openai") == {"OpenAI.embeddings.brand_new_endpoint"}
+
+
+def _run_inventory_check(provider):
+    recorded = {}
+    try:
+        test_every_public_method_is_registered_or_allowed(provider, recorded.__setitem__)
+    except (AssertionError, pytest.xfail.Exception) as outcome:
+        return outcome, recorded
+    return None, recorded
+
+
+def test_an_unclassified_method_fails_when_no_drift_mode_is_set(monkeypatch):
+    monkeypatch.delenv(DRIFT_MODE_VARIABLE, raising=False)
+    _add_unclassified_openai_method(monkeypatch)
+    outcome, _ = _run_inventory_check("openai")
+    assert isinstance(outcome, AssertionError)
+    assert "OpenAI.embeddings.brand_new_endpoint" in str(outcome)
+
+
+def test_report_mode_turns_an_unclassified_method_into_an_expected_failure(monkeypatch):
+    monkeypatch.setenv(DRIFT_MODE_VARIABLE, REPORT_DRIFT)
+    _add_unclassified_openai_method(monkeypatch)
+    outcome, _ = _run_inventory_check("openai")
+    assert isinstance(outcome, pytest.xfail.Exception)
+    assert "OpenAI.embeddings.brand_new_endpoint" in str(outcome)
+    assert "resource_inventory.yaml" in str(outcome)
+
+
+def test_a_drift_mode_other_than_report_still_fails(monkeypatch):
+    monkeypatch.setenv(DRIFT_MODE_VARIABLE, "warn")
+    _add_unclassified_openai_method(monkeypatch)
+    outcome, _ = _run_inventory_check("openai")
+    assert isinstance(outcome, AssertionError)
+
+
+def test_report_mode_still_fails_a_walk_that_hit_its_depth_limit(monkeypatch):
+    monkeypatch.setenv(DRIFT_MODE_VARIABLE, REPORT_DRIFT)
+    _require("openai")
+    monkeypatch.setattr(resource_tree, "MAX_DEPTH", 1)
+    outcome, recorded = _run_inventory_check("openai")
+    assert isinstance(outcome, AssertionError)
+    assert recorded == {}
+
+
+def test_report_mode_still_fails_a_provider_release_verify_does_not_install(monkeypatch):
+    monkeypatch.setenv(DRIFT_MODE_VARIABLE, REPORT_DRIFT)
+    _require("langchain")
+    from langchain_core.callbacks.base import AsyncCallbackHandler
+    monkeypatch.setattr(AsyncCallbackHandler, "on_brand_new_event", lambda self: None, raising=False)
+    outcome, _ = _run_inventory_check("langchain")
+    assert isinstance(outcome, AssertionError)
+    assert "AsyncCallbackHandler.on_brand_new_event" in str(outcome)
+
+
+def test_unclassified_methods_are_recorded_for_the_release_verify_ticket(monkeypatch):
+    monkeypatch.delenv(DRIFT_MODE_VARIABLE, raising=False)
+    _add_unclassified_openai_method(monkeypatch)
+    _, recorded = _run_inventory_check("openai")
+    assert "OpenAI.embeddings.brand_new_endpoint" in json.loads(recorded[UNCLASSIFIED_PROPERTY])
+
+
+def _newly_unclassified(monkeypatch, provider, owner, name):
+    # Measured against what is already unclassified, so a provider release that
+    # drifted today does not fail these controls on every pull request.
+    already = unclassified(provider)
+    monkeypatch.setattr(owner, name, lambda self: None, raising=False)
+    return unclassified(provider) - already
+
+
+def test_a_new_public_method_fails_the_inventory(monkeypatch):
+    _require("openai")
+    import openai.resources.embeddings as embeddings
+    assert _newly_unclassified(monkeypatch, "openai", embeddings.Embeddings, "brand_new_endpoint") == {
+        "OpenAI.embeddings.brand_new_endpoint"}
 
 
 def test_a_new_method_on_the_client_object_fails_the_inventory(monkeypatch):
     _require("openai")
     import openai
-    monkeypatch.setattr(openai.OpenAI, "brand_new_root_call", lambda self: None, raising=False)
-    assert unclassified("openai") == {"OpenAI.brand_new_root_call"}
+    assert _newly_unclassified(monkeypatch, "openai", openai.OpenAI, "brand_new_root_call") == {
+        "OpenAI.brand_new_root_call"}
 
 
 def test_a_subtree_deeper_than_the_walk_limit_fails_the_inventory(monkeypatch):
@@ -149,15 +241,14 @@ def test_a_subtree_deeper_than_the_walk_limit_fails_the_inventory(monkeypatch):
 def test_a_new_ollama_method_fails_the_inventory(monkeypatch):
     _require("ollama")
     import ollama
-    monkeypatch.setattr(ollama.Client, "brand_new_call", lambda self: None, raising=False)
-    assert unclassified("ollama") == {"Client.brand_new_call"}
+    assert _newly_unclassified(monkeypatch, "ollama", ollama.Client, "brand_new_call") == {"Client.brand_new_call"}
 
 
 def test_a_new_langchain_callback_hook_fails_the_inventory(monkeypatch):
     _require("langchain")
     from langchain_core.callbacks.base import AsyncCallbackHandler
-    monkeypatch.setattr(AsyncCallbackHandler, "on_brand_new_event", lambda self: None, raising=False)
-    assert unclassified("langchain") == {"AsyncCallbackHandler.on_brand_new_event"}
+    assert _newly_unclassified(monkeypatch, "langchain", AsyncCallbackHandler, "on_brand_new_event") == {
+        "AsyncCallbackHandler.on_brand_new_event"}
 
 
 def test_a_raw_form_of_a_metered_method_must_be_classified(monkeypatch):

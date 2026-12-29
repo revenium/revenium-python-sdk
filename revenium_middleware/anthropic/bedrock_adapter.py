@@ -22,6 +22,7 @@ from typing import Dict, Any, NamedTuple, Optional, Tuple, Generator, Iterator, 
 from revenium_middleware.anthropic.bedrock_model_names import anthropic_model_name, bedrock_reported_model_id  # noqa: F401
 from revenium_middleware.anthropic.bedrock_failed_calls import bedrock_failure_of
 from revenium_middleware.anthropic.bedrock_transport import aws_request_id, suppress_transport_metering
+from revenium_middleware._core.cache_tokens import extract_thinking_token_count
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.exceptions import RedirectedRecordDropped
@@ -284,6 +285,7 @@ class BedrockInvokeResult(NamedTuple):
     cache_read_tokens: int
     cache_creation: Any
     request_id: Optional[str]
+    thinking_token_count: Optional[Dict[str, int]] = None
 
 
 def bedrock_invoke(model: str, payload: dict, region: Optional[str] = None) -> BedrockInvokeResult:
@@ -361,6 +363,7 @@ def bedrock_invoke(model: str, payload: dict, region: Optional[str] = None) -> B
             cache_read_tokens=cache_read_tokens,
             cache_creation=usage.get("cache_creation"),
             request_id=aws_request_id(resp),
+            thinking_token_count=extract_thinking_token_count(usage),
         )
 
     except BedrockValidationError:
@@ -391,7 +394,9 @@ class BedrockStreamIterator:
         self.cache_creation_tokens = 0
         self.cache_read_tokens = 0
         self.cache_creation = None
+        self.thinking_token_count: Dict[str, int] = {}
         self.request_id = None
+        self.first_event_time = None
         self._stream = None
         self._started = False
 
@@ -440,6 +445,10 @@ class BedrockStreamIterator:
             logger.error(f"Bedrock streaming invoke failed for model {self.model} in region {self.region}: {e}")
             raise
 
+    def _mark_first_event(self):
+        if self.first_event_time is None:
+            self.first_event_time = time.time() * 1000
+
     def _process_stream(self, stream):
         """Process the Bedrock stream and yield text chunks."""
         for event in stream:
@@ -465,6 +474,8 @@ class BedrockStreamIterator:
                 chunk_data = json.loads(chunk_bytes.decode("utf-8"))
                 if not isinstance(chunk_data, dict):
                     continue
+
+                self._mark_first_event()
 
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug("Bedrock stream chunk: %s", sanitize_for_logging(chunk_data))
@@ -523,6 +534,7 @@ class BedrockStreamIterator:
             self.cache_read_tokens = cache_read_tokens
         if usage.get("cache_creation"):
             self.cache_creation = usage["cache_creation"]
+        self.thinking_token_count = extract_thinking_token_count(usage) or self.thinking_token_count
 
 
 def bedrock_invoke_stream(model: str, payload: dict, region: Optional[str] = None) -> BedrockStreamIterator:
@@ -731,6 +743,7 @@ class BedrockStreamWrapper:
         self.accumulated_text = ""
         self.cache_creation_tokens = 0
         self.cache_read_tokens = 0
+        self.thinking_token_count: Dict[str, int] = {}
 
     def __enter__(self):
         """Enter the context manager and initialize the stream."""
@@ -809,9 +822,24 @@ class BedrockStreamWrapper:
         chunks = iter(self.stream_iterator)
         while True:
             try:
-                self._take_chunk(self._pull_chunk(chunks))
+                chunk = self._pull_chunk(chunks)
             except StopIteration:
                 return
+            if self.first_token_time is None:
+                self.first_token_time = self._first_event_time()
+            self._take_chunk(chunk)
+
+    def _first_event_time(self):
+        return getattr(self.stream_iterator, "first_event_time", None)
+
+    def _first_answer_time(self):
+        return self.first_token_time or self._first_event_time()
+
+    def _completion_start_time(self, first_answer_time):
+        if not first_answer_time:
+            return self.response_time
+        started = datetime.datetime.fromtimestamp(first_answer_time / 1000, datetime.timezone.utc)
+        return started.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def get_final_message(self):
         """
@@ -837,6 +865,7 @@ class BedrockStreamWrapper:
         output_tokens = getattr(self.stream_iterator, 'output_tokens', 0)
         self.cache_creation_tokens = getattr(self.stream_iterator, 'cache_creation_tokens', 0)
         self.cache_read_tokens = getattr(self.stream_iterator, 'cache_read_tokens', 0)
+        self.thinking_token_count = getattr(self.stream_iterator, 'thinking_token_count', {})
 
         self.response_id = _message_id(getattr(self.stream_iterator, 'request_id', None),
                                        "msg_bedrock_stream", self.accumulated_text)
@@ -904,6 +933,7 @@ class BedrockStreamWrapper:
             prompt_fields = captured_prompt_fields(None if failure else self.payload,
                                                    accumulated_content=self.accumulated_text)
             transaction_id = failed_transaction_id() if failure else self.response_id
+            first_answer_time = self._first_answer_time()
 
             async def metering_call():
                 try:
@@ -933,13 +963,13 @@ class BedrockStreamWrapper:
                         "input_token_count": prompt_tokens,
                         "provider": provider_metadata["provider"],
                         "model_source": provider_metadata["model_source"],
-                        "reasoning_token_count": 0,
+                        **self.thinking_token_count,
                         "request_time": self.request_time,
                         "response_time": self.response_time,
-                        "completion_start_time": self.response_time,
+                        "completion_start_time": self._completion_start_time(first_answer_time),
                         "request_duration": int(request_duration),
                         "time_to_first_token": int(
-                            self.first_token_time - self.request_start_time) if self.first_token_time else 0,
+                            first_answer_time - self.request_start_time) if first_answer_time else 0,
                         "stop_reason": ERROR_STOP_REASON if failure else "END",
                         "total_token_count": prompt_tokens + completion_tokens,
                         "transaction_id": transaction_id,

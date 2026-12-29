@@ -4,6 +4,8 @@ Tests for Bedrock adapter functionality.
 
 import json
 import re
+from collections import OrderedDict
+
 import pytest
 from unittest.mock import patch, MagicMock
 from botocore.stub import Stubber
@@ -832,11 +834,13 @@ class TestBedrockStreamKeepsItsPinnedClient:
         from types import SimpleNamespace
         import revenium_middleware
         from revenium_middleware import _core
-        from revenium_middleware._core import metering, metering_submission
+        from revenium_middleware._core import config, metering, metering_submission
         from revenium_middleware.anthropic import middleware as mw
 
         monkeypatch.delenv("REVENIUM_METERING_API_KEY", raising=False)
         monkeypatch.setattr(metering, "_last_failed_key", None)
+        monkeypatch.setattr(metering, "_process_off", None, raising=False)
+        monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
         modules = (metering, metering_submission, _core, revenium_middleware)
         for module in modules:
             monkeypatch.setattr(module, "client", MagicMock(), raising=False)

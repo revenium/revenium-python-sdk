@@ -21,6 +21,7 @@ from revenium_middleware._core.package_versions import installed_version, releas
 from revenium_middleware._core.perplexity_cost import is_on_perplexity_domain
 from revenium_middleware._core.patch_keys import OPENAI_CHAT_CREATE_PATCH, PERPLEXITY_CHAT_CREATE_PATCH
 from revenium_middleware._core.perplexity_usage_metadata import perplexity_integration_meters_url
+from revenium_middleware._core.responses_status import responses_stop_reason
 from revenium_middleware._core.patch_registry import is_patched
 from revenium_middleware.openai.azure_model_resolver import recognised_azure_model_name
 
@@ -556,10 +557,28 @@ def _reports_a_blocked_prompt(source: Dict[str, Any]) -> bool:
     return isinstance(prompt_feedback, dict) and names_a_prompt_block(prompt_feedback.get("block_reason"))
 
 
-def response_stop_reason(response: Any) -> Optional[str]:
+def _responses_answer(message: object) -> Optional[Dict[str, object]]:
+    """The Responses API answer ``message`` was built from, as far as the stop
+    reason needs it and as far as LangChain kept it, or None for any other
+    answer. LangChain lists only function calls and custom tool calls in
+    ``tool_calls`` and ``invalid_tool_calls``."""
+    metadata = _response_metadata_of(message)
+    if metadata.get("object") != "response":
+        return None
+    tool_calls = [*(getattr(message, "tool_calls", None) or ()), *(getattr(message, "invalid_tool_calls", None) or ())]
+    return {**metadata, "output": [{"type": "function_call", "name": call.get("name")} for call in tool_calls]}
+
+
+def response_stop_reason(response: Any, served_by_perplexity: bool = False) -> Optional[str]:
     """The Revenium stop reason for the reason the provider gave for ending
     the answer, or for Gemini refusing the prompt before any answer, or None
-    when it gave none this table knows."""
+    when it gave none this table knows. A Responses API answer that was not
+    cancelled is read by ``responses_stop_reason`` instead, and is never None.
+    ``served_by_perplexity`` is ``responses_stop_reason``'s."""
+    for message in _generation_messages(response):
+        answer = _responses_answer(message)
+        if answer is not None and answer.get("status") != "cancelled":
+            return responses_stop_reason(answer, served_by_perplexity)
     sources = [_response_metadata_of(message) for message in _generation_messages(response)]
     for generation_group in getattr(response, 'generations', None) or []:
         candidates = generation_group if isinstance(generation_group, (list, tuple)) else [generation_group]

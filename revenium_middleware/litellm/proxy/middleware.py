@@ -18,7 +18,7 @@ import logging
 import os
 import uuid
 import warnings
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, NamedTuple, Optional, Sequence
 
 from litellm.integrations.custom_logger import CustomLogger
 from revenium_middleware import client, get_client, run_async_in_thread
@@ -28,18 +28,22 @@ from revenium_middleware._core.cache_tokens import (  # noqa: F401  re-exported 
     _CACHE_FOLDING_PROVIDERS,
     billable_input_tokens,
     cache_creation_inside_litellm_prompt,
+    cache_read_the_sdk_takes_out,
     extract_cache_creation_ttl_counts,
     extract_cache_tokens,
     get_usage_field,
     prompt_tokens_fold_cache,
     serving_provider,
+    total_beside_a_kept_read,
     total_priced_tokens,
     without_openai_cache_writes,
 )
 from revenium_middleware._core.config import (
     is_organization_pinned_to_key_team,
     is_shared_call_id_enabled,
+    is_subscriber_pinned_to_key_owner,
     organization_pin_setting_unrecognised,
+    subscriber_pin_setting_unrecognised,
 )
 from revenium_middleware._core import submit_ai_event
 from revenium_middleware._core.litellm_provider import LITELLM_PROVIDER, recorded_attribution
@@ -249,6 +253,87 @@ def log_organization_pin_setting():
         )
 
 
+_KEY_USER_ID = "user_api_key_user_id"
+_KEY_USER_EMAIL = "user_api_key_user_email"
+_KEY_ALIAS = "user_api_key_alias"
+_KEY_HASH = "user_api_key_hash"
+
+_LITELLM_MASTER_KEY_USER_ID = "default_user_id"
+
+
+def _recorded_key_text(container, field):
+    value = recorded_key_field(container, field)
+    return value if isinstance(value, str) else None
+
+
+def pinned_key_owner(user_id, user_email):
+    """The key owner's subscriber identity when the operator pinned the subscriber to it, else None.
+
+    It is the email alone when LiteLLM has one, else the LiteLLM user id. The
+    user id LiteLLM gives its master key stands for nobody, so it is no owner.
+    """
+    if not is_subscriber_pinned_to_key_owner():
+        return None
+    if present_or_none(user_email) is not None:
+        return {"email": user_email}
+    if present_or_none(user_id) is not None and user_id != _LITELLM_MASTER_KEY_USER_ID:
+        return {"id": user_id}
+    return None
+
+
+def pinned_subscriber(container, credential_value_field=_KEY_ALIAS):
+    """The subscriber block naming the pinned key owner, from what LiteLLM recorded for the key, else None."""
+    owner = pinned_key_owner(
+        _recorded_key_text(container, _KEY_USER_ID), _recorded_key_text(container, _KEY_USER_EMAIL)
+    )
+    if owner is None:
+        return None
+    return _with_credential(
+        owner, _recorded_key_text(container, _KEY_ALIAS), _recorded_key_text(container, credential_value_field)
+    )
+
+
+def _with_credential(subscriber, name, value):
+    if not (name or value):
+        return subscriber
+    return {**subscriber, "credential": {"name": name, "value": value}}
+
+
+def _callback_subscriber(container, headers, metadata, credential_value_field=_KEY_ALIAS):
+    """The subscriber block of a callback gateway's record: the pinned key owner, else whoever the call names."""
+    pinned = pinned_subscriber(container, credential_value_field)
+    if pinned is not None:
+        return pinned
+    named = {
+        "id": header_then_metadata(headers, metadata, SUBSCRIBER_ID_HEADER),
+        "email": (
+            header_then_metadata(headers, metadata, SUBSCRIBER_EMAIL_HEADER)
+            or metadata.get(_KEY_USER_EMAIL, "")
+        ),
+    }
+    return _with_credential(
+        {key: value for key, value in named.items() if value},
+        metadata.get(_KEY_ALIAS, ""),
+        metadata.get(credential_value_field, ""),
+    )
+
+
+def log_subscriber_pin_setting():
+    """Say at startup whether the subscriber is pinned to the key's owner, and warn on an unrecognised value."""
+    if is_subscriber_pinned_to_key_owner():
+        logger.info(
+            "REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER is on; the subscriber "
+            "is pinned to the calling key's owner, and the subscriber headers "
+            "apply only to keys with no owner."
+        )
+    elif subscriber_pin_setting_unrecognised():
+        logger.warning(
+            "REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER is set to a value that "
+            "is not recognised, so the subscriber is NOT pinned to the calling "
+            "key's owner. Use 1, true, yes or on to turn it on."
+        )
+
+
 def extract_request_headers(container):
     """The inbound request headers, from whichever key this route filled.
 
@@ -451,8 +536,9 @@ def request_attribution(container):
     Covers the subscriber, organization, product, trace id, task type,
     subscription id, agent, transaction name and agentic job. The subscriber,
     organization and product follow the callback's attribution rules: the
-    pinned key team beats the organization header, a header beats the request
-    metadata, and a blank value counts as absent. A blank call-field header
+    pinned key owner beats any subscriber the call names, the pinned key team
+    beats the organization header, a header beats the request metadata, and a
+    blank value counts as absent. A blank call-field header
     counts as absent here too, where the callback's own events still keep it
     as sent. A key is present only when it has a value, so a request with no
     headers and no key metadata gives an empty dict.
@@ -464,17 +550,8 @@ def request_attribution(container):
     headers = extract_request_headers(container)
     metadata = container.get("metadata", {}) if hasattr(container, "get") else {}
     metadata = metadata if hasattr(metadata, "get") else {}
-    key_alias = metadata.get("user_api_key_alias", "")
-    subscriber = {
-        "id": header_then_metadata(headers, metadata, SUBSCRIBER_ID_HEADER),
-        "email": (
-            header_then_metadata(headers, metadata, SUBSCRIBER_EMAIL_HEADER)
-            or metadata.get("user_api_key_user_email", "")
-        ),
-        "credential": {"name": key_alias, "value": key_alias} if key_alias else "",
-    }
     attribution = {
-        "subscriber": {key: value for key, value in subscriber.items() if value},
+        "subscriber": _callback_subscriber(container, headers, metadata),
         "organization_name": (
             pinned_key_team(key_team_alias(container)) or _extract_organization_name(headers, metadata)
         ),
@@ -589,7 +666,7 @@ class MainRecordUsage(NamedTuple):
     cache_read_tokens: int
     cache_creation_tokens: int
     cache_creation_ttl_counts: Dict[str, int]
-    billed_passes: Optional[List[Any]] = None
+    billed_passes: Optional[Sequence[object]] = None
     netted: bool = False
 
     def total_tokens(self, input_tokens, reported_total):
@@ -604,8 +681,9 @@ def main_record_usage(usage, gross_prompt_tokens, completion_tokens):
     """Split an advisor or compaction pass out of a gateway call's usage.
 
     Anthropic bills each such pass at its own model, outside the executor's
-    tokens. ``usage.iterations`` lists them, and LiteLLM's conversion folds
-    them into its totals. The passes come back to be sent as records of their
+    tokens. ``usage.iterations`` can list them, and the totals LiteLLM converts
+    from such a list hold them, from 1.115 all but the advisors that name
+    their model. The listed passes come back to be sent as records of their
     own; totals of a shape ``passes_billed_apart`` does not recognise come back
     as reported, with no passes, so a pass is never billed twice.
     """
@@ -689,6 +767,7 @@ class MiddlewareHandler(CustomLogger):
         # more often than not, and its operator reads logs.
         logger.warning(DEPRECATION_MESSAGE)
         log_organization_pin_setting()
+        log_subscriber_pin_setting()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         if is_litellm_health_check(kwargs.get("litellm_params")):
@@ -746,39 +825,21 @@ class MiddlewareHandler(CustomLogger):
         upstream_sources = (getattr(response_obj, "_hidden_params", None), kwargs, litellm_params)
         input_tokens = billable_input_tokens(
             without_openai_cache_writes(main_usage.prompt_tokens, usage),
-            cache_read_tokens,
+            cache_read_the_sdk_takes_out(cache_read_tokens, *upstream_sources),
             cache_creation_inside_litellm_prompt(cache_creation_tokens, *upstream_sources),
             prompt_tokens_fold_cache(*upstream_sources),
         )
         completion_tokens = main_usage.completion_tokens
         total_tokens = main_usage.total_tokens(input_tokens, get_usage_field(usage, "total_tokens", 0))
+        total_tokens = total_beside_a_kept_read(
+            total_tokens, input_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, *upstream_sources)
         image_output = gemini_image_output(
             serving_provider(*upstream_sources), response_image_count(response_obj, kwargs), usage)
         if image_output is not None:
             completion_tokens = without_image_tokens(completion_tokens, image_output)
             total_tokens = without_image_tokens(total_tokens, image_output)
 
-        # Create subscriber object from metadata and headers
-        subscriber = {}
-
-        # Extract subscriber information from metadata and headers
-        subscriber_id = header_then_metadata(headers, metadata, SUBSCRIBER_ID_HEADER)
-        subscriber_email = (
-            header_then_metadata(headers, metadata, SUBSCRIBER_EMAIL_HEADER)
-            or metadata.get('user_api_key_user_email', '')
-        )
-        credential_name = metadata.get('user_api_key_alias', '')
-        credential_value = metadata.get('user_api_key_alias', '')
-
-        if subscriber_id:
-            subscriber["id"] = subscriber_id
-        if subscriber_email:
-            subscriber["email"] = subscriber_email
-        if credential_name or credential_value:
-            subscriber["credential"] = {
-                "name": credential_name,
-                "value": credential_value
-            }
+        subscriber = _callback_subscriber(litellm_params, headers, metadata)
 
         organization_name = (
             pinned_key_team(key_team_alias(litellm_params))
@@ -905,34 +966,16 @@ class MiddlewareHandler(CustomLogger):
         upstream_sources = (getattr(response_obj, "_hidden_params", None), kwargs, litellm_params)
         input_tokens = billable_input_tokens(
             without_openai_cache_writes(get_usage_field(usage, "prompt_tokens", 0), usage),
-            cache_read_tokens,
+            cache_read_the_sdk_takes_out(cache_read_tokens, *upstream_sources),
             cache_creation_inside_litellm_prompt(cache_creation_tokens, *upstream_sources),
             prompt_tokens_fold_cache(*upstream_sources),
         )
         completion_tokens = get_usage_field(usage, "completion_tokens", 0)
         total_tokens = get_usage_field(usage, "total_tokens", 0)
+        total_tokens = total_beside_a_kept_read(
+            total_tokens, input_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, *upstream_sources)
 
-        # Create subscriber object from metadata and headers
-        subscriber = {}
-
-        # Extract subscriber information from metadata and headers
-        subscriber_id = header_then_metadata(headers, metadata, SUBSCRIBER_ID_HEADER)
-        subscriber_email = (
-            header_then_metadata(headers, metadata, SUBSCRIBER_EMAIL_HEADER)
-            or metadata.get('user_api_key_user_email', '')
-        )
-        credential_name = metadata.get('user_api_key_alias', '')
-        credential_value = metadata.get('user_api_key_hash', '')
-
-        if subscriber_id:
-            subscriber["id"] = subscriber_id
-        if subscriber_email:
-            subscriber["email"] = subscriber_email
-        if credential_name or credential_value:
-            subscriber["credential"] = {
-                "name": credential_name,
-                "value": credential_value
-            }
+        subscriber = _callback_subscriber(litellm_params, headers, metadata, credential_value_field=_KEY_HASH)
 
         organization_name = (
             pinned_key_team(key_team_alias(litellm_params))

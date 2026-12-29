@@ -9,6 +9,16 @@ import logging
 
 logger = logging.getLogger("revenium_middleware")
 
+_SUBSCRIBER_FIELDS = frozenset({
+    "subscriber", "subscriber_id", "subscriber_email", "subscriber_credential_name", "subscriber_credential",
+    "credential_alias", "credentialAlias",
+})
+
+
+def without_subscriber(usage_metadata: dict) -> dict:
+    """``usage_metadata`` without the fields a record's subscriber is built from, the credential alias included."""
+    return {field: value for field, value in usage_metadata.items() if field not in _SUBSCRIBER_FIELDS}
+
 
 def extract_subscriber_from_metadata(usage_metadata: dict) -> dict:
     """

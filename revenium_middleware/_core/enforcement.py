@@ -107,6 +107,7 @@ from .config import Config, _env_key, env_choice, env_flag_enabled, get_profitst
 from .log_sanitize import address_without_credentials
 from .log_sanitize import credential_fingerprint as _credential_fingerprint
 from .context import merge_metadata, overlay_metadata
+from .enforcement_readability import ServedEntry, forget_warned_entries, warn_unreadable_entries
 from .exceptions import BudgetExceededError
 from .fields import (extract_agentic_job_fields, extract_common_metadata, extract_organization_name,
                      extract_product_name)
@@ -624,9 +625,10 @@ def _process_metering_client():
 
 
 def _process_metering_url() -> Optional[str]:
-    from revenium_middleware._core.metering import _valid_base_url
-    client = _process_metering_client()
-    return _valid_base_url(str(client.base_url)) if client is not None else None
+    """The process-wide usage address, kept while a malformed key has recording switched off."""
+    # Imported lazily: the metering module does not import this one.
+    from revenium_middleware._core.metering import _valid_base_url, current_address
+    return _valid_base_url(current_address(process_wide=True))
 
 
 _PROFITSTREAM_PATH = "/profitstream"
@@ -974,6 +976,7 @@ def _load_cache_from_disk() -> None:
                 "Loaded %d enforcement rule(s), %d locked rule(s) and %d department block(s) from %s",
                 len(rules), len(locked_rules), len(departments.blocks), path,
             )
+            _warn_unreadable_rules(rules, locked_rules)
     except Exception:
         logger.debug("Failed to read enforcement cache from %s", path, exc_info=True)
 
@@ -1302,12 +1305,12 @@ class _FetchedRules(NamedTuple):
 def _fetched_from_payload(data) -> Optional[_FetchedRules]:
     """Split one enforcement response body into rules and department maps.
 
-    Returns ``None`` for a body that is neither a list nor an object, so the
-    caller preserves its previous cache instead of AttributeError-ing its way
-    into an empty one. A legacy bare-list body -- and a dict body predating any
-    of the maps -- yields empty maps: nobody is blocked by the map, a
-    department block reports the rule's own value exactly as before, and nobody
-    is warned.
+    Returns ``None`` for a body that is neither a list nor an object, and for an
+    object whose ``rules`` is not a list, so the caller preserves its previous
+    cache instead of AttributeError-ing its way into an empty one. A legacy
+    bare-list body -- and a dict body predating any of the maps -- yields empty
+    maps: nobody is blocked by the map, a department block reports the rule's
+    own value exactly as before, and nobody is warned.
 
     The warn map is re-keyed exactly like the block map, and its values are
     validated as rule ids at the lookup rather than here, so the two maps
@@ -1319,9 +1322,14 @@ def _fetched_from_payload(data) -> Optional[_FetchedRules]:
     if isinstance(data, list):
         return _FetchedRules(data, {}, {}, {}, {}, [])
     if isinstance(data, dict):
+        rules = data.get("rules")
+        if not isinstance(rules, list):
+            logger.warning("Enforcement response holds no list of rules: %r", type(rules).__name__,
+                           extra={"rules_type": type(rules).__name__})
+            return None
         locked_rules = data.get("lockedRules")
         return _FetchedRules(
-            data.get("rules", []),
+            rules,
             _normalize_map_keys(_wire_value(data, _ORG_UNIT_BLOCKS_KEYS)),
             _coerce_balances(_wire_value(data, _ORG_UNIT_BLOCK_BALANCES_KEYS)),
             _normalize_map_keys(_wire_value(data, _ORG_UNIT_WARNINGS_KEYS)),
@@ -2019,7 +2027,8 @@ def _refresh_cache_holding_lock() -> None:
     """Fetch the rules and install them, or back off when the fetch fails.
 
     Issues nothing while a cooldown is in force. A failed fetch -- timeout,
-    refusal, 5xx, any 4xx -- keeps the cached rules and starts a backoff of
+    refusal, 5xx, any 4xx, or an answer other than a 204 with no list of
+    rules -- keeps the cached rules and starts a backoff of
     ``_refresh_failure_backoff_seconds`` before the next attempt, and
     ``_cache_timestamp`` stays where it was, so the cache keeps reading as
     stale and is refreshed as soon as the backoff allows. The backoff is
@@ -2075,6 +2084,7 @@ def _refresh_cache_holding_lock() -> None:
         _begin_cache_generation()
         _cache_timestamp = time.monotonic()
         _cache_initialized = True
+    _warn_unreadable_rules(fetched.rules, fetched.locked_rules)
     _persist_cache_to_disk(fetched.rules, fetched.org_unit_blocks,
                            fetched.org_unit_block_balances,
                            fetched.org_unit_warnings, owner=fetched.owner,
@@ -2186,6 +2196,7 @@ def _forget_cached_answer() -> None:
     _cached_org_unit_candidates = {}
     _cached_locked_rules = []
     _begin_cache_generation()
+    forget_warned_entries()
     _cache_timestamp = 0.0
     _cache_initialized = False
     _disk_load_attempted = False
@@ -3120,6 +3131,18 @@ def _refuses_as_unread(rule: dict, scope: _CallScope) -> bool:
 
 def _rule_identifier(rule: dict):
     return rule.get("ruleId") or rule.get("id")
+
+
+def _warn_unreadable_rules(rules: list, locked_rules: list) -> None:
+    """Pass the entries, guardrails on tool calls left out, to ``warn_unreadable_entries``.
+
+    Never call it holding ``_cache_lock``.
+    """
+    served = [ServedEntry(listed_in, position, entry)
+              for listed_in, entries in (("rules", rules), ("lockedRules", locked_rules))
+              for position, entry in enumerate(entries, start=1)
+              if not (isinstance(entry, dict) and _counts_tool_events(entry))]
+    warn_unreadable_entries(served, _action_blocks, _rule_identifier)
 
 
 def _claim_once_per_window(rule: dict, warned: Dict[str, object]) -> bool:

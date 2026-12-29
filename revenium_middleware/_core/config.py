@@ -8,8 +8,11 @@ this via class inheritance and re-export symbols for backward compatibility.
 
 import logging
 import os
+import re
+import threading
 import urllib.parse
 import warnings
+from collections import OrderedDict
 from typing import Callable, Optional, Set, Tuple, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -151,6 +154,7 @@ class Config:
     # The LiteLLM proxy's organization follows the calling key's team rather
     # than the caller's organization header. Off by default.
     ENV_REVENIUM_LITELLM_PIN_ORGANIZATION_TO_KEY_TEAM: str = "REVENIUM_LITELLM_PIN_ORGANIZATION_TO_KEY_TEAM"
+    ENV_REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER: str = "REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER"
 
     ENV_REVENIUM_OPENAI_OMIT_STREAM_OPTIONS: str = "REVENIUM_OPENAI_OMIT_STREAM_OPTIONS"
 
@@ -205,6 +209,11 @@ def env_flag_enabled(name: str) -> bool:
     if value and value not in _FLAG_FALSE_VALUES:
         _warn_once_unrecognised(name, os.environ.get(name, ""), "false")
     return False
+
+
+def _flag_unrecognised(name: str) -> bool:
+    value = _env_setting(name)
+    return bool(value) and value not in _FLAG_TRUE_VALUES + _FLAG_FALSE_VALUES
 
 
 def env_choice(name: str, choices: Tuple[str, ...], default: str) -> str:
@@ -278,10 +287,28 @@ def organization_pin_setting_unrecognised() -> bool:
     Such a value, for example a quoted ``"TRUE"`` or a typo, leaves the pin
     off, which an operator who set it would otherwise never notice.
     """
-    value = _env_setting(Config.ENV_REVENIUM_LITELLM_PIN_ORGANIZATION_TO_KEY_TEAM)
-    if not value or is_organization_pinned_to_key_team():
-        return False
-    return value not in _FLAG_FALSE_VALUES
+    return _flag_unrecognised(Config.ENV_REVENIUM_LITELLM_PIN_ORGANIZATION_TO_KEY_TEAM)
+
+
+def is_subscriber_pinned_to_key_owner() -> bool:
+    """Whether the LiteLLM proxy takes the subscriber from the calling key's owner.
+
+    Off by default. When on, a call made with a virtual key that has an owner
+    is checked against budgets and recorded as that owner, whoever the call
+    names. A key with no owner keeps the subscriber headers. Read per call,
+    like ``is_shared_call_id_enabled``.
+    """
+    return env_flag_enabled(Config.ENV_REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER)
+
+
+def subscriber_pin_setting_unrecognised() -> bool:
+    """Whether the subscriber pin holds a non-blank value that reads neither on nor off."""
+    return _flag_unrecognised(Config.ENV_REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER)
+
+
+def subscriber_pin_setting_unset() -> bool:
+    """Whether the subscriber pin is unset or blank, so nobody has chosen on or off."""
+    return not _env_setting(Config.ENV_REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER)
 
 
 def is_openai_stream_options_omitted() -> bool:
@@ -412,6 +439,15 @@ def resolve_write_api_key(api_key: Optional[str] = None) -> Optional[str]:
     return _env_key(Config.ENV_REVENIUM_API_KEY) or None
 
 
+_KEY_WITH_ACCOUNT_ID = re.compile(r"(?:hak|rev_[a-z]k)_(?P<account_id>[^_]{1,32})_.+")
+
+
+def account_id_of_key(api_key: str) -> Optional[str]:
+    """The account id a Revenium key carries, or ``None`` when it has none, so its secret is never read as one."""
+    key = _KEY_WITH_ACCOUNT_ID.fullmatch(api_key)
+    return key["account_id"] if key else None
+
+
 def validate_api_key(api_key: str) -> None:
     """Raise ``ValueError`` if ``api_key`` lacks a Revenium prefix or holds a character an HTTP header cannot carry.
 
@@ -423,9 +459,72 @@ def validate_api_key(api_key: str) -> None:
             'Invalid Revenium API key format. '
             'Revenium API keys should start with "hak_" or "rev_".'
         )
+    refuse_characters_no_header_can_carry(api_key)
+
+
+def refuse_characters_no_header_can_carry(api_key: str) -> None:
+    """Raise ``ValueError``, without quoting the key, for a character outside visible ASCII."""
     for position, character in enumerate(api_key, start=1):
         if not "!" <= character <= "~":
             raise ValueError(
                 f"Invalid Revenium API key format: the key contains U+{ord(character):04X} at position {position}; "
                 "a key holds only visible ASCII characters."
             )
+
+
+PROCESS_KEY_FROM_ENVIRONMENT = Config.ENV_REVENIUM_API_KEY
+PROCESS_KEY_FROM_CODE = "The api_key passed to initialize_metering()"
+_PROCESS_KEY_SETTINGS = (PROCESS_KEY_FROM_ENVIRONMENT, PROCESS_KEY_FROM_CODE)
+
+MAX_REMEMBERED_MALFORMED_KEYS = 256
+_warned_malformed_keys: "OrderedDict[Tuple[str, int], None]" = OrderedDict()
+# Reentrant because Python can run a finalizer, which can report a tool event, on a thread that already holds it.
+_warned_malformed_keys_lock = threading.RLock()
+
+
+def _reset_malformed_keys_lock_in_forked_child() -> None:
+    global _warned_malformed_keys_lock
+    _warned_malformed_keys_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_malformed_keys_lock_in_forked_child)
+
+
+def _is_first_malformed_use(setting: str, api_key: str) -> bool:
+    remembered = (setting, hash(api_key))
+    with _warned_malformed_keys_lock:
+        first_use = remembered not in _warned_malformed_keys
+        _warned_malformed_keys[remembered] = None
+        _warned_malformed_keys.move_to_end(remembered)
+        while len(_warned_malformed_keys) > MAX_REMEMBERED_MALFORMED_KEYS:
+            _warned_malformed_keys.popitem(last=False)
+    return first_use
+
+
+def key_is_usable(setting: str, api_key: str, validate: Callable[[str], None]) -> bool:
+    """Whether ``api_key`` passes ``validate``; when not, warns, without the key, that its usage is not recorded.
+
+    ``setting`` names where the key was set. One key warns once per setting,
+    until ``forget_malformed_keys(setting)``.
+    """
+    try:
+        validate(api_key)
+    except ValueError as reason:
+        if _is_first_malformed_use(setting, api_key):
+            limits_note = ""
+            if setting in _PROCESS_KEY_SETTINGS and env_flag_enabled(Config.ENV_CIRCUIT_BREAKER_ENABLED):
+                limits_note = ". Spending limits are not being updated either"
+            logger.warning(
+                "%s is malformed (%s); its usage is not being recorded until a valid key is set%s",
+                setting, reason, limits_note,
+            )
+        return False
+    return True
+
+
+def forget_malformed_keys(setting: str) -> None:
+    """A good key was set for ``setting``: the next malformed one warns again, even if it was warned about before."""
+    with _warned_malformed_keys_lock:
+        for remembered in [each for each in _warned_malformed_keys if each[0] == setting]:
+            del _warned_malformed_keys[remembered]

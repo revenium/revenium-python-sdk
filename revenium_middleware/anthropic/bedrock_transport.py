@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 
 from revenium_middleware._core.anthropic_stop_reasons import BEDROCK_CLAUDE_STOP_REASONS
 from revenium_middleware._core.bedrock_arns import bedrock_transport_flag_set
-from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts
+from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts, extract_thinking_token_count
 from revenium_middleware._core.call_ownership import (
     BEDROCK, claim_call_for_transport, has_open_callback, with_callback_metadata,
 )
@@ -205,6 +205,7 @@ def _emit_completion(
     completion_start_dt: Optional[datetime.datetime] = None,
     usage_metadata: Optional[Dict[str, Any]] = None,
     cache_creation_ttl_counts: Optional[Dict[str, int]] = None,
+    thinking_token_count: Optional[Dict[str, int]] = None,
     prompt_fields: Optional[Dict[str, Any]] = None,
     response_time_dt: Optional[datetime.datetime] = None,
     broke_off: bool = False,
@@ -263,7 +264,7 @@ def _emit_completion(
         "input_token_count": input_tokens,
         "provider": _PROVIDER_LABEL,
         "model_source": "ANTHROPIC",
-        "reasoning_token_count": 0,
+        **(thinking_token_count or {}),
         "request_time": request_time,
         "response_time": response_time,
         "completion_start_time": completion_start_time,
@@ -407,8 +408,8 @@ class _MeteredEventStream:
 
 class _StreamUsage:
     __slots__ = ("input_tokens", "output_tokens", "cache_read", "cache_creation",
-                 "cache_creation_ttl_counts", "stop_reason", "first_event_dt",
-                 "reply")
+                 "cache_creation_ttl_counts", "thinking_token_count", "stop_reason",
+                 "first_event_dt", "reply")
 
     def __init__(self, keep_text: bool = False) -> None:
         self.reply = StreamedReply(keep_text)
@@ -417,6 +418,7 @@ class _StreamUsage:
         self.cache_read = 0
         self.cache_creation = 0
         self.cache_creation_ttl_counts: Dict[str, int] = {}
+        self.thinking_token_count: Dict[str, int] = {}
         self.stop_reason: Optional[str] = None
         self.first_event_dt: Optional[datetime.datetime] = None
 
@@ -480,6 +482,7 @@ def _parse_invoke_chunk(event: Dict[str, Any], usage: _StreamUsage) -> None:
         delta_usage = payload.get("usage", {})
         if delta_usage.get("output_tokens") is not None:
             usage.output_tokens = delta_usage["output_tokens"]
+        usage.thinking_token_count = extract_thinking_token_count(delta_usage) or usage.thinking_token_count
         delta = payload.get("delta", {})
         if delta.get("stop_reason"):
             usage.stop_reason = delta["stop_reason"]
@@ -653,6 +656,7 @@ def _observe_response(
             completion_start_dt=usage.first_event_dt,
             usage_metadata=usage_metadata,
             cache_creation_ttl_counts=usage.cache_creation_ttl_counts,
+            thinking_token_count=usage.thinking_token_count,
             prompt_fields=_flagged_if_cut(
                 _captured_fields(operation_name, api_params, reply_source), usage.reply, broke_off),
             broke_off=broke_off,
@@ -673,6 +677,7 @@ def _observe_response(
         usage.cache_read = body_usage.get("cache_read_input_tokens", 0) or 0
         usage.cache_creation = body_usage.get("cache_creation_input_tokens", 0) or 0
         usage.cache_creation_ttl_counts = extract_cache_creation_ttl_counts(body_usage)
+        usage.thinking_token_count = extract_thinking_token_count(body_usage)
         usage.stop_reason = body.get("stop_reason")
         emit(usage, is_streamed=False, reply_source=body)
 

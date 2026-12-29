@@ -7,12 +7,14 @@ no metering event at all.
 import asyncio
 import datetime
 import gc
+import logging
 import threading
 import time
 import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import openai
 import pytest
 
 from revenium_middleware.openai import middleware as mw
@@ -376,3 +378,183 @@ class TestResponsesStreamFirstToken:
 
         assert len(sent) == 1
         assert sent[0]["time_to_first_token"] == 0
+
+
+class _ProviderStream:
+    """A provider's stream that serves ``items``, then ends or raises ``error``, and counts its closes.
+
+    It is its own iterator, so a wrapper that closes only what it iterates is counted too."""
+
+    def __init__(self, items, error=None):
+        self._items = iter(items)
+        self._error = error
+        self.closed = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        for item in self._items:
+            return item
+        raise self._error or StopIteration
+
+    def close(self):
+        self.closed += 1
+
+
+class _FailingMetadata(dict):
+    """A caller's ``usage_metadata`` that cannot be read, so the end-of-stream step fails; counts the tries.
+
+    Each error is a new one: a kept error's traceback would keep the stream wrapper alive."""
+
+    def __init__(self, error_type):
+        super().__init__()
+        self._error_type = error_type
+        self.tries = 0
+
+    def get(self, key, default=None):
+        self.tries += 1
+        raise self._error_type("SECRET")
+
+
+SYNC_STREAMS = pytest.mark.parametrize("wrap, items", [
+    (mw.handle_streaming_response, lambda: [make_usageless_chunk(0)]),
+    (mw.handle_streaming_responses, typed_events),
+], ids=["chat", "responses"])
+
+
+def _read_sync_chat(metadata):
+    wrapper = mw.handle_streaming_response(_ProviderStream([make_usageless_chunk(0)]), NOW, metadata, None)
+    assert len(list(wrapper)) == 1
+
+
+def _read_sync_responses(metadata):
+    wrapper = mw.handle_streaming_responses(_ProviderStream(typed_events()), NOW, metadata, None)
+    assert len(list(wrapper)) == len(typed_events())
+
+
+def _read_async_responses(metadata):
+    async def read():
+        wrapper = mw._wrap_async_responses_stream(FailingAsyncEventStream(typed_events()), NOW, metadata)
+        assert len([event async for event in wrapper]) == len(typed_events())
+    asyncio.run(read())
+
+
+READ_TO_THE_END = pytest.mark.parametrize(
+    "read", [_read_sync_chat, _read_sync_responses, _read_async_responses],
+    ids=["chat", "responses", "async_responses"])
+
+
+def _assert_only_the_error_type_is_logged(caplog, error_type):
+    assert [record.levelno for record in caplog.records
+            if error_type.__name__ in record.getMessage()] == [logging.ERROR]
+    assert "SECRET" not in caplog.text
+
+
+class TestFailureWhileMeteringTheEnd:
+    def test_a_chat_reply_the_end_step_cannot_read_still_ends_normally(self, caplog):
+        from .test_openai_sdk_entry_points import FakeOpenAI, sync_chat_create_stream
+
+        with patch.object(openai.Stream, "close", autospec=True) as close:
+            chunks = sync_chat_create_stream(FakeOpenAI(chat_finish_reason={"reason": "stop"}), None)
+            gc.collect()
+
+        assert chunks[0].choices[0].delta.content == "hi"
+        assert close.call_count == 1
+        assert "TypeError" in caplog.text
+        assert "unhashable" not in caplog.text
+
+    @SYNC_STREAMS
+    def test_a_stream_read_to_the_end_ends_normally(self, wrap, items, caplog):
+        provider, metadata = _ProviderStream(items()), _FailingMetadata(RuntimeError)
+
+        wrapper = wrap(provider, NOW, metadata, None)
+        assert len(list(wrapper)) == len(items())
+        del wrapper
+        gc.collect()
+
+        assert (provider.closed, metadata.tries) == (1, 1)
+        _assert_only_the_error_type_is_logged(caplog, RuntimeError)
+
+    @SYNC_STREAMS
+    def test_a_provider_error_reaches_the_caller(self, wrap, items, caplog):
+        provider, metadata = _ProviderStream(items(), ConnectionError("reset")), _FailingMetadata(RuntimeError)
+
+        with pytest.raises(ConnectionError):
+            list(wrap(provider, NOW, metadata, None))
+
+        assert (provider.closed, metadata.tries) == (1, 1)
+        _assert_only_the_error_type_is_logged(caplog, RuntimeError)
+
+    @SYNC_STREAMS
+    def test_the_callers_own_error_reaches_the_caller(self, wrap, items, caplog):
+        provider, metadata = _ProviderStream(items()), _FailingMetadata(RuntimeError)
+
+        with pytest.raises(LookupError):
+            with wrap(provider, NOW, metadata, None) as wrapper:
+                next(wrapper)
+                raise LookupError("the caller's own")
+
+        assert (provider.closed, metadata.tries) == (1, 1)
+        _assert_only_the_error_type_is_logged(caplog, RuntimeError)
+
+    def test_an_async_responses_stream_ends_normally(self, caplog):
+        provider, metadata = FailingAsyncEventStream(typed_events()), _FailingMetadata(RuntimeError)
+
+        async def read():
+            return [event async for event in mw._wrap_async_responses_stream(provider, NOW, metadata)]
+
+        assert len(asyncio.run(read())) == len(typed_events())
+        assert (provider.close_calls, metadata.tries) == (1, 1)
+        _assert_only_the_error_type_is_logged(caplog, RuntimeError)
+
+    def test_an_async_chat_stream_ends_normally(self, caplog):
+        provider = TestAsyncChatEarlyTermination.FakeAsyncStream([make_usageless_chunk(0)])
+        metadata = _FailingMetadata(RuntimeError)
+
+        async def read():
+            return [chunk async for chunk in mw._wrap_async_stream(provider, NOW, metadata)]
+
+        assert len(asyncio.run(read())) == 1
+        assert metadata.tries == 1
+        _assert_only_the_error_type_is_logged(caplog, RuntimeError)
+
+    def test_a_cancelled_async_responses_stream_stays_cancelled(self, caplog):
+        metadata = _FailingMetadata(RuntimeError)
+
+        async def cancelled_after_the_first_event():
+            yield typed_events()[0]
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+
+        async def read():
+            async for _ in mw._wrap_async_responses_stream(cancelled_after_the_first_event(), NOW, metadata):
+                pass
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(read())
+
+        assert metadata.tries == 1
+        _assert_only_the_error_type_is_logged(caplog, RuntimeError)
+
+    @SYNC_STREAMS
+    def test_an_interrupt_reaches_the_caller_and_the_call_is_not_metered_again(self, wrap, items):
+        metadata = _FailingMetadata(KeyboardInterrupt)
+
+        wrapper = wrap(_ProviderStream(items()), NOW, metadata, None)
+        with pytest.raises(KeyboardInterrupt):
+            list(wrapper)
+        del wrapper
+        gc.collect()
+
+        assert metadata.tries == 1
+
+    @READ_TO_THE_END
+    def test_a_cancellation_inside_the_end_step_reaches_the_caller(self, read):
+        metadata = _FailingMetadata(asyncio.CancelledError)
+
+        with pytest.raises(asyncio.CancelledError):
+            read(metadata)
+        gc.collect()
+
+        assert metadata.tries == 1

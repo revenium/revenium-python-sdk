@@ -26,14 +26,16 @@ from revenium_middleware._core import outcomes as _outcomes
 from revenium_middleware._core.config import (
     get_profitstream_base_url,
     get_revenium_address,
+    key_is_usable,
     outcome_address_is_configured,
+    refuse_characters_no_header_can_carry,
     revenium_address_from_usage_address,
 )
 from revenium_middleware._core.context import snapshot_metadata
 from revenium_middleware._core.json_safe import json_safe_record
 from revenium_middleware._core.metering import (
     _scoped_client_for,
-    current_client,
+    current_address,
     recorded_under,
     run_async_in_thread,
 )
@@ -115,16 +117,18 @@ class AgenticOutcomeSettings:
     outcomes follow it too, unless ``profitstream_base_url`` names another
     address or ``REVENIUM_PROFITSTREAM_BASE_URL`` is set, so a job and its
     outcome never land on two different addresses.
+
+    Neither key shows when the settings are printed.
     """
 
-    api_key: str
+    api_key: str = field(repr=False)
     meter_base_url: str = field(default_factory=get_revenium_address)
     profitstream_base_url: str = ""
     team_id: str = ""
     # When set, used to authenticate /profitstream/v2/api/jobs[/outcome] calls.
     # Falls back to api_key. Lets callers use a metering key (rev_mk_) for ingestion
     # and a write key (rev_sk_) for job/outcome control.
-    outcome_api_key: Optional[str] = None
+    outcome_api_key: Optional[str] = field(default=None, repr=False)
     outcome_retry_attempts: int = 10
     outcome_retry_initial_seconds: float = 2.0
     # Hard cap on any single retry sleep (also clamps server-supplied Retry-After).
@@ -175,6 +179,11 @@ class AgenticOutcomeClient:
     background delivery, with its timeouts, retries and outage buffer. A
     ``metering_client`` passed here sends the completions; ``http_client``
     serves jobs and outcomes only.
+
+    When ``settings.api_key`` holds a character an HTTP header cannot carry,
+    usage is not recorded, under any key, and one warning that never shows the
+    key says so. Job and outcome calls raise ``ValueError`` when their own key
+    does.
     """
 
     def __init__(
@@ -204,9 +213,9 @@ class AgenticOutcomeClient:
     def _usage_address(self) -> str:
         """Where this call's usage record goes: the SDK's current address when the settings follow it."""
         if self.settings._follows_sdk_address:
-            sdk_client = current_client()
-            if sdk_client is not None:
-                return revenium_address_from_usage_address(str(sdk_client.base_url))
+            address = current_address()
+            if address is not None:
+                return revenium_address_from_usage_address(address)
         return self.settings.meter_base_url
 
     def _outcome_address(self) -> str:
@@ -214,9 +223,17 @@ class AgenticOutcomeClient:
             return get_profitstream_base_url(metering_base_url=self._usage_address())
         return self.settings.profitstream_base_url
 
-    def _metering(self) -> ReveniumMetering:
+    def _usage_key_is_usable(self) -> bool:
+        return key_is_usable(
+            "The api_key in AgenticOutcomeSettings", self.settings.api_key or "", refuse_characters_no_header_can_carry
+        )
+
+    def _metering(self) -> Optional[ReveniumMetering]:
+        """The client completions are sent through; None, which sends nothing, when the usage key is malformed."""
         if self._metering_client is not None:
             return self._metering_client
+        if not self._usage_key_is_usable():
+            return None
         return _scoped_client_for(self.settings.api_key, _sdk_meter_base_url(self._usage_address()))
 
     # ------------------------------------------------------------------ completions
@@ -276,6 +293,8 @@ class AgenticOutcomeClient:
         tool_url = _tool_url(self._usage_address())
         if dry_run:
             _print_dry_run("POST", tool_url, payload)
+            return payload
+        if not self._usage_key_is_usable():
             return payload
         tool_event = {
             "url": tool_url,
@@ -354,7 +373,10 @@ class AgenticOutcomeClient:
         included, e.g.::
 
             {"executionStatus": "FAILED", "outcomeType": "UNSUCCESSFUL",
-             "outcomeReason": "Customer unreachable after three attempts"}
+             "outcomeReason": "CRM API timed out after three attempts"}
+
+        FAILED is for a run that broke. A run that finished without reaching its
+        goal is SUCCESS with UNSUCCESSFUL.
 
         outcomeReason is the prescribed field for a failure explanation — do not
         encode it inside metadata. It is read-only on the job resource itself,

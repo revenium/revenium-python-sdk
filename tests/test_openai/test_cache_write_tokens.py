@@ -10,10 +10,16 @@ the input count: the platform removes them itself for OpenAI-shaped rows.
 The fixture is the verified probe call: prompt 4,583, of which 4,580 written
 to the cache, 5 completion tokens.
 """
+import asyncio
+import json
+import logging
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from openai import AsyncOpenAI, OpenAI
 
+from revenium_middleware._core import json_safe
 from revenium_middleware.openai import middleware as mw
 
 from . import test_openai_sdk_entry_points as entry_points
@@ -24,7 +30,9 @@ from .test_openai_sdk_entry_points import (  # noqa: F401  payloads is a fixture
     STREAMED_RESPONSES,
     FakeOpenAI,
     async_chat_create,
+    async_chat_create_stream,
     async_responses_create,
+    async_responses_create_stream,
     payloads,
     sync_chat_create,
     sync_chat_create_stream,
@@ -251,6 +259,32 @@ def test_absent_or_null_cache_write_count_counts_as_zero(details, payloads, serv
     assert record["cache_creation_token_count"] == 0
 
 
+def test_a_streamed_call_with_a_nan_12h_share_finishes_and_records_the_write(
+    payloads, served_usage
+):
+    served_usage(
+        chat=chat_usage(
+            PROMPT,
+            COMPLETION,
+            {
+                "cached_tokens": 0,
+                "cache_write_tokens": WRITTEN,
+                "cache_creation_token_details": {
+                    "ephemeral_12h_input_tokens": float("nan")
+                },
+            },
+        )
+    )
+
+    chunks = sync_chat_create_stream(FakeOpenAI(), None)
+
+    assert chunks
+    record = the_one_record(payloads)
+    assert_write_taken_out_of_input(record)
+    assert record["output_token_count"] == COMPLETION
+    assert "cache_creation12h_token_count" not in record
+
+
 def test_cache_writes_above_the_prompt_clamp_input_at_zero():
     response = SimpleNamespace(
         id="chatcmpl-clamp",
@@ -353,3 +387,118 @@ def test_gateway_claude_under_an_alias_is_recorded_as_before(call, payloads, ser
     record = _record_for_gateway_usage_served_as("my-sonnet", call, payloads, served_usage, served_model)
 
     assert record["input_token_count"] == INPUT_RECORDED_BEFORE[call]
+
+
+NOT_FINITE = pytest.mark.parametrize("value", [float("nan"), float("inf")], ids=["nan", "infinity"])
+COUNTS_WITH_EVERY_FIELD = {
+    "input_token_count": 2000, "output_token_count": 200, "total_token_count": 5200,
+    "cache_read_token_count": 1000, "cache_creation_token_count": 3000, "reasoning_token_count": 150,
+    "cache_creation5m_token_count": 2000, "cache_creation1h_token_count": 1000,
+}
+# Where each count sits in a chat and a Responses usage, and what the record holds without it.
+# A write that is left out stays inside the input count: 5000, not 5000 - 3000.
+LEFT_OUT = {
+    "prompt": (("prompt_tokens",), ("input_tokens",), {"input_token_count": 0}),
+    "completion": (("completion_tokens",), ("output_tokens",), {"output_token_count": 0}),
+    "total": (("total_tokens",), ("total_tokens",), {"total_token_count": 0}),
+    "cached_read": (("prompt_tokens_details", "cached_tokens"), ("input_tokens_details", "cached_tokens"),
+                    {"cache_read_token_count": 0}),
+    "cache_write": (("prompt_tokens_details", "cache_write_tokens"), ("input_tokens_details", "cache_write_tokens"),
+                    {"cache_creation_token_count": 0, "input_token_count": 5000}),
+    "write_5m": (("cache_creation", "ephemeral_5m_input_tokens"), ("cache_creation", "ephemeral_5m_input_tokens"),
+                 {"cache_creation5m_token_count": None}),
+    "write_1h": (("cache_creation", "ephemeral_1h_input_tokens"), ("cache_creation", "ephemeral_1h_input_tokens"),
+                 {"cache_creation1h_token_count": None}),
+    "reasoning": (("completion_tokens_details", "reasoning_tokens"), ("output_tokens_details", "reasoning_tokens"),
+                  {"reasoning_token_count": 0}),
+}
+
+
+def _with_count(usage, path, value):
+    if len(path) == 1:
+        return {**usage, path[0]: value}
+    return {**usage, path[0]: {**usage[path[0]], path[1]: value}}
+
+
+def _fake_openai_with_count(bad, value):
+    parts = {"cache_creation": {"ephemeral_5m_input_tokens": 2000, "ephemeral_1h_input_tokens": 1000}}
+    chat = {**chat_usage(5000, 200, {"cached_tokens": 1000, "cache_write_tokens": 3000}), **parts,
+            "completion_tokens_details": {"reasoning_tokens": 150}}
+    responses = {**responses_usage(5000, 200, 1000, 3000), **parts, "output_tokens_details": {"reasoning_tokens": 150}}
+    chat_path, responses_path, _ = LEFT_OUT[bad]
+    return FakeOpenAI(chat_usage=_with_count(chat, chat_path, value),
+                      responses_usage=_with_count(responses, responses_path, value), chunked_json=True)
+
+
+@NOT_FINITE
+@pytest.mark.parametrize("bad", sorted(LEFT_OUT))
+@pytest.mark.parametrize("call", [sync_chat_create, async_chat_create, sync_chat_create_stream,
+                                  async_chat_create_stream, sync_responses_create, async_responses_create,
+                                  sync_responses_create_stream, async_responses_create_stream],
+                         ids=lambda c: c.__name__)
+def test_a_count_that_is_not_finite_is_left_out_and_every_other_count_recorded(call, bad, value, payloads):
+    seen = call(_fake_openai_with_count(bad, value), None)
+
+    assert seen
+    record = the_one_record(payloads)
+    assert {field: record.get(field) for field in COUNTS_WITH_EVERY_FIELD} == {
+        **COUNTS_WITH_EVERY_FIELD, **LEFT_OUT[bad][2]}
+    json.dumps(record, allow_nan=False)
+
+
+@pytest.mark.parametrize("bad", sorted(LEFT_OUT))
+def test_a_count_that_is_not_finite_is_warned_about(bad, payloads, caplog):
+    json_safe._warn_once.cache_clear()
+
+    with caplog.at_level(logging.WARNING, logger="revenium_middleware"):
+        sync_chat_create(_fake_openai_with_count(bad, float("nan")), None)
+
+    assert "was NaN or infinite and was not recorded" in caplog.text
+
+
+EMBEDDINGS_REQUEST = {"model": "text-embedding-3-small", "input": "hi", "encoding_format": "float"}
+
+
+def _serve_embeddings(usage):
+    body = {"object": "list", "model": "text-embedding-3-small", "usage": usage,
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.5]}]}
+    return httpx.MockTransport(lambda _request: httpx.Response(
+        200, headers={"content-type": "application/json"}, content=json.dumps(body)))
+
+
+def _embed(usage):
+    client = OpenAI(api_key="sk-test", http_client=httpx.Client(transport=_serve_embeddings(usage)))
+    return client.embeddings.create(**EMBEDDINGS_REQUEST)
+
+
+def _embed_async(usage):
+    client = AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=_serve_embeddings(usage)))
+    return asyncio.run(client.embeddings.create(**EMBEDDINGS_REQUEST))
+
+
+@NOT_FINITE
+@pytest.mark.parametrize("embed", [_embed, _embed_async], ids=["sync", "async"])
+@pytest.mark.parametrize("bad, recorded", [("prompt_tokens", (0, 8)), ("total_tokens", (8, 0))],
+                         ids=["prompt", "total"])
+def test_an_embeddings_count_that_is_not_finite_is_sent_as_zero_and_the_other_kept(bad, recorded, embed, value,
+                                                                                   payloads):
+    reply = embed({"prompt_tokens": 8, "total_tokens": 8, bad: value})
+
+    assert reply.data[0].embedding == [0.5]
+    record = the_one_record(payloads)
+    assert (record["input_token_count"], record["total_token_count"]) == recorded
+    json.dumps(record, allow_nan=False)
+
+
+def test_a_count_that_is_not_whole_is_recorded_as_before(payloads):
+    fake = FakeOpenAI(chat_usage=chat_usage(1000.5, 1000.5, {"cached_tokens": 1000.5}))
+
+    sync_chat_create(fake, None)
+    sync_chat_create_stream(fake, None)
+    _embed({"prompt_tokens": 1000.5, "total_tokens": 1000.5})
+
+    chat, streamed_chat, embeddings = payloads
+    for record in (chat, streamed_chat):
+        assert (record["input_token_count"], record["output_token_count"], record["total_token_count"],
+                record["cache_read_token_count"]) == (1000.5, 1000.5, 2001.0, 1000)
+    assert (embeddings["input_token_count"], embeddings["total_token_count"]) == (1000.5, 1000.5)

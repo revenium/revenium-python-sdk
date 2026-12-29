@@ -11,13 +11,15 @@ import subprocess
 import sys
 import textwrap
 import threading
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
+from leaked_key_parts import SCOPED_FAKE_KEY, leaked_key_parts
 
 import revenium_middleware._core as core
-from revenium_middleware._core import metering
+from revenium_middleware._core import config, metering
 from revenium_middleware._core.metering import _build_metering_client, get_client, metering_key
 from revenium_middleware._metering import APIConnectionError
 
@@ -72,6 +74,26 @@ def test_malformed_env_key_at_import_warns_and_runs_unmetered():
     assert "client-built-after-fix=True" in completed.stdout
     assert "malformed" in completed.stderr
     assert "MARKER123" not in completed.stdout + completed.stderr
+
+
+def test_an_import_setup_error_that_is_not_about_the_key_is_reported_as_such():
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("REVENIUM_") and not k.lower().endswith("_proxy")}
+    env["REVENIUM_METERING_API_KEY"] = SCOPED_FAKE_KEY
+    env["HTTPS_PROXY"] = "ftp://proxy.invalid"
+
+    completed = subprocess.run([sys.executable, "-c", "import revenium_middleware"], capture_output=True,
+                               text=True, timeout=120, env=env)
+
+    output = completed.stdout + completed.stderr
+    imported = completed.returncode == 0
+    reported = "Metering initialization failed" in output
+    called_malformed = "malformed" in output
+    leaked = leaked_key_parts(output)
+    assert imported
+    assert reported
+    assert not called_malformed
+    assert not leaked
 
 
 PADDED_KEY = "hak_padded_dummy"
@@ -170,6 +192,8 @@ def test_a_whitespace_only_env_key_logs_once_not_per_event(monkeypatch, caplog):
     monkeypatch.setattr(metering, "client", None)
     monkeypatch.setattr(core, "client", core.client)
     monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
     caplog.set_level(logging.WARNING, logger="revenium_middleware")
 
     results = [metering.process_client() for _event in range(3)]

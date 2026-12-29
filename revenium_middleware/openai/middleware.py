@@ -65,6 +65,7 @@ from revenium_middleware._core.perplexity_usage_metadata import (
 from revenium_middleware._core.cache_tokens import (
     billable_input_tokens,
     extract_cache_creation_ttl_counts,
+    finite_integer,
     openai_cache_write_tokens,
     prompt_folds_claude_cache,
     without_openai_cache_writes,
@@ -117,13 +118,27 @@ def _coerce_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
     if isinstance(value, Number):
-        return int(value)
+        count = finite_integer(value)
+        return default if count is None else count
     if isinstance(value, str):
         try:
             return int(value)
         except ValueError:
             return default
     return default
+
+
+def _sendable_count(
+    usage: object, name: str
+) -> Any:  # Any: the count goes on as the provider sent it, which can be a number, text or null
+    """The count as the provider sent it, or 0 for a float that is NaN or infinite, which could lose the whole record.
+
+    Only a float is checked, because JSON gives NaN and infinity in no other type.
+    """
+    value = getattr(usage, name)
+    if isinstance(value, float) and finite_integer(value, name) is None:
+        return 0
+    return value
 
 
 def _extract_cache_token_counts(usage: Any) -> Tuple[int, int]:
@@ -389,26 +404,26 @@ def extract_usage_data(response, operation_type: OperationType, request_time: st
 
     # Extract tokens based on operation type
     if operation_type == OperationType.EMBED:
-        input_tokens = response.usage.prompt_tokens
+        input_tokens = _sendable_count(response.usage, "prompt_tokens")
         output_tokens = 0  # Embeddings don't produce output tokens
-        total_tokens = response.usage.total_tokens
+        total_tokens = _sendable_count(response.usage, "total_tokens")
         stop_reason = "END"  # Embeddings always complete successfully
     else:  # CHAT (includes Responses API which is mapped to CHAT for backend compatibility)
         # Handle both Chat Completions and Responses API formats
         # Responses API uses input_tokens/output_tokens, Chat uses prompt_tokens/completion_tokens
         if hasattr(response.usage, 'input_tokens'):
             # Responses API format
-            gross_input_tokens = response.usage.input_tokens
-            output_tokens = response.usage.output_tokens
+            gross_input_tokens = _sendable_count(response.usage, "input_tokens")
+            output_tokens = _sendable_count(response.usage, "output_tokens")
         else:
             # Chat Completions format
-            gross_input_tokens = response.usage.prompt_tokens
-            output_tokens = response.usage.completion_tokens
+            gross_input_tokens = _sendable_count(response.usage, "prompt_tokens")
+            output_tokens = _sendable_count(response.usage, "completion_tokens")
         input_tokens = _billable_prompt_tokens(
             gross_input_tokens, response.usage, raw_model_name, cache_creation_token_count, cache_read_token_count
         )
 
-        total_tokens = response.usage.total_tokens
+        total_tokens = _sendable_count(response.usage, "total_tokens")
         output_tokens = _billed_output_tokens(
             provider, gross_input_tokens, output_tokens, total_tokens, reasoning_token_count
         )
@@ -418,7 +433,7 @@ def extract_usage_data(response, operation_type: OperationType, request_time: st
             openai_finish_reason = response.choices[0].finish_reason
             stop_reason = get_stop_reason(openai_finish_reason)
         else:
-            stop_reason = _responses_stop_reason(response)
+            stop_reason = _responses_stop_reason(response, served_by_perplexity=_sends_to_perplexity(client_instance))
 
     # Build unified usage data structure
     usage_data = {
@@ -1673,6 +1688,19 @@ def _observing_chunk(process_chunk, chunk):
         logger.warning("Could not meter a chat stream chunk (%s); the stream continues", type(error).__name__)
 
 
+def _metering_the_end(call_context, meter):
+    """Meter a stream that has ended without ever breaking the caller's read.
+
+    An error that leaves ``meter`` is logged by its type and that call is not
+    recorded. An interrupt or a cancellation is not caught: it goes on to the
+    caller.
+    """
+    try:
+        call_context.run(meter)
+    except Exception as error:
+        logger.error("Could not meter an OpenAI stream (%s); the call was not recorded", type(error).__name__)
+
+
 def _is_injected_usage_chunk(chunk, usage_chunk_is_callers):
     """Whether a chunk is the empty-choices usage chunk the middleware asked for
     on the caller's behalf, to hide from them. When the caller asked for usage
@@ -1788,8 +1816,8 @@ def handle_streaming_response(
         def _finalize(self):
             """Finalize the stream and log usage if not already done."""
             if not self._usage_logged:
-                self._call_context.run(self._log_usage)
                 self._usage_logged = True
+                _metering_the_end(self._call_context, self._log_usage)
             self._close_stream()
 
         def _close_stream(self):
@@ -1865,16 +1893,17 @@ def handle_streaming_response(
                 cache_creation_token_count, cache_read_token_count = _extract_cache_token_counts(
                     self.final_usage
                 )
+                gross_prompt_tokens = _sendable_count(self.final_usage, "prompt_tokens")
                 prompt_tokens = _billable_prompt_tokens(
-                    self.final_usage.prompt_tokens, self.final_usage, self.model,
+                    gross_prompt_tokens, self.final_usage, self.model,
                     cache_creation_token_count, cache_read_token_count,
                 )
-                total_tokens = self.final_usage.total_tokens
+                total_tokens = _sendable_count(self.final_usage, "total_tokens")
                 reasoning_token_count = _extract_reasoning_token_count(
                     self.final_usage
                 )
                 completion_tokens = _billed_output_tokens(
-                    provider, self.final_usage.prompt_tokens, self.final_usage.completion_tokens,
+                    provider, gross_prompt_tokens, _sendable_count(self.final_usage, "completion_tokens"),
                     total_tokens, reasoning_token_count,
                 )
                 reported_cost = _streamed_reported_cost(provider, self.final_usage)
@@ -2458,6 +2487,7 @@ class _ResponsesStreamMeter:
         self.usage = None
         self.status = None
         self.incomplete_details = None
+        self.output = None
         self._saw_event = False
         self._metered = False
         self._first_output_dt = None
@@ -2476,6 +2506,7 @@ class _ResponsesStreamMeter:
         self.usage = getattr(response, 'usage', None) or self.usage
         self.status = getattr(response, 'status', None) or self.status
         self.incomplete_details = getattr(response, 'incomplete_details', None) or self.incomplete_details
+        self.output = getattr(response, 'output', None) or self.output
         if self._background:
             self._track_background_job()
 
@@ -2521,7 +2552,7 @@ class _ResponsesStreamMeter:
         if self.response_id is None and self.failure is None:
             return
 
-        self._call_context.run(self._send_under_its_own_job)
+        _metering_the_end(self._call_context, self._send_under_its_own_job)
 
     def _send_under_its_own_job(self):
         with _outside_the_pollers_job() if self._background else contextlib.nullcontext():
@@ -2539,6 +2570,7 @@ class _ResponsesStreamMeter:
                     system_fingerprint=None,
                     status=self.status,
                     incomplete_details=self.incomplete_details,
+                    output=self.output,
                 ),
                 OperationType.CHAT,
                 self._request_time_dt,
@@ -2875,7 +2907,7 @@ def _wrap_async_stream(stream, request_time_dt, usage_metadata, client_instance=
                     )
                 self._reply = None
             except Exception as e:
-                logger.error("Async stream metering error: %s", e)
+                logger.error("Async stream metering error: %s", type(e).__name__)
 
     claim_call_for_transport(OPENAI)
     if is_raw_response(stream):
@@ -2902,6 +2934,10 @@ def async_create_wrapper(wrapped, instance, args, kwargs):
     usage_chunk_is_callers = False
     if stream:
         kwargs, usage_chunk_is_callers = _streamed_chat_request(instance, kwargs)
+        # Claimed here, in the caller's task: langchain-openai awaits the request through
+        # asyncio.wait_for, which before Python 3.12 runs it in a task of its own, where a
+        # claim would not reach a LangChain run that is streaming this model's answer.
+        claim_call_for_transport(OPENAI)
 
     metering_client = current_client()
 

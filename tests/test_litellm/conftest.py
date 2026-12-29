@@ -5,6 +5,7 @@ Pytest configuration and fixtures for revenium-python-sdk LiteLLM tests.
 import pytest
 import asyncio
 import warnings
+from types import SimpleNamespace
 
 
 @pytest.fixture(autouse=True)
@@ -76,3 +77,24 @@ def cleanup_litellm_async_clients():
     except Exception:
         # Best effort cleanup - don't fail tests if cleanup fails
         pass
+
+
+@pytest.fixture(scope="function")
+def compacting_upstream(monkeypatch):
+    """LiteLLM set up to compact a long conversation itself, with a summary model on a local upstream."""
+    import litellm
+    from litellm.proxy import proxy_server
+
+    from . import fake_compacting_upstream, fake_openai_upstream
+
+    server = fake_compacting_upstream.start_compacting_upstream()
+    api_base = fake_openai_upstream.api_base(server)
+    summary_model = "openai/" + fake_compacting_upstream.SUMMARY_MODEL
+    monkeypatch.setenv("OPENAI_BASE_URL", api_base)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setitem(proxy_server.general_settings, "context_management_summary_model", summary_model)
+    yield SimpleNamespace(api_base=api_base, models_called=server.models_called)
+    server.shutdown()
+    server.server_close()

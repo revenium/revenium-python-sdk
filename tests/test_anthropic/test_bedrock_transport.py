@@ -51,14 +51,14 @@ def streaming_body(payload: dict):
     return StreamingBody(io.BytesIO(raw), len(raw))
 
 
-def invoke_model_response(request_id="req-invoke-1", stop_reason="end_turn"):
+def invoke_model_response(request_id="req-invoke-1", stop_reason="end_turn", usage_details=None):
     return {
         "ResponseMetadata": {"RequestId": request_id},
         "body": streaming_body({
             "id": "msg_native",
             "model": "claude-3-5-sonnet",
             "stop_reason": stop_reason,
-            "usage": {"input_tokens": 12, "output_tokens": 7},
+            "usage": {"input_tokens": 12, "output_tokens": 7, **(usage_details or {})},
         }),
     }
 
@@ -72,13 +72,13 @@ def converse_response(request_id="req-converse-1", stop_reason="end_turn"):
     }
 
 
-def anthropic_chunks(stop_reason="end_turn"):
+def anthropic_chunks(stop_reason="end_turn", usage_details=None):
     events = [
         {"type": "message_start",
          "message": {"usage": {"input_tokens": 15, "cache_read_input_tokens": 4,
                                "cache_creation_input_tokens": 0}}},
         {"type": "content_block_delta", "delta": {"text": "hi"}},
-        {"type": "message_delta", "usage": {"output_tokens": 6},
+        {"type": "message_delta", "usage": {"output_tokens": 6, **(usage_details or {})},
          "delta": {"stop_reason": stop_reason}},
         {"type": "message_stop",
          "amazon-bedrock-invocationMetrics": {"inputTokenCount": 15,
@@ -87,10 +87,10 @@ def anthropic_chunks(stop_reason="end_turn"):
     return [{"chunk": {"bytes": json.dumps(e).encode("utf-8")}} for e in events]
 
 
-def invoke_stream_response(request_id="req-stream-1", stop_reason="end_turn"):
+def invoke_stream_response(request_id="req-stream-1", stop_reason="end_turn", usage_details=None):
     return {
         "ResponseMetadata": {"RequestId": request_id},
-        "body": iter(anthropic_chunks(stop_reason)),
+        "body": iter(anthropic_chunks(stop_reason, usage_details)),
     }
 
 
@@ -356,6 +356,31 @@ class TestPayloadContract:
         _, args = payloads[0]
         assert (args["provider"], args["model_source"]) == ("Bedrock", "ANTHROPIC")
         assert args["is_streamed"] is (operation in bt._STREAMING_OPERATIONS)
+
+    @pytest.mark.parametrize("details, recorded", [
+        ({"output_tokens_details": {"thinking_tokens": 5}}, {"reasoning_token_count": 5}),
+        ({"output_tokens_details": {"thinking_tokens": 0}}, {"reasoning_token_count": 0}),
+        ({}, {}),
+    ], ids=["thinking", "reported-zero", "not-reported"])
+    @pytest.mark.parametrize("operation, response", [
+        ("InvokeModel", invoke_model_response),
+        ("InvokeModelWithResponseStream", invoke_stream_response),
+    ])
+    def test_an_invoke_records_the_thinking_tokens_claude_reports(
+            self, transport_on, operation, response, details, recorded):
+        [(_, args)] = self._emit_and_capture(operation, response(usage_details=details))
+
+        assert {name: count for name, count in args.items() if name == "reasoning_token_count"} == recorded
+        assert args["output_token_count"] == {"InvokeModel": 7, "InvokeModelWithResponseStream": 6}[operation]
+
+    @pytest.mark.parametrize("operation, response", [
+        ("Converse", converse_response),
+        ("ConverseStream", converse_stream_response),
+    ])
+    def test_a_converse_call_leaves_the_thinking_count_out(self, transport_on, operation, response):
+        [(_, args)] = self._emit_and_capture(operation, response())
+
+        assert "reasoning_token_count" not in args
 
     def test_stream_payload_uses_aws_request_id(self):
         with patch.dict("os.environ", {"REVENIUM_BEDROCK_TRANSPORT": "1"}):

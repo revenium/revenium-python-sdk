@@ -574,3 +574,12 @@ def test_an_interrupted_xai_stream_is_recorded_with_zero_tokens_and_no_cost(payl
     assert record["provider"] == "XAI"
     assert record["output_token_count"] == 0
     assert "total_cost" not in record
+
+
+@pytest.mark.parametrize("prompt, output", [(5000, 350), (float("nan"), 200)], ids=["ordinary", "nan_prompt"])
+def test_xai_output_is_not_worked_out_from_a_prompt_that_is_not_finite(prompt, output, payloads):
+    usage = xai_chat_usage(prompt, 200, 5350, reasoning=150)
+
+    sync_chat_create(FakeXAI(chat_usage=usage, chunked_json=True), None)
+
+    assert the_one_record(payloads)["output_token_count"] == output

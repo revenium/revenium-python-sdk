@@ -1133,6 +1133,7 @@ class TestAnApplicationInferenceProfileArnAndNovaAreNettedOnEveryLeg:
 MANTLE_HIT = {"input_tokens": 25, "output_tokens": 18, "cache_read_input_tokens": 5742}
 MANTLE_WRITE = {"input_tokens": 23, "output_tokens": 18, "cache_creation_input_tokens": 5742}
 RUNTIME_GPT_PROMPT, RUNTIME_GPT_READ = 4830, 4828
+COUNTED_FIELDS = PRICED_FIELDS + ("output_token_count", "total_token_count")
 
 
 def mantle_claude_usage(reported):
@@ -1148,7 +1149,7 @@ def runtime_gpt_usage():
     )
 
 
-async def rows_of_every_integration(guardrail, submit, provider, model, usage):
+async def rows_of_every_integration(guardrail, submit, provider, model, usage, fields=PRICED_FIELDS):
     """The same call as the guardrail's two hooks, the deprecated callback and the client meter it."""
     await guardrail.async_post_call_success_hook(
         data=guardrail_data(stream=False, model="caller-alias", custom_llm_provider=provider,
@@ -1165,7 +1166,7 @@ async def rows_of_every_integration(guardrail, submit, provider, model, usage):
         client_row(provider, model, usage(), litellm_model_name=provider + "/" + model),
     ]
     assert len(rows) == 4
-    return [priced(row) for row in rows]
+    return [{field: row[field] for field in fields} for row in rows]
 
 
 class TestClaudeOnTheBedrockMantleProviderIsNettedInEveryIntegration:
@@ -1234,7 +1235,10 @@ class TestBedrockRuntimeRoutesToGptAndGrokCountACachedReadOnce:
         BEDROCK_MANTLE_ROUTE_GPT,
         "chat_completions/openai.gpt-5.6-luna",
         "openai/openai.gpt-5.6-luna",
-    ], ids=["mantle-route", "in-region-id-chat-completions", "in-region-id-openai-route"])
+        "chat_completions/xai.grok-4.6",
+        "openai/xai.grok-4.6",
+    ], ids=["mantle-route", "in-region-gpt-chat-completions", "in-region-gpt-openai-route",
+            "in-region-grok-chat-completions", "in-region-grok-openai-route"])
     async def test_a_call_the_platform_prices_from_a_mantle_row_stays_gross(self, guardrail, submit, model):
         rows = await rows_of_every_integration(guardrail, submit, "bedrock", model, runtime_gpt_usage)
 
@@ -1242,6 +1246,72 @@ class TestBedrockRuntimeRoutesToGptAndGrokCountACachedReadOnce:
             "input_token_count": RUNTIME_GPT_PROMPT, "cache_read_token_count": RUNTIME_GPT_READ,
             "cache_creation_token_count": 0,
         }] * 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [
+        "openai.gpt-5.6-luna", "openai.gpt-6-sol", "converse/openai.gpt-5.4",
+        "converse/xai.grok-4.3", "converse/xai.grok-4.6", "converse/xai.grok-4.7",
+    ])
+    async def test_an_in_region_id_on_converse_keeps_the_read_and_loses_the_write(self, guardrail, submit, model):
+        """Converse folds both into the prompt count: the platform takes out the read, so only the write comes out here."""
+        rows = await rows_of_every_integration(
+            guardrail, submit, "bedrock", model, bedrock_converse_usage, COUNTED_FIELDS)
+
+        assert [{field: row[field] for field in PRICED_FIELDS} for row in rows] == [{
+            "input_token_count": ROUTE_INPUT + ROUTE_READ, "cache_read_token_count": ROUTE_READ,
+            "cache_creation_token_count": ROUTE_WRITE,
+        }] * 4
+        for row in rows:
+            assert (row["total_token_count"] - row["output_token_count"]
+                    == row["input_token_count"] + row["cache_creation_token_count"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["openai.gpt-6-sol", "converse/xai.grok-4.7"])
+    async def test_a_write_equal_to_the_read_is_left_out_of_the_total(self, guardrail, submit, model):
+        rows = await rows_of_every_integration(
+            guardrail, submit, "bedrock", model, lambda: bedrock_converse_usage(12, 2000, 2000), COUNTED_FIELDS)
+
+        assert rows == [{
+            "input_token_count": 2012, "cache_read_token_count": 2000, "cache_creation_token_count": 2000,
+            "output_token_count": 5, "total_token_count": 2017,
+        }] * 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["chat_completions/xai.grok-4.7", "openai/openai.gpt-6-sol"])
+    async def test_reasoning_tokens_outside_the_output_do_not_hide_the_read(self, guardrail, submit, model):
+        def usage():
+            reported = runtime_gpt_usage()
+            reported.total_tokens += 2
+            return reported
+
+        rows = await rows_of_every_integration(guardrail, submit, "bedrock", model, usage, COUNTED_FIELDS)
+
+        assert rows == [{
+            "input_token_count": 4830, "cache_read_token_count": 4828, "cache_creation_token_count": 0,
+            "output_token_count": 40, "total_token_count": 4870,
+        }] * 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["chat_completions/xai.grok-4.7", "openai/openai.gpt-6-sol"])
+    async def test_a_missing_total_is_built_from_the_recorded_counts(self, guardrail, submit, model):
+        def usage():
+            reported = runtime_gpt_usage()
+            reported.total_tokens = 0
+            return reported
+
+        rows = await rows_of_every_integration(guardrail, submit, "bedrock", model, usage, COUNTED_FIELDS)
+
+        assert [(row["input_token_count"], row["total_token_count"]) for row in rows] == [(4830, 4870)] * 4
+
+    @pytest.mark.parametrize("reported_total", [112, 0])
+    def test_a_failed_in_region_call_keeps_the_read_in_its_input(self, reported_total):
+        usage = SimpleNamespace(prompt_tokens=100, completion_tokens=10, total_tokens=reported_total,
+                                prompt_tokens_details=SimpleNamespace(cached_tokens=40))
+        row = callback_failure(base_kwargs(model="converse/xai.grok-4.6", custom_llm_provider="bedrock"),
+                               SimpleNamespace(id="chatcmpl-failed", usage=usage))
+
+        assert [row[field] for field in PRICED_FIELDS] == [100, 40, 0]
+        assert row["total_token_count"] == 110
 
 
 class TestAnArnOnV1MessagesIsNetted:

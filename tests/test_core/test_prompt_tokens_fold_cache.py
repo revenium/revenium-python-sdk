@@ -90,25 +90,17 @@ def test_bedrock_routes_whose_usage_litellm_does_not_fold_keep_the_claude_rule(m
     pytest.param("converse/us.xai.grok-4.7", id="grok-converse"),
     pytest.param("chat_completions/global.openai.gpt-5.6-luna", id="gpt-5.6-global-profile"),
     pytest.param("chat_completions/xai.grok-4.7", id="grok-in-region"),
+    pytest.param("chat_completions/openai.gpt-5.6-luna", id="gpt-in-region-chat-completions"),
+    pytest.param("openai/openai.gpt-5.6-luna", id="gpt-in-region-openai-route"),
+    pytest.param("bedrock/chat_completions/openai.gpt-5.6-luna", id="gpt-in-region-provider-prefixed"),
+    pytest.param("chat_completions/OPENAI.gpt-5.6-luna", id="gpt-in-region-upper-case"),
+    pytest.param("chat_completions/openai.gpt-oss-120b-1:0", id="gpt-oss-in-region"),
 ])
 @requires_litellm
-def test_every_bedrock_runtime_route_to_gpt_and_grok_is_netted(model):
-    """These models are priced from one catalog row whichever route served them (BACK-6110)."""
+def test_every_bedrock_runtime_route_to_gpt_and_grok_folds(model):
+    """LiteLLM counts the read inside the prompt on these routes, whoever takes it out."""
     assert prompt_tokens_fold_cache({"custom_llm_provider": "bedrock", "model": model}) is True
     assert prompt_tokens_fold_cache({"custom_llm_provider": "bedrock", "litellm_model_name": model}) is True
-
-
-@pytest.mark.parametrize("model", [
-    pytest.param("chat_completions/openai.gpt-5.6-luna", id="chat-completions"),
-    pytest.param("openai/openai.gpt-5.6-luna", id="openai-route"),
-    pytest.param("bedrock/chat_completions/openai.gpt-5.6-luna", id="provider-prefixed"),
-    pytest.param("chat_completions/OPENAI.gpt-5.6-luna", id="upper-case"),
-    pytest.param("chat_completions/openai.gpt-oss-120b-1:0", id="gpt-oss"),
-])
-@requires_litellm
-def test_an_in_region_openai_id_on_those_routes_stays_gross_for_the_platform_to_net(model):
-    """It is priced from the ``bedrock_mantle/openai.*`` row, whose read the platform takes out."""
-    assert prompt_tokens_fold_cache({"custom_llm_provider": "bedrock", "model": model}) is False
 
 
 @pytest.mark.parametrize("model", [

@@ -36,8 +36,8 @@ class StreamMeter:
 
     ``on_complete`` receives a response-shaped summary, so non-streamed extraction reads it
     unchanged: ``usage`` and one choice with the last ``finish_reason`` for a chat stream, or
-    ``usage``, ``status`` and ``incomplete_details`` of the terminal event's response for a
-    Responses stream.
+    ``usage``, ``status``, ``incomplete_details`` and ``output`` of the terminal event's response
+    for a Responses stream.
     """
 
     def __init__(self, on_complete: MeterCallback):
@@ -93,6 +93,7 @@ class StreamMeter:
                 usage=self._usage,
                 status=getattr(self._terminal_response, 'status', None),
                 incomplete_details=getattr(self._terminal_response, 'incomplete_details', None),
+                output=getattr(self._terminal_response, 'output', None),
                 choices=[],
             )
         return SimpleNamespace(usage=self._usage, choices=[SimpleNamespace(finish_reason=self._finish_reason)])

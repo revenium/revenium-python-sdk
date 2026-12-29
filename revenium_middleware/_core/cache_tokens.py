@@ -5,8 +5,9 @@ Cache token fields differ by provider surface:
 - Anthropic-style: top-level ``cache_read_input_tokens`` / ``cache_creation_input_tokens``,
   plus the nested per-TTL breakdown under ``cache_creation``.
 - OpenAI-style: nested ``prompt_tokens_details.cached_tokens`` for reads and
-  ``cache_write_tokens`` (``input_tokens_details`` on the Responses API) for
-  writes, both counted inside the prompt.
+  ``cache_write_tokens`` for writes, both counted inside the prompt. The
+  Responses API nests them in ``input_tokens_details``, whose read, in this
+  module, only ``responses_cache_read_tokens`` returns.
 
 See BACK-2391 for the history of this bug class (hardcoded/zeroed cache-token
 fields recurring across multiple emitters) and BACK-1925 for the LiteLLM
@@ -17,9 +18,12 @@ import threading
 from numbers import Number
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
+from revenium_middleware._core.json_safe import _warn_once
 from revenium_middleware._core.package_versions import installed_version, release_of
 
 logger = logging.getLogger("revenium_middleware")
+
+_COUNT_NOT_FINITE = "was NaN or infinite and was not recorded"
 
 
 class CacheTokens(NamedTuple):
@@ -98,13 +102,24 @@ def openai_cache_write_tokens(usage: Any) -> int:
     return 0
 
 
+def responses_cache_read_tokens(usage: Any) -> int:
+    """The cache read a Responses usage reports inside its ``input_tokens``, or 0.
+
+    Apart from ``extract_cache_tokens`` because its callers would report this
+    read without knowing whether the input beside it must still hold it.
+    """
+    cached = _optional_token_count(_get(usage, "input_tokens_details"), "cached_tokens")
+    return max(cached or 0, 0)
+
+
 def without_openai_cache_writes(prompt_tokens: int, usage: Any) -> int:
     """``prompt_tokens`` less the OpenAI cache write it contains, never below 0.
 
     Cache reads stay in: the platform removes them itself for OpenAI-shaped
-    rows (see ``billable_input_tokens``). The one exception is Bedrock's
-    OpenAI-compatible runtime routes, whose read ``billable_input_tokens``
-    removes (``_BEDROCK_OPENAI_SHAPED_ROUTES``, BACK-6110).
+    rows (see ``billable_input_tokens``). The exception is every other id than
+    an in-Region GPT or Grok one on Bedrock's OpenAI-compatible runtime routes,
+    whose read ``billable_input_tokens`` removes
+    (``_BEDROCK_OPENAI_SHAPED_ROUTES``, BACK-6110).
     """
     written = openai_cache_write_tokens(usage)
     if not prompt_tokens or not written:
@@ -133,22 +148,21 @@ def billable_input_tokens(
     provider, they are taken out twice: hypercurrent's
     ``AICompletionMetricProcessor.normalizeCacheOverlap`` subtracts
     ``cacheReadTokenCount`` from ``inputTokenCount`` itself for catalog models
-    whose provider is OPENAI, GROQ, XAI, AZURE or GEMINI -- its documented
-    invariant is that the stored input count is gross -- and clamps a negative
-    result to zero, which prices the whole input leg at nothing. A mirror of
+    whose provider is OPENAI, GROQ, XAI, AZURE or GEMINI (many Gemini names are
+    priced from a ``vertex_ai-language-models`` row instead) -- its documented
+    invariant is that the stored input count is gross -- so an input sent
+    without its read is charged for too few tokens, unless it is smaller than
+    the read, which the platform then prices as sent. A mirror of
     that provider set lives in isotope's ``AiMetricsCosted`` SQL. Anthropic is
     deliberately absent from both, which is why the SDK must remove Claude's
     overlap itself, exactly once per record: here for the LiteLLM rows (client
     and gateway), for direct Anthropic and for Claude on Bedrock or Vertex AI,
     and through ``prompt_folds_claude_cache`` for the OpenAI client's records
     of a gateway serving Claude. On Bedrock the cache is also removed for every
-    call whose usage LiteLLM built with a conversion that counts it inside the
-    prompt, whatever the model is called (``prompt_tokens_fold_cache``). That
-    includes the one OpenAI-shaped case removed here: GPT and Grok on Bedrock's
-    OpenAI-compatible runtime routes, priced from a ``bedrock_converse`` row the
-    platform does not net (``_BEDROCK_OPENAI_SHAPED_ROUTES``, BACK-6110). If the
-    platform starts netting those rows, that case must go in the same release.
-    Every other model's prompt count is reported exactly as LiteLLM built it.
+    call ``prompt_tokens_fold_cache`` answers True for, whatever the model is
+    called, except the read of an in-Region GPT or Grok id, which callers leave
+    in through ``cache_read_the_sdk_takes_out``. Every other model's prompt count is
+    reported exactly as LiteLLM built it.
 
     A count that comes out negative contradicts the cache counts reported
     beside it, so it is reported unchanged and said out loud rather than
@@ -158,14 +172,18 @@ def billable_input_tokens(
         return prompt_tokens
     billable = prompt_tokens - cache_read_tokens - cache_creation_tokens
     if billable < 0:
-        logger.warning(
-            "Usage counts contradict each other: prompt_tokens %s is smaller than "
-            "the cache tokens reported inside it (read %s, creation %s); reporting "
-            "the prompt count unchanged",
-            prompt_tokens, cache_read_tokens, cache_creation_tokens,
-        )
+        warn_usage_counts_contradict(prompt_tokens, cache_read_tokens, cache_creation_tokens)
         return prompt_tokens
     return billable
+
+
+def warn_usage_counts_contradict(prompt_tokens: int, cache_read_tokens: int, cache_creation_tokens: int) -> None:
+    logger.warning(
+        "Usage counts contradict each other: the prompt count %s is smaller than "
+        "the cache tokens reported inside it (read %s, creation %s); not taking "
+        "the cache read out of it",
+        prompt_tokens, cache_read_tokens, cache_creation_tokens,
+    )
 
 
 ANTHROPIC_MESSAGES_CALL_TYPE = "anthropic_messages"
@@ -177,15 +195,16 @@ ANTHROPIC_MESSAGES_CALL_TYPE = "anthropic_messages"
 # removes: here for direct Anthropic, and in ``_CLAUDE_HOSTING_PROVIDERS``
 # for Claude on Bedrock and Vertex AI, plus the Bedrock conversions that build
 # the same shape whatever the model is named. The only OpenAI-shaped overlap
-# removed is the read on ``_BEDROCK_OPENAI_SHAPED_ROUTES``.
+# removed is the read on ``_BEDROCK_OPENAI_SHAPED_ROUTES``, unless the id is an
+# in-Region GPT or Grok one.
 _CACHE_FOLDING_PROVIDERS = frozenset({"anthropic", "anthropic_text"})
 
 # Providers that fold the same way when the model they serve is Claude, or, on
 # Bedrock, when LiteLLM's own routing picked a conversion that folds: its Vertex
 # AI Claude route and its Bedrock Converse, invoke-Nova and invoke-Anthropic
 # conversions all build ``prompt_tokens`` as uncached input plus cache read plus
-# cache write. Gemini on Vertex AI is reported gross by Google and netted by the
-# platform.
+# cache write. Gemini on Vertex AI is reported gross by Google and left as
+# LiteLLM built it, though the platform nets only some Gemini rows.
 #
 # ``bedrock_mantle`` is LiteLLM's second name for Bedrock's Mantle endpoint
 # (``bedrock/mantle/<model>`` reports ``bedrock``). Only Claude is netted there:
@@ -321,10 +340,10 @@ def prompt_tokens_fold_cache(*sources):
     by name, and any other model is folded when LiteLLM's own routing for it
     builds usage with a conversion that counts the cache inside the prompt
     (BACK-5780): an application inference profile ARN, Nova, and the
-    OpenAI-compatible runtime routes unless the id is an in-Region ``openai.*``
-    one (BACK-6110). On ``bedrock_mantle`` only Claude is folded. The model is the
-    first top-level ``model`` or ``litellm_model_name`` on any source, both
-    filled by LiteLLM with the deployment it called. The caller's alias, in the
+    OpenAI-compatible runtime routes (BACK-6110). ``cache_read_the_sdk_takes_out``
+    then says whether the read comes out here. On ``bedrock_mantle`` only Claude is
+    folded. The model is the first top-level ``model`` or ``litellm_model_name`` on
+    any source, both filled by LiteLLM with the deployment it called. The caller's alias, in the
     request body, its metadata or a gateway's non-streamed ``response.model``,
     is never handed in by a gateway hook, so it cannot turn a Gemini
     or Bedrock Mantle GPT deployment's count into a netted one.
@@ -357,21 +376,131 @@ _BEDROCK_CONVERSE_ROUTES = frozenset({"converse", "converse_like"})
 # LiteLLM's OpenAI-compatible routes to Bedrock's runtime endpoint: its default
 # for GPT 5.6 and, from 1.110, Grok, and the ``chat_completions/`` and
 # ``openai/`` prefixes. They report the cache read inside ``prompt_tokens`` the
-# way OpenAI does, but the platform prices these models from the same catalog
-# row as their Converse calls, which arrive net, so it cannot net one and not
-# the other: the read comes out here (BACK-6110).
+# way OpenAI does. For every id but an in-Region GPT or Grok one the read comes
+# out here, so that these calls and the model's Converse calls are recorded in
+# one form (BACK-6110).
 _BEDROCK_OPENAI_SHAPED_ROUTES = frozenset({"chat_completions", "openai"})
 _OPENAI_SHAPED = "openai"
 
-# An in-Region OpenAI id (``openai.gpt-5.6-luna``, no ``us.`` or ``global.``
-# profile) has no catalog row of its own: the platform prices it from the
-# ``bedrock_mantle/openai.*`` row and nets the read there (hypercurrent's
-# ``CachePoolShape.isOpenAiOnMantle``), so it stays gross here.
-_IN_REGION_OPENAI_ID_PREFIX = "openai."
+# An in-Region GPT or Grok id (``openai.gpt-5.6-luna``, no ``us.`` or ``global.``) on the
+# platform's own price list is priced from its ``bedrock_mantle/`` row or from a
+# ``bedrock_converse`` row of its own. The platform takes the read out on both when the
+# row has a cached price (hypercurrent's ``CachePoolShape``), on the second only when
+# the total proves that the input holds it. A price the customer set comes first, and
+# its provider decides: when it has a cached price, the read comes out under OpenAI and
+# stays in under Amazon.
+_BEDROCK_PROVIDERS = frozenset({"bedrock", "bedrock_mantle"})
+_IN_REGION_OPENAI_SHAPED_ID_PREFIXES = ("openai.", "xai.")
 
 
 def _platform_nets_the_read(model: str) -> bool:
-    return model.rsplit("/", 1)[-1].lower().startswith(_IN_REGION_OPENAI_ID_PREFIX)
+    return model.rsplit("/", 1)[-1].lower().startswith(_IN_REGION_OPENAI_SHAPED_ID_PREFIXES)
+
+
+# Stands in for hypercurrent's ``READ_INSIDE_INPUT_CACHE_PROVIDERS``, which goes
+# by the provider of the catalog row a model is priced from; only LiteLLM's
+# provider name is known here. ``gemini`` is on that list and left out of this
+# one: many Gemini names are priced from a ``vertex_ai-language-models`` row,
+# whose read the platform leaves in. ``openai`` also names self-hosted servers,
+# so there the model decides (``_litellm_lists_as_openai``).
+_READ_INSIDE_INPUT_PROVIDERS = frozenset({"azure", "groq", "xai"})
+
+
+def _litellm_lists_as_openai(model: str) -> bool:
+    """Whether the price list LiteLLM loaded has ``model``, less its route prefix, as OpenAI's own.
+
+    A price set in a deployment's ``litellm_params`` is filed under the prefixed
+    name and the deployment's id, so it does not normally answer here. A missing
+    name is not logged, because it is normal for a self-hosted model.
+    """
+    try:
+        from litellm import model_cost
+    except ImportError:
+        return False
+    for route in ("openai/", "responses/"):
+        if model.startswith(route):
+            model = model[len(route):]
+    return _get(model_cost.get(model), "litellm_provider") == "openai"
+
+
+def platform_takes_out_the_read(*sources) -> bool:
+    """Whether this call is recorded with the cache read inside its input.
+
+    That is the form the platform expects on this provider's own price rows.
+    ``sources`` are the ones handed to ``prompt_tokens_fold_cache`` for the same
+    call. False means not known, not priced as sent: the platform can also
+    take the read out for some Gemini names, for OpenAI names LiteLLM does not
+    list, and for a cross-Region GPT or Grok id or a Kimi id on Bedrock whose
+    total proves that the input holds it. This function does not cover those.
+    Do not negate this to decide that the SDK may take the read out.
+    """
+    provider = serving_provider(*sources)
+    model = str(_first_named_model(sources) or "")
+    if provider == "openai":
+        return _litellm_lists_as_openai(model)
+    if provider in _BEDROCK_PROVIDERS:
+        return _platform_nets_the_read(model)
+    return provider in _READ_INSIDE_INPUT_PROVIDERS
+
+
+def cache_read_the_sdk_takes_out(
+    cache_read_tokens: int,
+    *sources: Any,  # Any: LiteLLM hands in dicts, its own objects or None, with no shared type
+) -> int:
+    """The part of a cache read that ``billable_input_tokens`` may take out of the prompt count.
+
+    Args:
+        cache_read_tokens: The cache read reported for the call.
+        *sources: The ones handed to ``prompt_tokens_fold_cache`` for the same call.
+
+    Returns:
+        0 for an in-Region GPT or Grok id on Bedrock, whose read is left to the
+        platform, otherwise ``cache_read_tokens``.
+    """
+    if serving_provider(*sources) in _BEDROCK_PROVIDERS and platform_takes_out_the_read(*sources):
+        return 0
+    return cache_read_tokens
+
+
+def total_beside_a_kept_read(
+    total: int,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    cache_creation_tokens: int,
+    *sources: Any,  # Any: LiteLLM hands in dicts, its own objects or None, with no shared type
+) -> int:
+    """The total to record. For a read that an in-Region GPT or Grok id on Bedrock
+    keeps in the input, it must prove that the read is there.
+
+    A write equal to the read is left out: with it, the platform cannot tell this
+    record from one whose input is already net of the read.
+
+    Args:
+        total: The total this record would otherwise carry.
+        input_tokens: The recorded input, with the read in it when it was left there.
+        output_tokens: The recorded output.
+        cache_read_tokens: The recorded cache read.
+        cache_creation_tokens: The recorded cache write.
+        *sources: The ones handed to ``prompt_tokens_fold_cache`` for the same call.
+
+    Returns:
+        ``total``, unless this is a call to an in-Region GPT or Grok id on Bedrock that
+        read from the cache. Then input plus output plus write, without a write equal
+        to the read.
+    """
+    if not cache_read_tokens or cache_read_the_sdk_takes_out(cache_read_tokens, *sources):
+        return total
+    write_in_total = 0 if cache_creation_tokens == cache_read_tokens else cache_creation_tokens
+    return input_tokens + output_tokens + write_in_total
+
+
+def responses_read_can_be_reported(*sources) -> bool:
+    """Whether a record may carry the read an unstreamed Responses usage holds inside its input.
+
+    Only when this module or the platform is expected to take it out of the input.
+    """
+    return prompt_tokens_fold_cache(*sources) or platform_takes_out_the_read(*sources)
 
 
 def _installed_litellm_version() -> Optional[str]:
@@ -456,8 +585,6 @@ def _bedrock_usage_folds_cache(model: str) -> bool:
     if family is _UNKNOWN or family is _INVOKE_PROVIDER_UNKNOWN:
         _warn_bedrock_routing_unavailable_once(error)
         return False
-    if family == _OPENAI_SHAPED:
-        return not _platform_nets_the_read(model)
     return family is not None
 
 
@@ -520,6 +647,21 @@ def total_priced_tokens(
     return input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens
 
 
+def finite_integer(
+    number: Any,  # Any: callers hold a numbers.Number, which declares no __int__, so SupportsInt refuses it
+    name: str = "token count",
+) -> Optional[int]:
+    """``int(number)``, or None for NaN and infinity, which no integer can hold.
+
+    The first such ``name`` in a process is warned about, without the reply's content.
+    """
+    try:
+        return int(number)
+    except (ValueError, OverflowError):
+        _warn_once("Usage record", name, _COUNT_NOT_FINITE)
+        return None
+
+
 def _optional_token_count(source: Any, name: str) -> Optional[int]:
     """Read an integral token count, or None when it is absent or unusable.
 
@@ -527,12 +669,13 @@ def _optional_token_count(source: Any, name: str) -> Optional[int]:
     coerced to 0, so callers can tell "the provider reported zero" apart from
     "the provider reported nothing". Non-numeric values (including the
     attributes that attribute-style test doubles auto-create on access) count
-    as nothing rather than being forwarded into a metering payload.
+    as nothing rather than being forwarded into a metering payload, and so do
+    NaN and infinity.
     """
     value = _get(source, name)
     if isinstance(value, bool) or not isinstance(value, Number):
         return None
-    return int(value)
+    return finite_integer(value, name)
 
 
 _SPLIT_PARAMETERS = (
@@ -544,6 +687,14 @@ _CONVERSE_TTL_PARAMETERS = {
     "1h": "cache_creation1h_token_count",
 }
 _TWELVE_HOUR_PARAMETER = "cache_creation12h_token_count"
+_OPENAI_TWELVE_HOUR_COUNTS = (
+    ("input_tokens_details", "cache_write_tokens_details", "ttl_12h_tokens"),
+    (
+        "prompt_tokens_details",
+        "cache_creation_token_details",
+        "ephemeral_12h_input_tokens",
+    ),
+)
 
 
 def _reported_split(split: Any) -> Dict[str, int]:
@@ -577,32 +728,48 @@ def _converse_split(usage: Any) -> Dict[str, int]:
     return counts
 
 
-def _openai_responses_split(usage: Any) -> Dict[str, int]:
-    """The 12-hour share of an OpenAI Responses write, kept only when it fits inside the write.
+def _reported_twelve_hour_count(usage: Any) -> Optional[float]:
+    for details_name, split_name, count_name in _OPENAI_TWELVE_HOUR_COUNTS:
+        tokens = _get(_get(_get(usage, details_name), split_name), count_name)
+        if isinstance(tokens, (int, float)) and not isinstance(tokens, bool):
+            return tokens
+    return None
 
-    Only ``ttl_12h_tokens`` has a bucket: ``ttl_30m_tokens`` stays in the
-    write's unattributed remainder, which the platform prices at the
-    five-minute column, where it keeps OpenAI's 30-minute write price. So the
-    share need not add up to the write, but it must lie within the aggregate
-    ``openai_cache_write_tokens`` reads from the same usage. A share with no
-    write to belong to, a negative one or one larger than the write is dropped
-    and the aggregate is sent alone, as ``_converse_split`` does: the platform
-    rejects such a bucket and bills the write flat, or at nothing for a model
-    priced at the input rate. Anthropic-shaped usage reports no OpenAI write
-    (see ``openai_cache_write_tokens``), so it never yields this bucket.
+
+def _openai_twelve_hour_split(usage: Any) -> Dict[str, int]:
+    """The 12-hour share of an OpenAI write, kept only when it fits inside the write.
+
+    OpenAI's Responses usage names it ``ttl_12h_tokens``; LiteLLM's chat usage
+    for a call it served through the Responses API names it
+    ``ephemeral_12h_input_tokens``. The first of the two that holds a count is
+    the one checked. Only the 12-hour count has a bucket: the 30-minute count
+    stays in the write's unattributed remainder, which the platform prices at
+    the five-minute column, where it keeps OpenAI's 30-minute write price. So
+    the share need not add up to the write, but it must be a whole number within
+    the aggregate ``openai_cache_write_tokens`` reads from the same usage. A
+    share with no write to belong to, a negative one, one that is not a whole
+    number or one larger than the write is dropped and the aggregate is sent
+    alone, as ``_converse_split`` does: the platform rejects a negative or
+    oversized bucket and bills the write flat, or at nothing for a model priced
+    at the input rate. Anthropic-shaped usage reports no OpenAI write (see
+    ``openai_cache_write_tokens``), so it never yields this bucket.
     """
-    details = _get(_get(usage, "input_tokens_details"), "cache_write_tokens_details")
-    tokens = _optional_token_count(details, "ttl_12h_tokens")
+    tokens = _reported_twelve_hour_count(usage)
     written = openai_cache_write_tokens(usage)
-    if not written or tokens is None or not 0 <= tokens <= written:
+    if (
+        not written
+        or tokens is None
+        or not 0 <= tokens <= written
+        or tokens != int(tokens)
+    ):
         return {}
-    return {_TWELVE_HOUR_PARAMETER: tokens}
+    return {_TWELVE_HOUR_PARAMETER: int(tokens)}
 
 
 def extract_cache_creation_ttl_counts(usage: Any) -> Dict[str, int]:
     """Extract the per-TTL cache-creation breakdown as metering parameters.
 
-    Four usage shapes carry the split, and this reads whichever is present:
+    Five usage shapes carry the split, and this reads whichever is present:
 
     - Anthropic, natively and on Bedrock InvokeModel: ``usage.cache_creation``
       (``ephemeral_5m_input_tokens`` / ``ephemeral_1h_input_tokens``).
@@ -613,6 +780,10 @@ def extract_cache_creation_ttl_counts(usage: Any) -> Dict[str, int]:
     - OpenAI Responses: ``usage.input_tokens_details.cache_write_tokens_details``
       (``ttl_12h_tokens`` / ``ttl_30m_tokens``), of which only the 12-hour
       share becomes a bucket.
+    - LiteLLM's chat usage for a call it served through OpenAI's Responses API:
+      ``ephemeral_12h_input_tokens`` / ``ephemeral_30m_input_tokens`` under
+      ``usage.prompt_tokens_details.cache_creation_token_details``, read the
+      same way.
 
     The split is absent on older responses and whenever the extended cache-TTL
     beta is not in play, so it is read defensively.
@@ -626,13 +797,19 @@ def extract_cache_creation_ttl_counts(usage: Any) -> Dict[str, int]:
     split that does not fit the aggregate write the same usage reports is
     dropped as a whole and the aggregate is sent alone: a Converse list that
     does not add up to the write or names a TTL Revenium has no price for, and
-    an OpenAI 12-hour share that is negative, larger than the write, or
-    reported with no write (a reported 0 included). Any other bucket the
+    an OpenAI 12-hour share that is negative, not a whole number, larger than
+    the write, or reported with no write (a reported 0 included). Any other bucket the
     provider reports as 0 is forwarded as 0.
     """
     return (
         _reported_split(_get(usage, "cache_creation"))
         or _reported_split(_get(_get(usage, "prompt_tokens_details"), "cache_creation_token_details"))
         or _converse_split(usage)
-        or _openai_responses_split(usage)
+        or _openai_twelve_hour_split(usage)
     )
+
+
+def extract_thinking_token_count(usage: Any) -> Dict[str, int]:
+    """The thinking tokens an Anthropic usage reports, as a metering parameter, or empty when it reports none."""
+    tokens = _optional_token_count(_get(usage, "output_tokens_details"), "thinking_tokens")
+    return {} if tokens is None else {"reasoning_token_count": tokens}

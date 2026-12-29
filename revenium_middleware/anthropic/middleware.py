@@ -39,7 +39,7 @@ from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.log_sanitize import sanitize_for_logging
 from revenium_middleware._core.call_context import CallContext
 from revenium_middleware._core.metering import current_client, recorded_under
-from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts
+from revenium_middleware._core.cache_tokens import extract_cache_creation_ttl_counts, extract_thinking_token_count
 from revenium_middleware._core.subscriber import extract_subscriber_from_metadata
 from revenium_middleware._core.fields import extract_org_and_product, extract_common_metadata, extract_agentic_job_fields, extract_effort_field, extract_prompt_context_fields, extract_skill_fields, merge_extra_body
 from revenium_middleware._core.config import is_selective_metering_enabled
@@ -178,7 +178,8 @@ def _handle_bedrock_request(args, kwargs, usage_metadata, request_time_dt, reque
     # Create metering call for Bedrock (pass kwargs for vision detection)
     _create_bedrock_metering_call(
         response, usage_metadata, request_time, response_time, request_duration, kwargs,
-        cache_creation_tokens=invoked.cache_creation_tokens, cache_read_tokens=invoked.cache_read_tokens
+        cache_creation_tokens=invoked.cache_creation_tokens, cache_read_tokens=invoked.cache_read_tokens,
+        thinking_token_count=invoked.thinking_token_count,
     )
 
     return response
@@ -307,7 +308,7 @@ def _extract_trace_fields(usage_metadata, request_body=None):
     }
 
 
-def _create_bedrock_metering_call(response, usage_metadata, request_time, response_time, request_duration, request_kwargs=None, cache_creation_tokens=0, cache_read_tokens=0):
+def _create_bedrock_metering_call(response, usage_metadata, request_time, response_time, request_duration, request_kwargs=None, cache_creation_tokens=0, cache_read_tokens=0, thinking_token_count=None):
     """Create a metering call for Bedrock usage."""
     if _get_thread_safe_client() is None:
         return
@@ -354,7 +355,7 @@ def _create_bedrock_metering_call(response, usage_metadata, request_time, respon
                 "input_token_count": response.usage.input_tokens,
                 "provider": provider_metadata["provider"],
                 "model_source": provider_metadata["model_source"],
-                "reasoning_token_count": 0,
+                **(thinking_token_count or {}),
                 "request_time": request_time,
                 "response_time": response_time,
                 "completion_start_time": response_time,
@@ -522,6 +523,7 @@ def _meter_raw_stream(state, usage_metadata, request_kwargs, request_time, reque
     cache_creation_input_tokens = state.cache_creation_input_tokens
     cache_read_input_tokens = state.cache_read_input_tokens
     cache_creation_ttl_counts = state.cache_creation_ttl_counts
+    thinking_token_count = state.thinking_token_count
     model = _recorded_model(state.model, request_kwargs, provider) or request_kwargs.get("model")
 
     stop_reason = failure.stop_reason if failure else ANTHROPIC_STOP_REASONS.get(state.stop_reason, "END")
@@ -571,7 +573,7 @@ def _meter_raw_stream(state, usage_metadata, request_kwargs, request_time, reque
                 "input_token_count": prompt_tokens,
                 "provider": provider_metadata["provider"],
                 "model_source": provider_metadata["model_source"],
-                "reasoning_token_count": 0,
+                **thinking_token_count,
                 "request_time": request_time,
                 "response_time": response_time,
                 "completion_start_time": completion_start_time,
@@ -713,7 +715,7 @@ def _streamed_message(stream_context, failure, request_kwargs):
 def _meter_message_stream(final_message, usage_metadata, request_kwargs, request_time,
                           request_time_dt, response_time_dt, provider,
                           first_token_time=None, request_start_time=None, stream_iterations=None,
-                          failure: Optional[CallFailure] = None):
+                          stream_thinking_token_count=None, failure: Optional[CallFailure] = None):
     """Fire the metering event for a client.messages.stream() finalisation.
 
     Shared by the sync and the async context-manager wrappers so both emit an
@@ -723,7 +725,9 @@ def _meter_message_stream(final_message, usage_metadata, request_kwargs, request
     ``final_message.usage`` is None: there is nothing billable to report.
 
     ``first_token_time`` and ``request_start_time`` are milliseconds since the
-    epoch, as recorded by the wrappers off ``time.time()``.
+    epoch. ``first_token_time`` is when the caller read the first text, or, when
+    it read none, when the stream's first event was read, or None when no event
+    was seen.
 
     ``stream_iterations`` is the usage iterations list read off the stream's own
     events, or None when the relay over the helper's events was not installed or
@@ -731,6 +735,10 @@ def _meter_message_stream(final_message, usage_metadata, request_kwargs, request
     message is used. When given it is the only source of the per-pass records:
     the non-beta helper's accumulated message never holds the list, and the beta
     helper's holds the same one, so reading both would bill each pass twice.
+
+    ``stream_thinking_token_count`` is the thinking count read off those events,
+    empty when they reported none; then the accumulated message is used. Older
+    anthropic releases drop the count from that message.
 
     ``failure`` marks a stream that broke off with an error: it is recorded as
     ERROR, under the failure's own Idempotency-Key and without its prompts.
@@ -758,6 +766,7 @@ def _meter_message_stream(final_message, usage_metadata, request_kwargs, request
     cache_creation_input_tokens = final_message.usage.cache_creation_input_tokens
     cache_read_input_tokens = final_message.usage.cache_read_input_tokens
     cache_creation_ttl_counts = extract_cache_creation_ttl_counts(final_message.usage)
+    thinking_token_count = stream_thinking_token_count or extract_thinking_token_count(final_message.usage)
 
     logger.debug(
         "Anthropic client.messages.stream token usage - prompt: %d, completion: %d, "
@@ -816,7 +825,7 @@ def _meter_message_stream(final_message, usage_metadata, request_kwargs, request
                 "input_token_count": prompt_tokens,
                 "provider": provider_metadata["provider"],
                 "model_source": provider_metadata["model_source"],
-                "reasoning_token_count": 0,
+                **thinking_token_count,
                 "request_time": request_time,
                 "response_time": response_time,
                 "completion_start_time": completion_start_time,
@@ -962,9 +971,10 @@ class _AsyncMessageStreamMetering:
                 self.final_message, self._usage_metadata, self._request_kwargs,
                 self._request_time, self._request_time_dt, response_time_dt,
                 self._provider,
-                first_token_time=self.first_token_time,
+                first_token_time=self.first_token_time or self._usage_state.first_event_epoch_ms(),
                 request_start_time=self.request_start_time,
                 stream_iterations=self._usage_state.iterations,
+                stream_thinking_token_count=self._usage_state.thinking_token_count,
                 failure=failure,
             )
         except Exception as e:
@@ -1101,6 +1111,7 @@ def _meter_message(response, usage_metadata, request_kwargs, request_time, reque
     cache_creation_input_tokens = response.usage.cache_creation_input_tokens
     cache_read_input_tokens = response.usage.cache_read_input_tokens
     cache_creation_ttl_counts = extract_cache_creation_ttl_counts(response.usage)
+    thinking_token_count = extract_thinking_token_count(response.usage)
 
     logger.debug(
         "Anthropic client.ai.create_completion token usage - prompt: %d, completion: %d, "
@@ -1157,7 +1168,7 @@ def _meter_message(response, usage_metadata, request_kwargs, request_time, reque
                 "input_token_count": prompt_tokens,
                 "provider": provider_metadata["provider"],
                 "model_source": provider_metadata["model_source"],
-                "reasoning_token_count": 0,
+                **thinking_token_count,
                 "request_time": request_time,
                 "response_time": response_time,
                 "completion_start_time": response_time,
@@ -1557,9 +1568,10 @@ def stream_wrapper(wrapped, instance, args, kwargs, *, bedrock_fast_path=True):
                     self.metering_client, _meter_message_stream,
                     self.final_message, usage_metadata, request_kwargs, request_time,
                     request_time_dt, self.response_time_dt, detected_provider,
-                    first_token_time=self.first_token_time,
+                    first_token_time=self.first_token_time or self.usage_state.first_event_epoch_ms(),
                     request_start_time=self.request_start_time,
                     stream_iterations=self.usage_state.iterations,
+                    stream_thinking_token_count=self.usage_state.thinking_token_count,
                     failure=failure,
                 )
 

@@ -11,17 +11,17 @@ records, whichever shape LiteLLM hands it:
   post-call hook is handed the provider's own JSON. Its top-level counts are
   the executor's only, so without the pass record the advisor's spend is lost.
 * ``converted``: an unstreamed ``/v1/chat/completions`` call, where LiteLLM's
-  ``AnthropicConfig.calculate_usage`` has summed every pass into
-  ``prompt_tokens`` and ``completion_tokens``, pricing the advisor at the main
-  model's rate.
+  ``AnthropicConfig.calculate_usage`` has summed the passes into
+  ``prompt_tokens`` and ``completion_tokens``: every pass before 1.115, all but
+  the advisors that name their model from then on.
 * ``callback``: the deprecated ``MiddlewareHandler`` callback, which is handed
   that same converted usage.
 
-Streamed calls are the exception: the gateway keeps sending one folded record.
-Up to 1.113 LiteLLM drops ``usage.iterations`` when it assembles a stream for
-logging; from 1.114 it keeps them, as a tuple, which the netting does not read.
-The streamed tests below pin that, against LiteLLM's real streaming path and a
-local Anthropic-shaped upstream.
+Streamed calls depend on LiteLLM. Up to 1.113 it drops ``usage.iterations``
+when it assembles a stream for logging, and one folded record goes out; from
+1.114 it keeps them, as a tuple, and each pass gets its record. The streamed
+tests below run LiteLLM's real streaming path against a local Anthropic-shaped
+upstream.
 
 The numbers are the client suite's (``test_client_advisor_passes.py``), so a
 gateway record can be read against the client's for the same call.
@@ -29,12 +29,14 @@ gateway record can be read against the client's for the same call.
 import asyncio
 import datetime
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import patch
 
 import httpx
 import pytest
 
 from revenium_middleware._core.exceptions import RedirectedRecordDropped
+from revenium_middleware._core.package_versions import installed_version, release_of
 
 pytest.importorskip("litellm")
 pytest.importorskip("fastapi")
@@ -51,6 +53,7 @@ from revenium_middleware.litellm.proxy import middleware as deprecated_callback 
 from revenium_middleware.litellm.proxy.guardrail import ReveniumGuardrail  # noqa: E402
 
 from . import fake_anthropic_upstream  # noqa: E402
+from .fake_compacting_upstream import COMPACTED_MODEL, SUMMARY_MODEL  # noqa: E402
 from .proxy_hook_harness import (  # noqa: E402
     GuardrailResponse,
     base_kwargs,
@@ -104,6 +107,36 @@ def executor_usage(iterations, **cache):
     if iterations is not None:
         usage["iterations"] = iterations
     return usage
+
+
+COMPACTION = {"type": "compaction", "input_tokens": 1800, "output_tokens": 350}
+ONE_HOUR_WRITE = {"cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 50}}
+FIVE_MINUTE_WRITE = {"cache_creation": {"ephemeral_5m_input_tokens": 9, "ephemeral_1h_input_tokens": 0}}
+CACHED_ITERATIONS = [
+    message_pass(1021, 26, cache_read_input_tokens=100, cache_creation_input_tokens=50, **ONE_HOUR_WRITE),
+    advisor_pass(2603, 202, cache_read_input_tokens=7, cache_creation_input_tokens=9, **FIVE_MINUTE_WRITE),
+    message_pass(1150, 4),
+]
+CACHED_USAGE = executor_usage(CACHED_ITERATIONS, cache_read_input_tokens=100, cache_creation_input_tokens=50,
+                              **ONE_HOUR_WRITE)
+EVERY_KIND_OF_PASS = [
+    {**COMPACTION, "cache_read_input_tokens": 11, "cache_creation_input_tokens": 13},
+    message_pass(1021, 26, cache_read_input_tokens=100, cache_creation_input_tokens=50),
+    advisor_pass(2603, 202, cache_read_input_tokens=7, cache_creation_input_tokens=9),
+    {"type": "advisor_message", "input_tokens": 500, "output_tokens": 40,
+     "cache_read_input_tokens": 3, "cache_creation_input_tokens": 5},
+    message_pass(1150, 4),
+]
+ADVISOR_TURN = [
+    {"type": "text", "text": "Let me ask the advisor."},
+    {"type": "server_tool_use", "id": "srvtoolu_advisor", "name": "advisor", "input": {}},
+    {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_advisor",
+     "content": {"type": "advisor_redacted_result", "encrypted_content": "EqQBCkYIBRgC"}},
+    {"type": "text", "text": "ok"},
+]
+RECORD_COUNTS = ("input_token_count", "output_token_count", "cache_read_token_count", "cache_creation_token_count")
+PASS_COUNTS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+LITELLM_KEEPS_A_STREAMS_PASSES = release_of(installed_version("litellm")) >= (1, 114, 0)
 
 
 def converted_usage(usage):
@@ -270,8 +303,7 @@ async def test_the_pass_record_still_goes_out_when_the_main_record_fails(gateway
 
 @pytest.mark.asyncio
 async def test_compaction_pass_is_recorded_under_the_deployment_model(gateway):
-    compaction = {"type": "compaction", "input_tokens": 1800, "output_tokens": 350}
-    rows = await gateway.send(gateway.reported(executor_usage([compaction, message_pass(900, 20)])))
+    rows = await gateway.send(gateway.reported(executor_usage([COMPACTION, message_pass(900, 20)])))
 
     main, (pass_record,) = main_and_passes(rows, 1)
     assert (main["input_token_count"], main["output_token_count"], main["total_token_count"]) == (900, 20, 920)
@@ -284,16 +316,7 @@ async def test_compaction_pass_is_recorded_under_the_deployment_model(gateway):
 
 @pytest.mark.asyncio
 async def test_advisor_cache_tokens_leave_the_main_record(gateway):
-    one_hour_write = {"cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 50}}
-    advisor_write = {"cache_creation": {"ephemeral_5m_input_tokens": 9, "ephemeral_1h_input_tokens": 0}}
-    iterations = [
-        message_pass(1021, 26, cache_read_input_tokens=100, cache_creation_input_tokens=50, **one_hour_write),
-        advisor_pass(2603, 202, cache_read_input_tokens=7, cache_creation_input_tokens=9, **advisor_write),
-        message_pass(1150, 4),
-    ]
-    usage = executor_usage(iterations, cache_read_input_tokens=100, cache_creation_input_tokens=50, **one_hour_write)
-
-    rows = await gateway.send(gateway.reported(usage))
+    rows = await gateway.send(gateway.reported(CACHED_USAGE))
 
     main, (advisor,) = main_and_passes(rows, 1)
     assert main["input_token_count"] == 2171
@@ -302,6 +325,19 @@ async def test_advisor_cache_tokens_leave_the_main_record(gateway):
     assert main["total_token_count"] == 2171 + 30 + 100 + 50
     assert (advisor["cache_read_token_count"], advisor["cache_creation_token_count"]) == (7, 9)
     assert (advisor["cache_creation5m_token_count"], advisor["cache_creation1h_token_count"]) == (9, 0)
+
+
+@pytest.mark.asyncio
+async def test_an_advisor_and_a_compaction_pass_each_get_their_record(gateway):
+    """LiteLLM from 1.115 leaves the advisor out of its totals and keeps the compaction pass in."""
+    rows = await gateway.send(gateway.reported(executor_usage([COMPACTION, *REPLAY_ITERATIONS])))
+
+    main, (compaction, advisor) = main_and_passes(rows, 2)
+    assert (main["input_token_count"], main["output_token_count"], main["total_token_count"]) == (2171, 30, 2201)
+    assert (compaction["operation_subtype"], compaction["model"]) == ("compaction", main["model"])
+    assert (compaction["input_token_count"], compaction["output_token_count"]) == (1800, 350)
+    assert (advisor["operation_subtype"], advisor["model"]) == ("advisor_message", ADVISOR_MODEL)
+    assert (advisor["input_token_count"], advisor["output_token_count"]) == (2603, 202)
 
 
 NO_BILLED_PASSES = {
@@ -339,7 +375,7 @@ UNRECOGNISED_COUNTS = {"messages-json": (3000, 30), "converted": (5000, 232), "c
 
 @pytest.mark.asyncio
 async def test_unrecognised_totals_send_one_unchanged_record(gateway):
-    """Totals that are neither every pass nor the executor's alone are sent as reported, with no pass record."""
+    """Totals that match no known shape are sent as reported, with no pass record."""
     (row,) = await gateway.send(UNRECOGNISED_TOTALS[gateway.name])
 
     assert (row["input_token_count"], row["output_token_count"]) == UNRECOGNISED_COUNTS[gateway.name]
@@ -347,7 +383,7 @@ async def test_unrecognised_totals_send_one_unchanged_record(gateway):
 
 
 class ThisTestsCallsOnly(CustomLogger):
-    """Hands the hook under test only the calls this test made, and records the usage LiteLLM built for them.
+    """Hands the hook under test only the calls this test made.
 
     LiteLLM's logging worker carries logging tasks still pending from earlier
     tests onto the next event loop, so a callback registered here would
@@ -356,12 +392,11 @@ class ThisTestsCallsOnly(CustomLogger):
 
     def __init__(self, hook, belongs):
         super().__init__()
-        self.hook, self.belongs, self.usages = hook, belongs, []
+        self.hook, self.belongs = hook, belongs
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         if not self.belongs(kwargs):
             return
-        self.usages.append(getattr(response_obj, "usage", None))
         await self.hook.async_log_success_event(kwargs, response_obj, start_time, end_time)
 
 
@@ -412,12 +447,17 @@ def called(api_base):
 
 @pytest.fixture
 def anthropic_upstream():
-    """A local upstream that streams ``iterations`` on ``message_delta`` only, as the live API does."""
-    usage = executor_usage(REPLAY_ITERATIONS)
-    start_usage = {name: value for name, value in usage.items() if name != "iterations"}
-    server = fake_anthropic_upstream.start_upstream(usage, start_usage=start_usage)
-    yield fake_anthropic_upstream.api_base(server)
-    fake_anthropic_upstream.stop_upstreams([server])
+    """Starts local upstreams that stream ``iterations`` on ``message_delta`` only, as the live API does."""
+    servers = []
+
+    def start(usage, content=None):
+        start_usage = {name: value for name, value in usage.items() if name != "iterations"}
+        server = fake_anthropic_upstream.start_upstream(usage, start_usage=start_usage, content=content)
+        servers.append(server)
+        return fake_anthropic_upstream.api_base(server)
+
+    yield start
+    fake_anthropic_upstream.stop_upstreams(servers)
 
 
 async def messages_stream(api_base):
@@ -444,30 +484,190 @@ STREAMED_SHAPES = {
 }
 
 
-@pytest.mark.parametrize("shape", sorted(STREAMED_SHAPES))
-@pytest.mark.asyncio
-async def test_a_streamed_advisor_call_still_sends_one_folded_record(
-    shape, metering, metering_owner_reset, anthropic_upstream
-):
-    """A vendor-shape sentinel: a streamed advisor call through the gateway is one folded record.
-
-    Follow-up BACK-6213: the record carries every pass at the main model's
-    price. LiteLLM 1.113 and earlier drop ``usage.iterations`` from the usage
-    they assemble from a stream; 1.114 keeps the passes there as a tuple. Any
-    other shape fails here, and so does netting streams the way the unstreamed
-    shapes are netted, which is the change BACK-6213 decides on.
-    """
-    run_stream, make_hook = STREAMED_SHAPES[shape]
-    spy = ThisTestsCallsOnly(make_hook(), called(anthropic_upstream))
+async def records_of_a_stream(run_stream, hook, api_base, metering):
+    spy = ThisTestsCallsOnly(hook, called(api_base))
     litellm.logging_callback_manager.add_litellm_async_success_callback(spy)
     try:
-        await run_stream(anthropic_upstream)
-        (row,) = await drained(metering, wait_seconds=10.0)
+        await run_stream(api_base)
+        return await drained(metering, wait_seconds=10.0)
     finally:
         litellm.logging_callback_manager.remove_callback_from_all_lists(spy)
 
-    (usage,) = spy.usages
-    assert getattr(usage, "iterations", None) in (None, tuple(REPLAY_ITERATIONS))
-    assert (usage.prompt_tokens, usage.completion_tokens) == (1021 + 2603 + 1150, 26 + 202 + 4)
+
+async def records_of_a_streamed_shape(shape, api_base, metering):
+    run_stream, make_hook = STREAMED_SHAPES[shape]
+    return await records_of_a_stream(run_stream, make_hook(), api_base, metering)
+
+
+class ExpectedPass(NamedTuple):
+    index: int
+    subtype: str
+    counts: tuple
+
+
+class StreamedCase(NamedTuple):
+    usage: dict
+    main_counts: tuple
+    passes: tuple
+    content: object = None
+
+
+ADVISOR_RECORD = ExpectedPass(1, "advisor_message", (2603, 202, 0, 0))
+STREAMED_CASES = {
+    "advisor": StreamedCase(executor_usage(REPLAY_ITERATIONS), (2171, 30, 0, 0), (ADVISOR_RECORD,)),
+    "advisor-with-its-blocks": StreamedCase(executor_usage(REPLAY_ITERATIONS), (2171, 30, 0, 0), (ADVISOR_RECORD,),
+                                            ADVISOR_TURN),
+    "advisor-with-cache": StreamedCase(CACHED_USAGE, (2171, 30, 100, 50),
+                                       (ExpectedPass(1, "advisor_message", (2603, 202, 7, 9)),)),
+    "compaction": StreamedCase(executor_usage([COMPACTION, message_pass(900, 20)]), (900, 20, 0, 0),
+                               (ExpectedPass(0, "compaction", (1800, 350, 0, 0)),)),
+    "advisor-and-compaction": StreamedCase(
+        executor_usage([COMPACTION, *REPLAY_ITERATIONS]), (2171, 30, 0, 0),
+        (ExpectedPass(0, "compaction", (1800, 350, 0, 0)), ExpectedPass(2, "advisor_message", (2603, 202, 0, 0)))),
+    "every-kind-of-pass-with-cache": StreamedCase(
+        executor_usage(EVERY_KIND_OF_PASS, cache_read_input_tokens=100, cache_creation_input_tokens=50),
+        (2171, 30, 100, 50),
+        (ExpectedPass(0, "compaction", (1800, 350, 11, 13)), ExpectedPass(2, "advisor_message", (2603, 202, 7, 9)),
+         ExpectedPass(3, "advisor_message", (500, 40, 3, 5)))),
+}
+
+
+def record_counts(row):
+    return tuple(row[name] for name in RECORD_COUNTS)
+
+
+@pytest.mark.parametrize("case", sorted(STREAMED_CASES))
+@pytest.mark.parametrize("shape", sorted(STREAMED_SHAPES))
+@pytest.mark.asyncio
+async def test_a_streamed_calls_records_add_up_to_every_token_the_provider_billed(
+    shape, case, metering, metering_owner_reset, anthropic_upstream
+):
+    """A vendor-shape sentinel: no LiteLLM version may skip it, so a new usage shape that loses tokens fails here."""
+    usage, content = STREAMED_CASES[case].usage, STREAMED_CASES[case].content
+
+    rows = await records_of_a_streamed_shape(shape, anthropic_upstream(usage, content), metering)
+
+    billed = tuple(sum(entry.get(name, 0) for entry in usage["iterations"]) for name in PASS_COUNTS)
+    assert tuple(map(sum, zip(*map(record_counts, rows)))) == billed
+
+
+@pytest.mark.skipif(not LITELLM_KEEPS_A_STREAMS_PASSES, reason="LiteLLM before 1.114 drops a stream's passes")
+@pytest.mark.parametrize("case", sorted(STREAMED_CASES))
+@pytest.mark.parametrize("shape", sorted(STREAMED_SHAPES))
+@pytest.mark.asyncio
+async def test_a_streamed_call_sends_each_pass_under_the_model_that_ran_it(
+    shape, case, metering, metering_owner_reset, anthropic_upstream
+):
+    expected = STREAMED_CASES[case]
+
+    rows = await records_of_a_streamed_shape(shape, anthropic_upstream(expected.usage, expected.content), metering)
+
+    main, passes = main_and_passes(rows, len(expected.passes))
+    assert record_counts(main) == expected.main_counts
+    assert main["total_token_count"] == sum(expected.main_counts)
+    assert main["reasoning_token_count"] <= main["output_token_count"]
+    assert main["model"] != ADVISOR_MODEL and "operation_subtype" not in main
+    models = {"advisor_message": ADVISOR_MODEL, "compaction": main["model"]}
+    for row, billed_pass in zip(passes, expected.passes):
+        assert record_counts(row) == billed_pass.counts
+        assert row["total_token_count"] == sum(billed_pass.counts[:2])
+        assert row["operation_subtype"] == billed_pass.subtype
+        assert row["model"] == models[billed_pass.subtype]
+        assert row["parent_transaction_id"] == main["transaction_id"]
+        assert row["transaction_id"] == "{}-iteration-{}".format(main["transaction_id"], billed_pass.index)
+    assert all(row["is_streamed"] for row in rows)
+
+
+@pytest.mark.skipif(not LITELLM_KEEPS_A_STREAMS_PASSES, reason="LiteLLM before 1.114 drops a stream's passes")
+@pytest.mark.parametrize("shape", sorted(STREAMED_SHAPES))
+@pytest.mark.asyncio
+async def test_a_streamed_advisors_cache_write_leaves_the_main_records_split(
+    shape, metering, metering_owner_reset, anthropic_upstream
+):
+    rows = await records_of_a_streamed_shape(shape, anthropic_upstream(CACHED_USAGE), metering)
+
+    main, (advisor,) = main_and_passes(rows, 1)
+    assert (main["cache_creation5m_token_count"], main["cache_creation1h_token_count"]) == (0, 50)
+    assert (advisor["cache_creation5m_token_count"], advisor["cache_creation1h_token_count"]) == (9, 0)
+
+
+@pytest.mark.skipif(LITELLM_KEEPS_A_STREAMS_PASSES, reason="LiteLLM from 1.114 keeps a stream's passes")
+@pytest.mark.parametrize("shape", sorted(STREAMED_SHAPES))
+@pytest.mark.asyncio
+async def test_a_stream_without_its_passes_sends_one_folded_record(
+    shape, metering, metering_owner_reset, anthropic_upstream
+):
+    (row,) = await records_of_a_streamed_shape(shape, anthropic_upstream(executor_usage(REPLAY_ITERATIONS)), metering)
+
     assert (row["input_token_count"], row["output_token_count"]) == (4774, 232)
     assert "operation_subtype" not in row
+
+
+@pytest.mark.skipif(not LITELLM_KEEPS_A_STREAMS_PASSES, reason="LiteLLM before 1.114 drops a stream's passes")
+@pytest.mark.asyncio
+async def test_a_streamed_responses_advisor_call_is_split_through_the_guardrail(
+    metering, metering_owner_reset, anthropic_upstream
+):
+    async def responses_stream(api_base):
+        stream = await litellm.aresponses(
+            model=ROUTED_MODEL, input=MESSAGES, api_base=api_base, api_key="sk-ant-fake",
+            max_output_tokens=100, stream=True,
+        )
+        async for _ in stream:
+            pass
+
+    rows = await records_of_a_stream(
+        responses_stream, new_guardrail(), anthropic_upstream(executor_usage(REPLAY_ITERATIONS)), metering
+    )
+
+    main, (advisor,) = main_and_passes(rows, 1)
+    assert record_counts(main) == (2171, 30, 0, 0)
+    assert record_counts(advisor) == ADVISOR_RECORD.counts
+    assert advisor["model"] == ADVISOR_MODEL
+    assert advisor["operation_subtype"] == ADVISOR_RECORD.subtype
+    assert advisor["parent_transaction_id"] == main["transaction_id"]
+    assert advisor["transaction_id"] == main["transaction_id"] + "-iteration-1"
+    assert len(advisor["parent_transaction_id"]) <= 255
+
+
+MORE_TOKENS_THAN_THE_LOWEST_TRIGGER = "word " * 60_000
+
+
+async def compacted_call(api_base, **extra):
+    return await litellm.anthropic.messages.acreate(
+        model="openai/" + COMPACTED_MODEL, api_base=api_base, api_key="sk-fake", max_tokens=100,
+        messages=[{"role": "user", "content": MORE_TOKENS_THAN_THE_LOWEST_TRIGGER}],
+        context_management={"edits": [{"type": "compact_20260112",
+                                       "trigger": {"type": "input_tokens", "value": 50_000}}]},
+        **extra,
+    )
+
+
+async def compacted_stream(api_base):
+    async for _ in await compacted_call(api_base, stream=True):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_litellm_ran_itself_adds_no_pass_record(metering, metering_owner_reset, compacting_upstream):
+    """The body lists LiteLLM's own summary call as a pass, but that call is one LiteLLM can log by itself."""
+    body = await compacted_call(compacting_upstream.api_base)
+    data = guardrail_data(stream=False, model=COMPACTED_MODEL, custom_llm_provider="openai",
+                          call_type="anthropic_messages")
+    await new_guardrail().async_post_call_success_hook(data=data, user_api_key_dict=make_key_dict(), response=body)
+    (row,) = await drained(metering)
+
+    assert compacting_upstream.models_called == [SUMMARY_MODEL, COMPACTED_MODEL]
+    assert [entry["type"] for entry in body["usage"]["iterations"]] == ["compaction", "message"]
+    assert (row["input_token_count"], row["output_token_count"]) == (7, 3)
+    assert "operation_subtype" not in row
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_compaction_litellm_ran_itself_adds_no_pass_record(
+    metering, metering_owner_reset, compacting_upstream
+):
+    rows = await records_of_a_stream(compacted_stream, new_guardrail(), compacting_upstream.api_base, metering)
+
+    assert compacting_upstream.models_called == [SUMMARY_MODEL, COMPACTED_MODEL]
+    assert len(rows) == 1 and "operation_subtype" not in rows[0]

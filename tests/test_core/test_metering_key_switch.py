@@ -14,6 +14,7 @@ import datetime
 import gc
 import json
 import os
+import signal
 import threading
 import urllib.request
 import uuid
@@ -23,9 +24,10 @@ from unittest.mock import ANY, MagicMock, patch
 
 import httpx
 import pytest
+from leaked_key_parts import SCOPED_FAKE_KEY
 
 import revenium_middleware
-from revenium_middleware._core import metering, metering_pool, tool_event_transport
+from revenium_middleware._core import config, metering, metering_pool, tool_event_transport
 from revenium_middleware._metering.context import context
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
@@ -773,8 +775,8 @@ def test_metering_key_with_a_base_url_uses_it(keys):
     assert (scoped.api_key, scoped.base_url) == (KEY_A, "https://us.revenium.example/meter/")
 
 
-@pytest.mark.parametrize("bad_key", [None, "", "sk-not-a-revenium-key"], ids=["none", "empty", "malformed"])
-def test_metering_key_rejects_a_missing_or_malformed_key(keys, bad_key):
+@pytest.mark.parametrize("bad_key", [None, ""], ids=["none", "empty"])
+def test_metering_key_rejects_a_missing_key(keys, bad_key):
     with pytest.raises(ValueError):
         with revenium_middleware.metering_key(bad_key):
             pass
@@ -1410,3 +1412,153 @@ def test_a_cookie_set_for_one_customer_key_is_not_sent_with_another(real_scoped_
     drain()
 
     assert real_scoped_clients.recorder.records == [(KEY_A, "CustomerA", None), (KEY_B, "CustomerB", None)]
+
+
+# --- a malformed key switches recording off for the block -------------------------
+
+def malformed_key():
+    return f"{SCOPED_FAKE_KEY}\nmore"
+
+
+@pytest.fixture
+def key_checks_forgotten(monkeypatch):
+    monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
+
+
+@pytest.fixture
+def process_key_in_force(real_scoped_clients, key_checks_forgotten, monkeypatch):
+    """A working process key, so usage that falls back to it is seen. Returns every request sent."""
+    from revenium_middleware._metering import decorator
+
+    monkeypatch.setattr(decorator, "_api_key", None)
+    monkeypatch.setattr(decorator, "_metering_url", None)
+    monkeypatch.setattr(metering, "client", metering._new_client(KEY_P, BASE_URL))
+    return real_scoped_clients.recorder.records
+
+
+def chat(organization_name):
+    from revenium_middleware.openai import middleware as mw
+
+    completion = mw.create_wrapper(
+        lambda *a, **k: openai_completion(organization_name), SimpleNamespace(_client=None), (),
+        {"model": "gpt-4o-mini", "messages": [], "usage_metadata": {"organizationName": organization_name}})
+    return completion.choices[0].message.content
+
+
+def answer_in_a_block():
+    with revenium_middleware.metering_key(malformed_key()):
+        return chat("CustomerA")
+
+
+def answer_inside_another_customers_block():
+    with revenium_middleware.metering_key(KEY_B):
+        return answer_in_a_block()
+
+
+def answer_of_a_stream_read_after_the_block():
+    from revenium_middleware.openai import middleware as mw
+
+    with revenium_middleware.metering_key(malformed_key()):
+        stream = mw.create_wrapper(lambda *a, **k: iter(openai_chunks()), SimpleNamespace(_client=None), (),
+                                   customer_a(model="gpt-4o-mini", messages=[], stream=True))
+    return "".join(chunk.choices[0].delta.content for chunk in stream)
+
+
+def answer_of_a_metered_tool():
+    @revenium_middleware.meter_tool("lookup-tool")
+    def lookup():
+        return "found"
+
+    with revenium_middleware.metering_key(malformed_key()):
+        return lookup()
+
+
+def answer_of_a_task_created_in_the_block():
+    async def chat_later():
+        await asyncio.sleep(0)
+        return chat("CustomerA")
+
+    async def run():
+        with revenium_middleware.metering_key(malformed_key()):
+            task = asyncio.create_task(chat_later())
+        return await task
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("call, expected", [
+    (answer_in_a_block, "hi"),
+    (answer_inside_another_customers_block, "hi"),
+    (answer_of_a_stream_read_after_the_block, "Hello"),
+    (answer_of_a_metered_tool, "found"),
+    (answer_of_a_task_created_in_the_block, "hi"),
+], ids=["block", "inside-another-block", "stream-read-after", "metered-tool", "asyncio-task"])
+def test_a_malformed_metering_key_lets_the_call_through_and_records_it_under_no_key(
+    process_key_in_force, sdk_log_lines, call, expected
+):
+    answer = call()
+    drain()
+    sent_for_the_block = len(process_key_in_force)
+
+    chat("ProcessCustomer")
+    drain()
+
+    warnings = sum("usage is not being recorded" in line for line in sdk_log_lines)
+    assert (answer, sent_for_the_block, warnings) == (expected, 0, 1)
+    assert [organization for _key, organization, _cookie in process_key_in_force] == ["ProcessCustomer"]
+
+
+def test_a_good_block_inside_a_switched_off_one_records_under_its_own_key(process_key_in_force):
+    with revenium_middleware.metering_key(malformed_key()):
+        with revenium_middleware.metering_key(KEY_B):
+            chat("CustomerB")
+    drain()
+
+    under_the_inner_key = [key == KEY_B for key, _organization, _cookie in process_key_in_force]
+    assert under_the_inner_key == [True]
+
+
+@pytest.mark.usefixtures("no_process_client", "isolated_metering", "key_checks_forgotten")
+@pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
+def test_a_good_block_reaches_the_address_given_with_a_malformed_process_key(recording_meters, monkeypatch, suffix):
+    in_code, in_environment = recording_meters
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", in_environment.meter_url)
+    metering.initialize_metering(api_key=malformed_key(), base_url=in_code.base_url + suffix)
+
+    with revenium_middleware.metering_key(KEY_B):
+        chat("CustomerB")
+    drain()
+
+    assert [request["path"] for request in in_code.requests] == ["/meter/v2/ai/completions"]
+    assert len(in_environment.requests) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is unavailable")
+def test_a_child_forked_while_a_malformed_key_is_looked_up_can_check_its_own(
+    real_scoped_clients, key_checks_forgotten, monkeypatch
+):
+    held, release = threading.Event(), threading.Event()
+
+    def hold_the_lock():
+        with config._warned_malformed_keys_lock:
+            held.set()
+            release.wait(20)
+
+    def describe_child():
+        signal.alarm(10)
+        with revenium_middleware.metering_key(malformed_key()):
+            return {"has_client": metering.get_client() is not None}
+
+    holder = threading.Thread(target=hold_the_lock, daemon=True)
+    holder.start()
+    lock_was_held = held.wait(5)
+    try:
+        report = _report_from_forked_child(monkeypatch, describe_child)
+    finally:
+        release.set()
+        holder.join(5)
+
+    assert lock_was_held
+    assert report == {"has_client": False}

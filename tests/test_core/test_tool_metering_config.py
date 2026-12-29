@@ -13,10 +13,12 @@ from collections import OrderedDict
 
 import httpx
 import pytest
+from leaked_key_parts import FAKE_KEY, SCOPED_FAKE_KEY, leaked_key_parts
 
 import revenium_middleware
 from revenium_middleware import _core
-from revenium_middleware._core import metering, metering_submission, tool_event_transport
+from revenium_middleware._core import config, metering, metering_pool, metering_submission, tool_event_transport
+from revenium_middleware._core.metering_status import get_metering_status, on_metering_error
 from revenium_middleware._metering import decorator as tool_metering
 from revenium_middleware._metering.decorator import configure, report_tool_call
 
@@ -57,6 +59,8 @@ def tool_env(monkeypatch):
     for module in (metering, metering_submission, _core, revenium_middleware):
         monkeypatch.setattr(module, "client", None, raising=False)
     monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
     monkeypatch.setattr(tool_metering, "_no_key_warned", False, raising=False)
     return stub, monkeypatch
 
@@ -262,6 +266,62 @@ def test_configure_trims_a_padded_key(tool_env):
     assert tool_metering._resolve_endpoint()[1] == "hak_tool_dummy"
 
 
+# The key itself is never a parameter: pytest prints a failing test's arguments.
+characters_no_header_can_carry = pytest.mark.parametrize(
+    "character", ["\n", "\u00e9"], ids=["line-feed", "non-ascii-letter"]
+)
+
+
+@characters_no_header_can_carry
+def test_a_malformed_configured_key_never_reaches_a_log_or_an_error(
+    tool_env, isolated_metering, keep_alive_meter, sdk_log_lines, character
+):
+    tool_event_transport._client = None
+    events = []
+    on_metering_error(events.append)
+
+    configure(metering_url=keep_alive_meter.base_url, api_key=f"{FAKE_KEY}{character}more")
+    report_tool_call(tool_id="malformed-key-tool", duration_ms=5)
+    delivered = metering_pool.wait_until_idle(10)
+
+    errors = [get_metering_status().last_error, *(event.error for event in events)]
+    leaked_in_logs = leaked_key_parts("\n".join(sdk_log_lines))
+    leaked_in_errors = leaked_key_parts("\n".join([*map(str, errors), *map(repr, errors)]))
+    assert delivered
+    assert (leaked_in_logs, leaked_in_errors) == ([], [])
+
+
+@characters_no_header_can_carry
+def test_a_malformed_configured_key_lets_the_tool_run_and_records_nothing(tool_env, sdk_log_lines, character):
+    stub, monkeypatch = tool_env
+    monkeypatch.setenv("REVENIUM_METERING_API_KEY", SCOPED_FAKE_KEY)
+
+    @revenium_middleware.meter_tool("lookup-tool")
+    def lookup():
+        return "found"
+
+    configure(api_key=f"{SCOPED_FAKE_KEY}{character}more")
+    answers = [lookup(), lookup()]
+    delivered = metering_pool.wait_until_idle(10)
+
+    warnings = sum("usage is not being recorded" in line for line in sdk_log_lines)
+    assert delivered
+    assert (answers, len(stub.calls), warnings) == (["found", "found"], 0, 1)
+
+
+def test_a_clean_configured_key_without_a_revenium_prefix_is_delivered(tool_env):
+    """Guard: a gateway token without a Revenium prefix worked before malformed keys were checked."""
+    stub, _ = tool_env
+    configure(metering_url="https://gateway.example", api_key=FAKE_KEY)
+
+    report_tool_call(tool_id="gateway-tool", duration_ms=5)
+
+    delivered = metering_pool.wait_until_idle(10)
+    under_the_configured_key = [call.headers["x-api-key"] == FAKE_KEY for call in stub.calls]
+    assert delivered
+    assert under_the_configured_key == [True]
+
+
 def test_no_key_tool_events_warn_once_per_process(tool_env, caplog):
     """With no key anywhere, tool events are skipped with one warning per
     process, not one per event (BACK-4452 N14)."""
@@ -449,3 +509,63 @@ def test_inside_metering_key_a_configure_key_and_address_go_together(block_env):
     report_tool_call_for_customer_b()
 
     assert sent(stub) == [(CONFIGURED_EVENTS_URL, CONFIGURE_KEY)]
+
+
+def events_url_and_whether_the_configure_key_was_used(stub):
+    assert wait_for_calls(stub)
+    return [(call.url, call.headers["x-api-key"] == CONFIGURE_KEY) for call in stub.calls]
+
+
+def test_in_a_switched_off_block_a_configure_key_goes_to_the_process_address(block_env):
+    stub, monkeypatch = block_env
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", "https://environment.example")
+    metering.initialize_metering(api_key=SCOPED_FAKE_KEY, base_url="https://process.example")
+    configure(api_key=CONFIGURE_KEY)
+
+    with revenium_middleware.metering_key(f"{SCOPED_FAKE_KEY}\nmore", base_url="https://customer-b.example"):
+        report_tool_call(tool_id="customer-b-tool", duration_ms=5)
+
+    assert events_url_and_whether_the_configure_key_was_used(stub) == [(PROCESS_EVENTS_URL, True)]
+
+
+@pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
+def test_a_configure_key_reaches_the_address_given_with_a_malformed_process_key(tool_env, suffix):
+    stub, monkeypatch = tool_env
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", "https://environment.example")
+    metering.initialize_metering(
+        api_key=f"{SCOPED_FAKE_KEY}\nmore", base_url=f"https://process.example{suffix}"
+    )
+    configure(api_key=CONFIGURE_KEY)
+
+    report_tool_call(tool_id="configured-tool", duration_ms=5)
+
+    assert events_url_and_whether_the_configure_key_was_used(stub) == [(PROCESS_EVENTS_URL, True)]
+
+
+@pytest.mark.parametrize("setting", ["configure", "metering_key"])
+def test_a_malformed_key_is_not_also_reported_as_no_key(tool_env, sdk_log_lines, setting):
+    bad_key = f"{SCOPED_FAKE_KEY}\nmore"
+    if setting == "configure":
+        configure(api_key=bad_key)
+        report_tool_call(tool_id="lookup-tool", duration_ms=5)
+    else:
+        with revenium_middleware.metering_key(bad_key):
+            report_tool_call(tool_id="lookup-tool", duration_ms=5)
+
+    reported_as_no_key = sum("no valid API key configured" in line for line in sdk_log_lines)
+    assert reported_as_no_key == 0
+
+
+def test_a_valid_configured_key_after_a_malformed_one_records_and_warns_again_later(tool_env, sdk_log_lines):
+    stub, _ = tool_env
+    bad_key = f"{SCOPED_FAKE_KEY}\nmore"
+
+    for key in (bad_key, SCOPED_FAKE_KEY, bad_key):
+        configure(api_key=key)
+        report_tool_call(tool_id="lookup-tool", duration_ms=5)
+
+    delivered = metering_pool.wait_until_idle(10)
+    under_the_valid_key = [call.headers["x-api-key"] == SCOPED_FAKE_KEY for call in stub.calls]
+    warnings = sum("usage is not being recorded" in line for line in sdk_log_lines)
+    assert delivered
+    assert (under_the_valid_key, warnings) == ([True], 2)

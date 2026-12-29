@@ -34,8 +34,8 @@ def openai_basic_example():
         print("   Add it to your .env file: REVENIUM_METERING_API_KEY=\"hak_...\"")
         return
 
-    print(f" OpenAI API Key: {'*' * (len(openai_key) - 4)}{openai_key[-4:]}")
-    print(f" Revenium API Key: {'*' * (len(revenium_key) - 4)}{revenium_key[-4:]}")
+    print(" OpenAI API Key: set")
+    print(" Revenium API Key: set")
     print()
 
     # Create OpenAI client (middleware is automatically active)

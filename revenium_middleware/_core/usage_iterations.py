@@ -11,7 +11,7 @@ from here, since that import installs the Anthropic transport.
 """
 import hashlib
 import logging
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from revenium_middleware._core.cache_tokens import _get, extract_cache_creation_ttl_counts, get_usage_field
 from revenium_middleware._core.context import _MAX_IDEMPOTENCY_KEY_LENGTH
@@ -46,10 +46,19 @@ def iteration_idempotency_key(main_key: str, index: int) -> str:
     return iteration_id(hashlib.sha256(main_key.encode()).hexdigest(), index)
 
 
-def _iterations(usage_or_iterations: Any) -> List[Any]:
-    if isinstance(usage_or_iterations, list):
+def _iterations(usage_or_iterations: object) -> Sequence[object]:
+    """The passes a provider reported: its own list, or the tuple LiteLLM puts on a stream's assembled usage.
+
+    A tuple in a dict is not read. LiteLLM writes one into a ``/v1/messages``
+    body when it ran the compaction itself, on a route where it converts the
+    call to chat completions, and that summary call can already have a record
+    of its own.
+    """
+    if isinstance(usage_or_iterations, (list, tuple)):
         return usage_or_iterations
     iterations = _get(usage_or_iterations, "iterations")
+    if isinstance(iterations, tuple) and not isinstance(usage_or_iterations, dict):
+        return iterations
     return iterations if isinstance(iterations, list) else []
 
 
@@ -74,29 +83,41 @@ class IterationUsage(NamedTuple):
         return self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens
 
 
-def _summed_usage(entries: List[Any]) -> IterationUsage:
+def _summed_usage(entries: Sequence[object]) -> IterationUsage:
     return IterationUsage(*(
         sum(get_usage_field(entry, name) for entry in entries)
         for name in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
     ))
 
 
-def billed_iteration_usage(usage_or_iterations: Any) -> IterationUsage:
-    """The tokens of every separately billed pass, summed."""
-    return _summed_usage([entry for _, entry in billed_iterations(usage_or_iterations)])
-
-
 TOTALS_FOLD_EVERY_ITERATION = "folded"
 TOTALS_ARE_EXECUTOR_ONLY = "executor_only"
+TOTALS_LEAVE_OUT_NAMED_ADVISORS = "named_advisors_left_out"
 TOTALS_UNRECOGNISED = "unknown"
+
+
+def _left_out_by_litellm(entry: object) -> bool:
+    """Whether this pass is an advisor that names its model.
+
+    LiteLLM 1.115 and later leave such a pass out of a call's totals when its
+    counts are whole numbers.
+    """
+    return _get(entry, "type") == ADVISOR_MESSAGE and isinstance(_get(entry, "model"), str)
 
 
 def iteration_totals_shape(prompt_tokens: int, completion_tokens: int, usage_or_iterations: Any) -> str:
     """Which iterations a reported prompt and completion count already contain.
 
-    LiteLLM sums every iteration into its totals; Anthropic's own top level
-    holds the executor's passes only. Any other shape is unrecognised, and a
-    caller must then neither net the totals nor bill the passes again.
+    LiteLLM before 1.115 sums every iteration into its totals; from 1.115 it
+    leaves out the advisors that name their model. Anthropic's own top level
+    holds the executor's passes only, and after a server-side fallback only the
+    answering model's, which may match no shape here. Any other shape is
+    unrecognised, and a caller must then neither net the totals nor bill the
+    passes again.
+
+    The executor's passes are among those LiteLLM 1.115 sums, and those are
+    among all of them, so totals that match two shapes differ only by passes
+    with no tokens, and either answer is right.
     """
     iterations = _iterations(usage_or_iterations)
     reported = (prompt_tokens, completion_tokens)
@@ -106,20 +127,24 @@ def iteration_totals_shape(prompt_tokens: int, completion_tokens: int, usage_or_
     executor = _summed_usage([entry for entry in iterations if not _is_billed(entry)])
     if reported == (executor.gross_prompt_tokens, executor.output_tokens):
         return TOTALS_ARE_EXECUTOR_ONLY
+    kept_in = _summed_usage([entry for entry in iterations if not _left_out_by_litellm(entry)])
+    if reported == (kept_in.gross_prompt_tokens, kept_in.output_tokens):
+        return TOTALS_LEAVE_OUT_NAMED_ADVISORS
     return TOTALS_UNRECOGNISED
 
 
 def passes_billed_apart(prompt_tokens: int, completion_tokens: int,
-                        usage_or_iterations: Any) -> Tuple[Optional[List[Any]], IterationUsage]:
+                        usage_or_iterations: Any) -> Tuple[Optional[Sequence[object]], IterationUsage]:
     """The passes to send as records of their own, and the tokens to take out of the reported totals.
 
     ``prompt_tokens`` is the gross prompt: input plus both cache buckets. No
     passes come back when there is no billed entry, or when the totals match
-    neither shape ``iteration_totals_shape`` knows, so a pass is never billed
+    no shape ``iteration_totals_shape`` knows, so a pass is never billed
     twice.
     """
     iterations = _iterations(usage_or_iterations)
-    if not billed_iterations(iterations):
+    billed = [entry for _, entry in billed_iterations(iterations)]
+    if not billed:
         return None, IterationUsage()
     shape = iteration_totals_shape(prompt_tokens, completion_tokens, iterations)
     if shape == TOTALS_UNRECOGNISED:
@@ -127,7 +152,9 @@ def passes_billed_apart(prompt_tokens: int, completion_tokens: int,
         return None, IterationUsage()
     if shape == TOTALS_ARE_EXECUTOR_ONLY:
         return iterations, IterationUsage()
-    return iterations, billed_iteration_usage(iterations)
+    if shape == TOTALS_LEAVE_OUT_NAMED_ADVISORS:
+        billed = [entry for entry in billed if not _left_out_by_litellm(entry)]
+    return iterations, _summed_usage(billed)
 
 
 def executor_cache_creation_ttl_counts(usage_or_iterations: Any) -> Dict[str, int]:

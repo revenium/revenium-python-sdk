@@ -173,6 +173,18 @@ class TestTheRecordNamesTheServingVendor:
         assert recorded_provider(submit) == (provider, "LITELLM", model_host)
 
     @pytest.mark.asyncio
+    async def test_a_failed_call_reads_the_provider_from_litellms_own_call_details_first(self, guardrail, submit):
+        data = guardrail_data(model="team-alias", custom_llm_provider="openai", upstream_model="gpt-4o-mini")
+        data["litellm_params"] = {"custom_llm_provider": "anthropic"}
+
+        await guardrail.async_post_call_failure_hook(
+            request_data=after_pre_call(data), original_exception=Exception("upstream failed"),
+            user_api_key_dict=make_key_dict(),
+        )
+
+        assert recorded_provider(submit) == ("OPENAI", "LITELLM", "openai")
+
+    @pytest.mark.asyncio
     async def test_a_streamed_anthropic_route_call(self, guardrail, submit):
         kwargs = {
             "model": "claude-haiku-4-5", "call_type": "anthropic_messages", "stream": True,

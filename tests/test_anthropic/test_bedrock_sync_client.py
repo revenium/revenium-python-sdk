@@ -17,7 +17,9 @@ by a fake, so nothing reaches AWS whichever path serves the call.
 import asyncio
 import base64
 import binascii
+import datetime
 import io
+import itertools
 import json
 import logging
 import struct
@@ -25,6 +27,7 @@ import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
+from freezegun import freeze_time
 
 anthropic = pytest.importorskip("anthropic")
 httpx2 = pytest.importorskip("httpx2")
@@ -78,7 +81,7 @@ def stream_events(message):
         ]
     events += [
         {"type": "message_delta", "delta": {"stop_reason": message["stop_reason"], "stop_sequence": None},
-         "usage": {"output_tokens": OUTPUT_TOKENS}},
+         "usage": {name: count for name, count in message["usage"].items() if name.startswith("output_tokens")}},
         {"type": "message_stop"},
     ]
     return events
@@ -1475,3 +1478,121 @@ def test_a_bedrock_error_while_reading_text_stream_is_recorded_as_failed(
             "".join(stream.text_stream)
 
     assert_recorded_once_as_failed(records, fake_boto3)
+
+
+def read_plain_create(client):
+    return client.messages.create(**REQUEST)
+
+
+def read_plain_stream(client):
+    with client.messages.stream(**REQUEST) as stream:
+        return stream.get_final_message()
+
+
+@pytest.mark.parametrize("read", [read_plain_create, read_plain_stream], ids=["create", "stream"])
+@pytest.mark.parametrize("details, recorded", [
+    ({"output_tokens_details": {"thinking_tokens": 3}}, {"reasoning_token_count": 3}),
+    ({"output_tokens_details": {"thinking_tokens": 0}}, {"reasoning_token_count": 0}),
+    ({}, {}),
+], ids=["thinking", "reported-zero", "not-reported"])
+def test_a_plain_client_with_a_bedrock_url_records_the_thinking_tokens_claude_reports(
+        stub, records, fake_boto3, read, details, recorded):
+    stub.message["usage"].update(details)
+
+    message = read(plain_client_with_a_bedrock_url(stub))
+
+    assert len(fake_boto3.calls) == 1
+    [record] = records
+    assert {name: count for name, count in record.items() if name == "reasoning_token_count"} == recorded
+    assert record["output_token_count"] == OUTPUT_TOKENS
+    assert not hasattr(message.usage, "output_tokens_details")
+
+
+# ---- BACK-8086: the plain client's Bedrock stream records when its answer first arrived ----
+
+SECONDS_BEFORE_EVENT = {"message_start": 1, "content_block_start": 2, "message_delta": 5}
+TEXT_ANSWER = [{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}]
+
+
+@pytest.fixture
+def clock():
+    with freeze_time("2023-11-14T22:13:20Z") as frozen:
+        yield frozen
+
+
+def ticking_events(clock, message):
+    waits = dict(SECONDS_BEFORE_EVENT)
+    for event in stream_events(message):
+        clock.tick(waits.pop(event["type"], 0))
+        yield {"chunk": {"bytes": json.dumps(event).encode()}}
+
+
+def stream_from(monkeypatch, fake_boto3, events):
+    monkeypatch.setattr(fake_boto3, "invoke_model_with_response_stream", lambda **kwargs: {"body": events})
+
+
+def seconds_between(record, start, end):
+    started, ended = (datetime.datetime.strptime(record[name], "%Y-%m-%dT%H:%M:%SZ") for name in (start, end))
+    return (ended - started).total_seconds()
+
+
+def read_piece_by_piece(stream):
+    return "".join(stream.text_stream)
+
+
+@pytest.mark.parametrize("content, read, milliseconds", [
+    ([TOOL_USE_BLOCK], read_none, 1000),
+    ([TOOL_USE_BLOCK], read_piece_by_piece, 1000),
+    (TEXT_ANSWER, read_none, 1000),
+    (TEXT_ANSWER, read_piece_by_piece, 3000),
+    (TEXT_ANSWER, read_first_chunk, 3000),
+], ids=["tool-final-message", "tool-text-stream", "text-final-message", "text-piece-by-piece",
+        "text-first-chunk-then-final-message"])
+def test_a_plain_client_bedrock_stream_records_when_its_answer_first_arrived(
+        stub, records, fake_boto3, monkeypatch, clock, content, read, milliseconds):
+    stream_from(monkeypatch, fake_boto3, ticking_events(clock, bedrock_message(content)))
+
+    with plain_client_with_a_bedrock_url(stub).messages.stream(**REQUEST) as stream:
+        read(stream)
+
+    [record] = records
+    assert record["time_to_first_token"] == milliseconds
+    assert seconds_between(record, "request_time", "completion_start_time") == milliseconds / 1000
+    assert seconds_between(record, "request_time", "response_time") == 8
+
+
+def breaking_events(clock, events_before_the_break):
+    yield from events_before_the_break
+    clock.tick(2)
+    raise ConnectionError("stream broke")
+
+
+def read_until_it_breaks(stub):
+    with pytest.raises(ConnectionError):
+        with plain_client_with_a_bedrock_url(stub).messages.stream(**REQUEST) as stream:
+            stream.get_final_message()
+
+
+def test_a_plain_client_bedrock_stream_that_breaks_before_its_first_event_records_no_first_answer(
+        stub, records, fake_boto3, monkeypatch, clock):
+    stream_from(monkeypatch, fake_boto3, breaking_events(clock, []))
+
+    read_until_it_breaks(stub)
+
+    [record] = records
+    assert record["stop_reason"] == "ERROR"
+    assert record["time_to_first_token"] == 0
+    assert record["completion_start_time"] == record["response_time"]
+
+
+def test_a_plain_client_bedrock_stream_that_breaks_before_any_text_records_its_first_event(
+        stub, records, fake_boto3, monkeypatch, clock):
+    message_start = itertools.islice(ticking_events(clock, bedrock_message(TEXT_ANSWER)), 1)
+    stream_from(monkeypatch, fake_boto3, breaking_events(clock, message_start))
+
+    read_until_it_breaks(stub)
+
+    [record] = records
+    assert record["stop_reason"] == "ERROR"
+    assert record["time_to_first_token"] == 1000
+    assert seconds_between(record, "request_time", "completion_start_time") == 1
