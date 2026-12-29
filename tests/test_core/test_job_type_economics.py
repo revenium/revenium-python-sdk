@@ -2,6 +2,7 @@
 import json
 import os
 import warnings
+from collections import OrderedDict
 from dataclasses import fields
 from pathlib import Path
 from typing import get_args
@@ -9,12 +10,14 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from leaked_key_parts import SCOPED_FAKE_KEY
 
 from revenium_middleware import (
     Baseline, BaselineThroughputPeriod, BaselineThroughputScope, JobTypeEconomics, PeriodFactEntry,
     create_baseline, get_job_type_economics, list_baselines,
     report_period_facts, upsert_job_type_economics,
 )
+from revenium_middleware._core import config, metering
 from revenium_middleware._core.config import Config
 import revenium_middleware.job_type_economics as economics_module
 
@@ -560,3 +563,38 @@ def test_a_team_found_at_one_address_is_looked_up_again_at_another(monkeypatch, 
         get_job_type_economics("claim", http_client=http)
 
     assert economics_requests == [("code.example.test", "TEAM-A"), ("block.example.test", "TEAM-B")]
+
+
+@pytest.fixture()
+def key_checks_forgotten(monkeypatch):
+    monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
+
+
+@pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten")
+def test_economics_calls_in_a_switched_off_block_go_to_the_process_address(monkeypatch, process_client):
+    _economics_env(monkeypatch)
+    process_client(CODE_USAGE_ADDRESS)
+    http, hosts = _host_recorder()
+
+    with metering.metering_key(f"{SCOPED_FAKE_KEY}\nmore"):
+        get_job_type_economics("claim", http_client=http)
+
+    assert hosts == ["code.example.test"]
+
+
+@pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten")
+@pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
+def test_economics_calls_reach_the_address_given_with_a_malformed_process_key(monkeypatch, suffix):
+    _economics_env(monkeypatch)
+    metering.initialize_metering(api_key=f"{SCOPED_FAKE_KEY}\nmore", base_url=f"https://code.example.test{suffix}")
+    requests = []
+
+    def handler(request):
+        requests.append((request.url.host, request.url.path))
+        return httpx.Response(200, json={})
+
+    get_job_type_economics("claim", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    assert requests == [("code.example.test", "/profitstream/v2/api/jobs/types/claim/economics")]

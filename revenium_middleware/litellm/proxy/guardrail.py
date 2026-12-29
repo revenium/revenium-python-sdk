@@ -97,7 +97,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, NamedTuple, Optional, Sequence
 
 from fastapi import HTTPException
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -109,13 +109,21 @@ from revenium_middleware._core.exceptions import RedirectedRecordDropped
 from revenium_middleware._core.cache_tokens import (
     billable_input_tokens,
     cache_creation_inside_litellm_prompt,
+    cache_read_the_sdk_takes_out,
     extract_cache_tokens,
     get_usage_field,
+    platform_takes_out_the_read,
+    responses_cache_read_tokens,
+    responses_read_can_be_reported,
     serving_provider,
+    total_beside_a_kept_read,
     total_priced_tokens,
+    warn_usage_counts_contradict,
     without_openai_cache_writes,
 )
-from revenium_middleware._core.config import is_shared_call_id_enabled, shared_call_id_setting
+from revenium_middleware._core.config import (
+    is_shared_call_id_enabled, is_subscriber_pinned_to_key_owner, shared_call_id_setting, subscriber_pin_setting_unset
+)
 from revenium_middleware._core.enforcement import (
     JOB_TYPE_NOT_KNOWN, check_enforcement, is_bypass_enabled, is_circuit_breaker_enabled, normalize_email
 )
@@ -123,7 +131,7 @@ from revenium_middleware._core.exceptions import BudgetExceededError
 from revenium_middleware._core.failed_calls import is_spending_cap_refusal
 from revenium_middleware._core.fields import merge_extra_body
 from revenium_middleware._core.litellm_provider import LITELLM_PROVIDER, recorded_attribution
-from revenium_middleware._core.log_sanitize import sanitize_for_logging
+from revenium_middleware._core.log_sanitize import redact_error_text, sanitize_for_logging
 from revenium_middleware._core.perplexity_cost import served_perplexity_cost_fields
 from revenium_middleware._core.usage_iterations import submit_iteration_records
 
@@ -140,11 +148,15 @@ from ._health_check import is_litellm_health_check, note_health_check_skipped
 from ._metering_owner import register_metering_guardrail
 from ._routed_provider import routed_provider
 from .middleware import (
+    _KEY_ALIAS,
+    _KEY_USER_EMAIL,
+    _KEY_USER_ID,
     ANTHROPIC_MESSAGES_CALL_TYPE,
     prompt_tokens_fold_cache,
     _extract_agentic_job_from_headers,
     _extract_organization_name,
     _extract_product_name,
+    _with_credential,
     SUBSCRIBER_EMAIL_HEADER,
     SUBSCRIBER_ID_HEADER,
     call_streamed,
@@ -152,8 +164,10 @@ from .middleware import (
     format_utc_timestamp,
     header_then_metadata,
     log_organization_pin_setting,
+    log_subscriber_pin_setting,
     main_record_usage,
     pass_request,
+    pinned_key_owner,
     pinned_key_team,
     present_or_none,
     recorded_key_field,
@@ -285,6 +299,12 @@ _STREAMED_CALL_TYPES_A_NON_OWNER_METERS = _STREAMED_CALL_TYPES_METERED_HERE - {_
 # allow a duplicate row, never suppress a real one.
 _METERED_CALL_MEMORY = 4096
 
+# How many keys the no-department-limit warning is said for, once each; past it, no more are warned about.
+_MAX_KEYS_WARNED_WITHOUT_OWNER_EMAIL = 1024
+_LOGGED_NAME_MAX_LENGTH = 64
+
+_keys_warned_without_owner_email = set()
+
 # The duplicate guard's key, and the source of a record's id when the response
 # carries none: one value per request, written by this process's pre-call hook.
 # The prefix is minted at startup, so a value a caller plants in their own
@@ -407,6 +427,23 @@ def _reported_totals(usage):
     return prompt, completion
 
 
+def _with_responses_cache_read(main_usage, usage, upstream_sources):
+    """``main_usage``, with the cache read of an unstreamed ``/v1/responses`` usage added when it can be.
+
+    That is when ``responses_read_can_be_reported`` allows it and the input can hold it.
+    """
+    if main_usage.netted or main_usage.cache_read_tokens or get_usage_field(usage, "prompt_tokens", 0):
+        return main_usage
+    cache_read_tokens = responses_cache_read_tokens(usage)
+    if not cache_read_tokens or not responses_read_can_be_reported(*upstream_sources):
+        return main_usage
+    input_tokens = get_usage_field(usage, "input_tokens", 0)
+    if cache_read_tokens > without_openai_cache_writes(input_tokens, usage):
+        warn_usage_counts_contradict(input_tokens, cache_read_tokens, main_usage.cache_creation_tokens)
+        return main_usage
+    return main_usage._replace(cache_read_tokens=cache_read_tokens)
+
+
 def _token_counts(usage, main_usage, upstream_sources):
     """Return ``(input, completion, total)`` for a usage object of any shape.
 
@@ -429,16 +466,25 @@ def _token_counts(usage, main_usage, upstream_sources):
     is spelled ``input_tokens`` / ``output_tokens``; reading only the OpenAI
     spelling zeroed every billable count on that route while the row itself
     looked healthy. Anthropic reports cache tokens *beside* ``input_tokens``,
-    so that count is already the input-rate one whatever the caller answered --
-    exactly what the direct Anthropic integration meters for the same call.
-    That spelling's gross prompt (see ``_reported_totals``) is input plus both
-    cache buckets, so taking the buckets back out leaves the input count.
+    so in an Anthropic-shaped usage that count is already the input-rate one
+    when Claude answered -- exactly what the direct Anthropic integration
+    meters for the same call. The gross prompt of an Anthropic-shaped usage
+    (see ``_reported_totals``) is input plus both cache buckets, so taking the
+    buckets back out leaves the input count. A Responses usage counts the read
+    inside ``input_tokens``. When ``_with_responses_cache_read`` adds that read
+    to ``main_usage``, it does not add it to the prompt, so the subtraction
+    takes it out of the input. LiteLLM answers for other vendors in Anthropic's
+    spelling too. In either shape, for the vendors
+    ``platform_takes_out_the_read`` names, the read goes back in, and the total
+    still counts it once. For an in-Region GPT or Grok id on Bedrock,
+    ``total_beside_a_kept_read`` builds that total.
     """
     cache_read_tokens, cache_creation_tokens = main_usage.cache_read_tokens, main_usage.cache_creation_tokens
+    read_put_back = 0
     if get_usage_field(usage, "prompt_tokens", 0):
         input_tokens = billable_input_tokens(
             without_openai_cache_writes(main_usage.prompt_tokens, usage),
-            cache_read_tokens,
+            cache_read_the_sdk_takes_out(cache_read_tokens, *upstream_sources),
             cache_creation_inside_litellm_prompt(cache_creation_tokens, *upstream_sources),
             prompt_tokens_fold_cache(*upstream_sources),
         )
@@ -446,11 +492,14 @@ def _token_counts(usage, main_usage, upstream_sources):
         input_tokens = without_openai_cache_writes(
             max(main_usage.prompt_tokens - cache_read_tokens - cache_creation_tokens, 0), usage
         )
+        if cache_read_tokens and platform_takes_out_the_read(*upstream_sources):
+            read_put_back = cache_read_tokens
     completion = main_usage.completion_tokens
     total = main_usage.total_tokens(input_tokens, get_usage_field(usage, "total_tokens", 0) or 0)
-    return input_tokens, completion, total or total_priced_tokens(
-        input_tokens, completion, cache_read_tokens, cache_creation_tokens
-    )
+    total = total or total_priced_tokens(input_tokens, completion, cache_read_tokens, cache_creation_tokens)
+    input_tokens += read_put_back
+    return input_tokens, completion, total_beside_a_kept_read(
+        total, input_tokens, completion, cache_read_tokens, cache_creation_tokens, *upstream_sources)
 
 
 def _elapsed_ms(start_time, end_time):
@@ -576,7 +625,7 @@ class _BuiltRecord(NamedTuple):
 
     completion_args: Dict[str, Any]
     extra_body: Optional[Dict[str, Any]]
-    billed_passes: Optional[List[Any]] = None
+    billed_passes: Optional[Sequence[object]] = None
     iteration_request: Optional[Dict[str, Any]] = None
     image_output: Optional[ImageOutput] = None
 
@@ -805,8 +854,63 @@ def _same_email(first, second):
     )
 
 
+def _pinned_subscriber(data, user_api_key_dict):
+    """The subscriber block naming the key's owner when the operator pinned it, else None."""
+    owner = pinned_key_owner(
+        _key_identity(user_api_key_dict, data, "user_id", _KEY_USER_ID),
+        _key_identity(user_api_key_dict, data, "user_email", _KEY_USER_EMAIL),
+    )
+    if owner is None:
+        return None
+    key_alias = _key_identity(user_api_key_dict, data, "key_alias", _KEY_ALIAS)
+    return _with_credential(owner, key_alias, key_alias)
+
+
+def _limits_are_enforced():
+    return is_circuit_breaker_enabled() and not is_bypass_enabled()
+
+
+def _warn_when_no_department_limit_applies(data, user_api_key_dict):
+    """Say once per key that its pinned owner has no email, which departments are looked up by."""
+    if not is_subscriber_pinned_to_key_owner():
+        return
+    if not _limits_are_enforced():
+        return
+    owner = _pinned_subscriber(data, user_api_key_dict)
+    if owner is None or "email" in owner:
+        return
+    key_alias = (owner.get("credential") or {}).get("name")
+    warned_as = (key_alias, owner["id"])
+    if (
+        warned_as in _keys_warned_without_owner_email
+        or len(_keys_warned_without_owner_email) >= _MAX_KEYS_WARNED_WITHOUT_OWNER_EMAIL
+    ):
+        return
+    _keys_warned_without_owner_email.add(warned_as)
+    logger.warning(
+        "ReveniumGuardrail: REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER is on, "
+        "but department limits do not apply to calls on this key (key_alias=%r, "
+        "user_id=%r) because LiteLLM has no email for its owner. Give that "
+        "LiteLLM user an email to apply them.",
+        redact_error_text(key_alias or "", _LOGGED_NAME_MAX_LENGTH),
+        redact_error_text(owner["id"], _LOGGED_NAME_MAX_LENGTH),
+    )
+    if len(_keys_warned_without_owner_email) >= _MAX_KEYS_WARNED_WITHOUT_OWNER_EMAIL:
+        logger.warning(
+            "ReveniumGuardrail: REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER is on, "
+            "and this was the last key to be named for an owner with no email. "
+            "Further ones will not be named, and department limits do not apply to "
+            "them either."
+        )
+
+
 def _build_subscriber(data, headers, metadata, user_api_key_dict, key_metadata):
     """Build the metering subscriber block.
+
+    When the operator pins the subscriber to the key's owner
+    (``REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER``) a key with an owner
+    decides the whole block, whatever the call or the key's metadata says. The
+    rest of this describes every other call.
 
     Fallback chain, most explicit first: ``x-revenium-*`` headers, then LiteLLM
     request metadata, then the ``UserAPIKeyAuth`` fields, then the virtual key's
@@ -830,6 +934,9 @@ def _build_subscriber(data, headers, metadata, user_api_key_dict, key_metadata):
     owner. It is never paired with the owner's email: that would record one
     person's id under another person's address.
     """
+    pinned = _pinned_subscriber(data, user_api_key_dict)
+    if pinned is not None:
+        return pinned
     subscriber = {}
     per_call_id = header_then_metadata(headers, metadata, SUBSCRIBER_ID_HEADER)
     per_call_email = header_then_metadata(headers, metadata, SUBSCRIBER_EMAIL_HEADER)
@@ -866,7 +973,6 @@ _REQUEST_BODY_VALUE_TYPES = (Mapping, str, bytes, list, int, float)
 
 # The flat metadata keys LiteLLM records the calling key's fields under.
 _KEY_TEAM_ALIAS = "user_api_key_team_alias"
-_KEY_USER_EMAIL = "user_api_key_user_email"
 _KEY_END_USER_ID = "user_api_key_end_user_id"
 _KEY_ORGANIZATION_ALIAS = "user_api_key_org_alias"
 _KEY_PROJECT_ALIAS = "user_api_key_project_alias"
@@ -1193,7 +1299,7 @@ def _enforcement_metadata(data, headers, metadata, user_api_key_dict):
 
 def _cap_check_provider(data):
     """The provider the pre-call check judges ``data`` under, read off the router only when a check runs."""
-    if not is_circuit_breaker_enabled() or is_bypass_enabled():
+    if not _limits_are_enforced():
         return None
     return routed_provider(data)
 
@@ -1311,6 +1417,12 @@ class ReveniumGuardrail(CustomGuardrail):
             organization for the budget check and the record, and the
             ``x-revenium-organization-name`` / ``-id`` headers apply only to
             keys with no team alias.
+        ``REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER`` -- off by default.
+            When on, the calling virtual key's owner is the person checked and
+            recorded, by LiteLLM email or else LiteLLM user id, and the
+            ``x-revenium-subscriber-email`` / ``-id`` headers apply only to
+            keys with no owner. LiteLLM's ``user_header_mappings`` can take that
+            user id from a request header, so give every owner an email.
     """
 
     def __init__(self, **kwargs):
@@ -1323,6 +1435,7 @@ class ReveniumGuardrail(CustomGuardrail):
         super().__init__(**kwargs)
         self._metered_calls = _MeteredCalls()
         log_organization_pin_setting()
+        log_subscriber_pin_setting()
         default_on = bool(getattr(self, "default_on", False))
         hooks = _event_hooks(getattr(self, "event_hook", None))
         if hooks is _UNKNOWN_HOOKS:
@@ -1420,6 +1533,7 @@ class ReveniumGuardrail(CustomGuardrail):
                 getattr(self, "event_hook", None),
             )
         self._warn_when_failed_calls_go_unrecorded(hooks)
+        self._warn_when_limits_follow_the_subscriber_named(hooks)
         if self._meters_every_request:
             # Claiming ownership only under this configuration is deliberate:
             # a guardrail applied per request could otherwise silence the
@@ -1460,6 +1574,18 @@ class ReveniumGuardrail(CustomGuardrail):
                 "scan_raw_request off to record them.",
                 getattr(self, "event_hook", None),
                 scan_raw_request,
+            )
+
+    def _warn_when_limits_follow_the_subscriber_named(self, hooks):
+        """Say at startup when limits run and nobody has chosen whether to pin the subscriber."""
+        pre_call_can_run = hooks is None or hooks is _UNKNOWN_HOOKS or _PRE_CALL_EVENT in hooks
+        limits_run = _limits_are_enforced() and pre_call_can_run
+        if limits_run and subscriber_pin_setting_unset():
+            logger.warning(
+                "ReveniumGuardrail: REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER is "
+                "not set, so per-person and department limits follow the subscriber "
+                "each call names. Set it to true to check and record a call as its "
+                "key's owner, or to false to keep this and silence this warning."
             )
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
@@ -1544,6 +1670,15 @@ class ReveniumGuardrail(CustomGuardrail):
             tags=self._checks_tags_pre_call,
             warn=self._checks_tags_pre_call,
         )
+        try:
+            _warn_when_no_department_limit_applies(data, user_api_key_dict)
+        except Exception as error:
+            logger.warning(
+                "ReveniumGuardrail: could not tell whether department limits apply "
+                "to this key (%s: %s) -- the budget check goes on",
+                type(error).__name__,
+                error,
+            )
         try:
             usage_metadata = _enforcement_metadata(
                 data, headers, metadata, user_api_key_dict
@@ -1795,8 +1930,8 @@ class ReveniumGuardrail(CustomGuardrail):
             model_call_details = getattr(logging_obj, "model_call_details", None)
             upstream_sources = (
                 getattr(response, "_hidden_params", None),
-                data.get("litellm_params"),
                 model_call_details,
+                data.get("litellm_params"),
             )
             completion_args = self._completion_args(
                 data=data,
@@ -2115,12 +2250,12 @@ class ReveniumGuardrail(CustomGuardrail):
                 litellm_trace_name=_litellm_trace_name(request_data),
                 upstream_sources=(
                     getattr(original_exception, "_hidden_params", None),
-                    request_data.get("litellm_params"),
                     getattr(
                         request_data.get("litellm_logging_obj"),
                         "model_call_details",
                         None,
                     ),
+                    request_data.get("litellm_params"),
                 ),
             )
             built.completion_args.update(proxy_failure_record_fields(original_exception))
@@ -2207,7 +2342,8 @@ class ReveniumGuardrail(CustomGuardrail):
             Gemini image output to record apart.
         """
         key_metadata = _key_metadata(metadata, user_api_key_dict, data)
-        main_usage = main_record_usage(usage, *_reported_totals(usage))
+        main_usage = _with_responses_cache_read(
+            main_record_usage(usage, *_reported_totals(usage)), usage, upstream_sources)
         cache_read_tokens, cache_creation_tokens = main_usage.cache_read_tokens, main_usage.cache_creation_tokens
         input_tokens, completion_tokens, total_tokens = _token_counts(usage, main_usage, upstream_sources)
         image_output = gemini_image_output(serving_provider(*upstream_sources), generated_images, usage)
@@ -2216,8 +2352,8 @@ class ReveniumGuardrail(CustomGuardrail):
             total_tokens = without_image_tokens(total_tokens, image_output)
         reasoning_tokens = _reasoning_token_count(usage)
         if main_usage.netted:
-            # LiteLLM sums every pass's thinking into one count, which can now
-            # be more than the output left on the main record.
+            # LiteLLM's one reasoning count can include the thinking of a pass
+            # taken out above, so it can be more than the output left here.
             reasoning_tokens = min(reasoning_tokens, completion_tokens)
         if is_streamed is None:
             is_streamed = call_streamed(data, hidden_params)

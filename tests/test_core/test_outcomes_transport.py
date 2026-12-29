@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from leaked_key_parts import FAKE_KEY, FAKE_KEY_PARTS, SCOPED_FAKE_KEY, leaked_key_parts
 
 from revenium_middleware._core.exceptions import (
     OutcomeAlreadyReportedError,
@@ -55,6 +56,16 @@ class TestValidateOutcomeKey:
 
     def test_legacy_key_not_rejected(self):
         assert validate_outcome_key("hak_legacy_key") == "hak_legacy_key"
+
+    @pytest.mark.parametrize(
+        "key", [f"{FAKE_KEY}\x01tail", f"{FAKE_KEY}\u00e9tail"], ids=["control-character", "non-ascii-letter"]
+    )
+    def test_a_key_no_header_can_carry_is_refused_without_quoting_it(self, key):
+        with pytest.raises(ValueError) as refused:
+            validate_outcome_key(key)
+
+        leaked = leaked_key_parts(str(refused.value))
+        assert leaked == []
 
 
 class TestResolveTeamId:
@@ -119,6 +130,77 @@ class TestResolveTeamId:
         finally:
             held.release()
             outcomes._accounts_warned_lock = held
+
+    @pytest.mark.parametrize(
+        "answer, expected",
+        [
+            (
+                lambda: httpx.LocalProtocolError(f"Illegal header value b'{SCOPED_FAKE_KEY}'"),
+                ("Failed to resolve team ID", "LocalProtocolError"),
+            ),
+            (lambda: httpx.Response(503), ("Failed to resolve team ID", "HTTP 503")),
+            (lambda: httpx.Response(200, json={}), ("No teams returned",)),
+        ],
+        ids=["transport-error-quoting-the-key", "http-503", "no-teams"],
+    )
+    def test_a_failed_team_lookup_warns_without_any_part_of_the_key(self, sdk_log_lines, answer, expected):
+        def handler(req):
+            reply = answer()
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        resolve_team_id("", SCOPED_FAKE_KEY, _client(handler), BASE, use_env=False)
+
+        warned = " ".join(line for line in sdk_log_lines if not line.startswith("HTTP Request:"))
+        missing = [text for text in expected if text not in warned]
+        leaked = leaked_key_parts(warned)
+        assert missing == []
+        assert leaked == []
+
+    @pytest.mark.parametrize(
+        "key_parts",
+        [
+            lambda account, secret: ("rev", "sk", secret),
+            lambda account, secret: ("rev", "sk", "", secret),
+            lambda account, secret: ("rev", "sk", secret * 4, "more"),
+            lambda account, secret: (FAKE_KEY,),
+            lambda account, secret: ("hak", secret),
+        ],
+        ids=[
+            "scoped-no-account",
+            "scoped-blank-account",
+            "scoped-long-secret-and-more-text",
+            "unknown-prefix",
+            "older-no-account",
+        ],
+    )
+    def test_a_key_without_an_account_id_sends_no_request(self, key_parts):
+        requests = []
+
+        def handler(req):
+            requests.append(req)
+            return httpx.Response(200, json={"_embedded": {"teamResourceList": [{"id": "team-42"}]}})
+
+        key = "_".join(key_parts(*FAKE_KEY_PARTS.values()))
+        team = resolve_team_id("", key, _client(handler), BASE, use_env=False)
+
+        request_count = len(requests)
+        assert (team, request_count) == ("", 0)
+
+    def test_an_older_key_sends_its_account_id_and_not_its_secret(self, sdk_log_lines):
+        addresses = []
+
+        def handler(req):
+            addresses.append(str(req.url))
+            return httpx.Response(200, json={"_embedded": {"teamResourceList": [{"id": "team-42"}]}})
+
+        key = "_".join(("hak", *FAKE_KEY_PARTS.values()))
+        team = resolve_team_id("", key, _client(handler), BASE, use_env=False)
+
+        in_the_address = leaked_key_parts(" ".join(addresses))
+        in_the_logs = leaked_key_parts(" ".join(sdk_log_lines))
+        assert (team, in_the_address, in_the_logs) == ("team-42", ["tenant part"], ["tenant part"])
 
     def test_returns_empty_on_malformed_key(self):
         client = _client(lambda req: httpx.Response(500))

@@ -5,6 +5,7 @@ This module provides pytest markers and fixtures to ensure tests run
 properly with appropriate mocking and state management.
 """
 
+import logging
 import os
 import sys
 import threading
@@ -208,3 +209,40 @@ def _close_delivery_circuit():
     delivery_circuit.reset()
     yield
     delivery_circuit.reset()
+
+
+@pytest.fixture
+def refresh_rules(monkeypatch):
+    """Cost controls on with nothing loaded: the call it returns refreshes them from each reply body in turn."""
+    import httpx
+
+    from revenium_middleware._core import enforcement
+
+    monkeypatch.setenv("REVENIUM_CIRCUIT_BREAKER_ENABLED", "true")
+    monkeypatch.setenv("REVENIUM_TEAM_ID", "team-1")
+    for name in ("REVENIUM_BYPASS", "REVENIUM_CB_FAIL_MODE", "REVENIUM_CACHE_DIR",
+                 "REVENIUM_ENFORCEMENT_BASE_URL", "REVENIUM_PROFITSTREAM_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(enforcement, "_ensure_poller_running", lambda: None)
+
+    def forget():
+        with enforcement._cache_lock:
+            enforcement._forget_cached_answer()
+
+    def refresh(*bodies):
+        for body in bodies:
+            monkeypatch.setattr(enforcement, "_refresh_cooldown_until", 0.0)
+            reply = httpx.Response(200, json=body, request=httpx.Request("GET", "https://api.test.revenium.ai"))
+            monkeypatch.setattr(enforcement.httpx, "get", lambda *args, **kwargs: reply)
+            enforcement._refresh_cache()
+
+    forget()
+    yield refresh
+    forget()
+
+
+@pytest.fixture
+def revenium_warnings(caplog):
+    """The SDK's warnings so far, in order: call it with a text to keep only the messages that hold it."""
+    caplog.set_level(logging.WARNING, logger="revenium_middleware")
+    return lambda text="": [record.getMessage() for record in caplog.records if text in record.getMessage()]

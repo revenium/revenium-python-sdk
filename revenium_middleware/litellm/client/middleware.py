@@ -20,15 +20,17 @@ from revenium_middleware._core.langchain_settings import langchain_usage_metadat
 from revenium_middleware._core.enforcement import (
     check_enforcement, checked_by_outer_wrapper, is_bypass_enabled, is_circuit_breaker_enabled
 )
-from revenium_middleware._core.subscriber import extract_subscriber_from_metadata
+from revenium_middleware._core.subscriber import extract_subscriber_from_metadata, without_subscriber
 from revenium_middleware._core.fields import extract_org_and_product, extract_common_metadata, extract_agentic_job_fields, extract_effort_field, extract_prompt_context_fields, extract_skill_fields, merge_extra_body
 from revenium_middleware._core.cache_tokens import (
     billable_input_tokens,
     cache_creation_inside_litellm_prompt,
+    cache_read_the_sdk_takes_out,
     extract_cache_creation_ttl_counts,
     extract_cache_tokens,
     prompt_tokens_fold_cache,
     serving_provider,
+    total_beside_a_kept_read,
     without_openai_cache_writes,
 )
 from revenium_middleware._core.config import Config, is_capture_prompts_enabled, is_selective_metering_enabled
@@ -41,12 +43,9 @@ from revenium_middleware._core.perplexity_cost import (  # noqa: F401  constants
     reported_cost_fields,
 )
 from revenium_middleware._core.usage_iterations import (
-    TOTALS_ARE_EXECUTOR_ONLY,
-    TOTALS_UNRECOGNISED,
-    billed_iteration_usage,
-    billed_iterations,
+    IterationUsage,
     executor_cache_creation_ttl_counts,
-    iteration_totals_shape,
+    passes_billed_apart,
     submit_iteration_records,
 )
 from revenium_middleware._core.prompt_extraction import extract_prompt_data_if_enabled
@@ -65,7 +64,7 @@ from revenium_middleware._core.litellm_provider import (
     perplexity_serves, routed_api_base,
 )
 from revenium_middleware.litellm.proxy._metering_owner import (
-    client_wrapper_records_failure_of, guardrail_meters_request, guardrail_records_failure,
+    a_guardrail_meters_request, client_wrapper_records_failure_of, guardrail_meters_request, guardrail_records_failure,
     guardrail_records_success, proxy_meters_request,
 )
 from revenium_middleware.litellm.proxy._health_check import is_litellm_health_check, note_health_check_skipped
@@ -147,6 +146,27 @@ def _merged_usage_metadata(explicit_metadata, callback_metadata=None):
     return usage_metadata
 
 
+def _pinned_subscriber(kwargs):
+    """The key owner's subscriber block on a proxied call the operator pinned to it, else None."""
+    if not _proxied(kwargs):
+        return None
+    from revenium_middleware.litellm.proxy.middleware import pinned_subscriber
+
+    return pinned_subscriber(kwargs)
+
+
+def _with_pinned_subscriber(usage_metadata, kwargs):
+    subscriber = _pinned_subscriber(kwargs)
+    return usage_metadata if subscriber is None else {**usage_metadata, "subscriber": subscriber}
+
+
+def _embedding_metadata(call):
+    """The attribution of an embedding's row: no subscriber when a guardrail's own row names the pinned key owner."""
+    if _pinned_subscriber(call.kwargs) is None or not a_guardrail_meters_request(call.kwargs):
+        return call.usage_metadata
+    return without_subscriber(call.usage_metadata)
+
+
 def _with_forced_usage_reporting(kwargs):
     """Return a copy of ``kwargs`` asking LiteLLM to end the stream with a
     usage chunk, plus whether the caller had asked for that chunk themselves.
@@ -185,7 +205,7 @@ def _with_proxy_usage_read_here(call):
 
 def _prepare_call(args, kwargs, callback_metadata=None, model=None):
     explicit_metadata = _take_explicit_metadata(kwargs)
-    usage_metadata = _merged_usage_metadata(explicit_metadata, callback_metadata)
+    usage_metadata = _with_pinned_subscriber(_merged_usage_metadata(explicit_metadata, callback_metadata), kwargs)
     route = _call_route(model, kwargs)
     if _checks_caps_here(kwargs):
         check_enforcement(_caps_identity(usage_metadata, explicit_metadata), model=_cap_check_model(model, kwargs),
@@ -682,7 +702,7 @@ def embedding_wrapper(wrapped, _, args, kwargs):
         return _leave_to_guardrail(wrapped, args, kwargs)
     call = _prepare_call(args, kwargs, _proxied_request_attribution(kwargs), _requested_model(wrapped, args, kwargs))
     response = _call_owning_metering(wrapped, args, call.kwargs)
-    return handle_response(response, call.request_time_dt, call.usage_metadata, False, EMBED_OPERATION,
+    return handle_response(response, call.request_time_dt, _embedding_metadata(call), False, EMBED_OPERATION,
                            route=call.route, reported_cost_applies=False)
 
 
@@ -701,7 +721,7 @@ def aembedding_wrapper(wrapped, _, args, kwargs):
 async def _metered_aembedding(wrapped, args, kwargs):
     call = _prepare_call(args, kwargs, _proxied_request_attribution(kwargs), _requested_model(wrapped, args, kwargs))
     response = await _await_owning_metering(wrapped, args, call.kwargs)
-    return handle_response(response, call.request_time_dt, call.usage_metadata, False, EMBED_OPERATION,
+    return handle_response(response, call.request_time_dt, _embedding_metadata(call), False, EMBED_OPERATION,
                            route=call.route, reported_cost_applies=False)
 
 
@@ -920,7 +940,7 @@ class _ReplyCollector:
 
 
 def _iterations_litellm_attached(chunk):
-    """The ``usage.iterations`` LiteLLM keeps on a chunk's hidden usage, which its usage chunk drops."""
+    """The ``usage.iterations`` LiteLLM keeps on a chunk's hidden usage; its usage chunk drops them before 1.114."""
     hidden_params = getattr(chunk, "_hidden_params", None)
     usage = hidden_params.get("usage") if isinstance(hidden_params, Mapping) else None
     iterations = _field(usage, "iterations")
@@ -939,10 +959,10 @@ def _provider_iterator(stream):
 def _iterations_the_stream_accumulated(provider_iterator):
     """The ``iterations`` LiteLLM's Anthropic stream iterator gathered from ``message_delta``.
 
-    An async stream attaches them to no chunk, so this LiteLLM internal is the
-    only place they survive. Only LiteLLM's direct Anthropic route keeps it, and
-    a LiteLLM version that renames it, or a meter that never saw the iterator,
-    finds nothing.
+    Before 1.114 an async stream attaches them to no chunk, so this LiteLLM
+    internal is the only place they survive. Only the routes that LiteLLM
+    streams through its Anthropic handler keep it, and a LiteLLM version that
+    renames it, or a meter that never saw the iterator, finds nothing.
     """
     cumulative = getattr(provider_iterator, "_cumulative_usage", None)
     iterations = cumulative.get("iterations") if isinstance(cumulative, Mapping) else None
@@ -1218,10 +1238,11 @@ class _MainRecordUsage(NamedTuple):
 def _main_record_usage(reported_usage, usage_iterations=None):
     """The counts the main record carries, and the passes to send as records of their own.
 
-    LiteLLM sums every advisor and compaction pass into its totals. Those are
-    taken back out, so each pass is priced once, at its own model, on its own
-    record. Totals of a shape this cannot account for are sent as reported,
-    with no pass records, so a pass is never billed twice.
+    When the usage lists the passes, LiteLLM's totals hold every advisor and
+    compaction pass, or from 1.115 all but the advisors that name their model.
+    The passes they hold are taken back out, so each pass is priced once, at
+    its own model, on its own record. Totals of a shape this cannot account for
+    are sent as reported, with no pass records, so a pass is never billed twice.
     """
     cache_read_tokens, cache_creation_tokens = extract_cache_tokens(reported_usage)
     reported = _MainRecordUsage(
@@ -1232,23 +1253,16 @@ def _main_record_usage(reported_usage, usage_iterations=None):
         extract_cache_creation_ttl_counts(reported_usage),
     )
     iterations = usage_iterations if usage_iterations is not None else getattr(reported_usage, 'iterations', None)
-    if not billed_iterations(iterations):
-        return reported
-    shape = iteration_totals_shape(reported.prompt_tokens, reported.completion_tokens, iterations)
-    if shape == TOTALS_UNRECOGNISED:
-        logger.debug("LiteLLM usage totals match none of its %d iterations' sums; sending one record",
-                     len(iterations))
-        return reported
-    if shape == TOTALS_ARE_EXECUTOR_ONLY:
-        return reported._replace(billed_passes=iterations)
-    billed = billed_iteration_usage(iterations)
+    passes, billed = passes_billed_apart(reported.prompt_tokens, reported.completion_tokens, iterations)
+    if billed == IterationUsage():
+        return reported._replace(billed_passes=passes)
     return _MainRecordUsage(
         max(reported.prompt_tokens - billed.gross_prompt_tokens, 0),
         max(reported.completion_tokens - billed.output_tokens, 0),
         max(reported.cache_read_tokens - billed.cache_read_tokens, 0),
         max(reported.cache_creation_tokens - billed.cache_creation_tokens, 0),
         executor_cache_creation_ttl_counts(iterations) or reported.cache_creation_ttl_counts,
-        iterations,
+        passes,
     )
 
 
@@ -1282,8 +1296,8 @@ def handle_response(response, request_time_dt, usage_metadata, is_streaming, ope
     one; giving them beside a route raises TypeError. Any label or host
     missing is worked out from the response's model. The record leaves ``model_host`` out when
     that host is None.
-    ``usage_iterations`` stands in for ``usage.iterations`` when a stream's
-    usage chunk dropped them; ``iteration_request`` is what the pass records
+    ``usage_iterations``, when given, is read instead of ``usage.iterations``,
+    which a stream's usage chunk drops before LiteLLM 1.114; ``iteration_request`` is what the pass records
     read the advisor's model from. ``failure`` marks the record of a failed
     call: stop reason ERROR, with its error reason and its own key.
     A call Perplexity served sends the cost Perplexity reported, whose total
@@ -1330,10 +1344,12 @@ def handle_response(response, request_time_dt, usage_metadata, is_streaming, ope
         )
         input_tokens = billable_input_tokens(
             without_openai_cache_writes(prompt_tokens, reported_usage),
-            cache_read_tokens,
+            cache_read_the_sdk_takes_out(cache_read_tokens, *upstream_sources),
             cache_creation_inside_litellm_prompt(cache_creation_tokens, *upstream_sources),
             prompt_tokens_fold_cache(*upstream_sources),
         )
+        total_tokens = total_beside_a_kept_read(
+            total_tokens, input_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, *upstream_sources)
 
         logger.debug(
             "LiteLLM completion token usage - prompt: %d, completion: %d, "

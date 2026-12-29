@@ -121,7 +121,7 @@ def drive_metering(coro):
 
 
 def make_key_dict(user_email="", key_alias="", team_alias=None, metadata=None,
-                  request_route=None):
+                  request_route=None, user_id=None):
     """Stand-in for LiteLLM's UserAPIKeyAuth.
 
     Plain attributes rather than a MagicMock: a bare MagicMock attribute is
@@ -134,6 +134,7 @@ def make_key_dict(user_email="", key_alias="", team_alias=None, metadata=None,
     the hook under test.
     """
     return SimpleNamespace(
+        user_id=user_id,
         user_email=user_email,
         key_alias=key_alias,
         team_alias=team_alias,

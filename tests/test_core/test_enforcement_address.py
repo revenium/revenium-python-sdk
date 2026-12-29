@@ -168,6 +168,14 @@ class TestWhatRecoveryAcceptsAndLogs:
         assert enforcement._fetch_rules() is None
         assert enforcement._recovered_enforcement_addresses == {}
 
+    def test_a_sibling_whose_reply_holds_no_list_of_rules_is_not_adopted(self, fetch_env):
+        monkeypatch, _ = fetch_env
+        monkeypatch.setenv("REVENIUM_ENFORCEMENT_BASE_URL", "https://api.revenium.ai")
+        stub_get(monkeypatch, [_response(ORIGIN_RULES, 404), _response(HOSTED_RULES, 200, body={})])
+
+        assert enforcement._fetch_rules() is None
+        assert enforcement._recovered_enforcement_addresses == {}
+
     def test_a_recovered_address_that_stops_answering_flips_back(self, fetch_env, caplog):
         monkeypatch, _ = fetch_env
         monkeypatch.setenv("REVENIUM_ENFORCEMENT_BASE_URL", "https://api.revenium.ai")

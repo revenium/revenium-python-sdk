@@ -33,6 +33,7 @@ from typing import Any, Callable, Deque, Dict, FrozenSet, Iterator, List, NamedT
 import httpx
 
 from revenium_middleware._core.config import read_env_number
+from revenium_middleware._core.failure_kind import failure_kind
 from revenium_middleware._core.log_sanitize import address_origin
 from revenium_middleware._core.delivery_circuit import (
     Destination,
@@ -501,13 +502,6 @@ def endpoint_answered(exc: BaseException) -> bool:
     return isinstance(getattr(getattr(exc, "response", None), "status_code", None), int)
 
 
-def _failure_without_address(error: BaseException) -> str:
-    """The failure's class and HTTP status: an HTTP error's own text quotes the request URL, path included."""
-    status = getattr(getattr(error, "response", None), "status_code", None)
-    name = type(error).__name__
-    return f"{name} (HTTP {status})" if isinstance(status, int) else name
-
-
 def _redirect_target(response: httpx.Response) -> str:
     location = response.headers.get("location")
     if not location:
@@ -850,7 +844,7 @@ def _sort_outcomes(
                 "unreachable: %s",
                 event.kind,
                 describe_destination(lane.destination),
-                _failure_without_address(error),
+                failure_kind(error),
             )
             retry.append(event)
             unreachable.add(lane)

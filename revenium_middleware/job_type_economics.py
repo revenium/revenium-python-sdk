@@ -38,7 +38,7 @@ from ._core.config import (
     revenium_address_from_usage_address,
 )
 from ._core.exceptions import OutcomeReportingError
-from ._core.metering import current_client
+from ._core.metering import current_address
 from ._core.outcomes import (
     _NON_IDEMPOTENT_RETRY_STATUSES,
     _request_with_retry,
@@ -171,9 +171,9 @@ def _economics_address(profitstream_base_url: Optional[str]) -> str:
     """Where economics calls go: an outcome address when one is set, else the address usage records go to."""
     if profitstream_base_url or outcome_address_is_configured():
         return get_profitstream_base_url(profitstream_base_url)
-    sdk_client = current_client()
-    if sdk_client is not None:
-        return revenium_address_from_usage_address(str(sdk_client.base_url))
+    usage_address = current_address()
+    if usage_address is not None:
+        return revenium_address_from_usage_address(usage_address)
     return get_profitstream_base_url()
 
 

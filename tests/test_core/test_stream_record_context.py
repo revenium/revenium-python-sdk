@@ -7,15 +7,17 @@ key, or none at all once the request's block had closed. An OpenAI stream
 abandoned without ``close()`` took the job of whichever request happened to
 run the garbage collector.
 
-A streamed LangChain call on a model only the LangChain callback records keeps
-the job and key that were active when its first chunk was read, which is when
-LangChain starts the run (BACK-4436).
+A LangChain stream keeps the job, key and fields that were active when it was
+created, though LangChain starts the run only when its first chunk is read
+(BACK-4436, BACK-6236).
 """
 import asyncio
 import contextvars
 import gc
 import itertools
 import threading
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +31,7 @@ from revenium_middleware._core.context import (
 
 from .test_metering_key_switch import (  # noqa: F401  keys is a fixture
     KEY_A, KEY_B, NOW, STREAM_SITES, anthropic_kwargs, anthropic_messages, drain, gemini_chunk, keys,
-    ollama_chunks, only_scoped_keys, openai_chunks, openai_completion, records, records_under,
+    ollama_chunks, only_scoped_keys, openai_chunks, openai_completion, records,
 )
 
 CUSTOMER_A = {"organizationName": "CustomerA"}
@@ -214,18 +216,157 @@ def test_a_stream_read_after_its_job_block_closed_keeps_that_job_and_key(site, k
     assert sent(keys.a) == [("job-A", "idem-A", "CustomerA")]
 
 
-@pytest.mark.xfail(strict=True, reason="LangChain starts the run at the first chunk read, "
-                                       "and the SDK does not patch Runnable.stream to capture earlier")
-def test_a_langchain_stream_created_in_a_job_but_first_read_after_its_block_closed_keeps_that_job(keys):
+# --- a LangChain stream keeps what was active when it was created ----------------
+
+def in_a_chain(model):
+    from langchain_core.output_parsers import StrOutputParser
+    from langchain_core.runnables import RunnableLambda
+    return RunnableLambda(lambda text: text) | model | StrOutputParser()
+
+
+def in_a_langgraph_agent(model):
+    pytest.importorskip("langgraph")
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    def call_the_model(state):
+        reply = None
+        for chunk in model.stream(state["messages"]):
+            reply = chunk if reply is None else reply + chunk
+        return {"messages": [reply]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("model", call_the_model)
+    graph.add_edge(START, "model")
+    graph.add_edge("model", END)
+    return graph.compile()
+
+
+def in_a_runnable_defined_after_the_sdk(model):
+    from langchain_core.runnables import Runnable
+
+    class Relay(Runnable):
+        def invoke(self, input, config=None, **kwargs):
+            return model.invoke(input, config, **kwargs)
+
+        def stream(self, input, config=None, **kwargs):
+            yield from model.stream(input, config, **kwargs)
+
+        async def astream(self, input, config=None, **kwargs):
+            async for chunk in model.astream(input, config, **kwargs):
+                yield chunk
+
+    return Relay()
+
+
+def read_to_the_end(stream):
+    if hasattr(stream, "__aiter__"):
+        async def read():
+            async for _chunk in stream:
+                pass
+        asyncio.run(read())
+    else:
+        list(stream)
+
+
+def langgraph_input():
+    return {"messages": [("user", "hi")]}
+
+
+LANGCHAIN_STREAMS = {
+    "model.stream": lambda: callback_only_streaming_chat_model().stream("hi"),
+    "model.astream": lambda: callback_only_streaming_chat_model().astream("hi"),
+    "chain.stream": lambda: in_a_chain(callback_only_streaming_chat_model()).stream("hi"),
+    "chain.astream": lambda: in_a_chain(callback_only_streaming_chat_model()).astream("hi"),
+    "chain.astream_events": lambda: in_a_chain(callback_only_streaming_chat_model()).astream_events(
+        "hi", version="v2"),
+    "langgraph.stream": lambda: in_a_langgraph_agent(callback_only_streaming_chat_model()).stream(langgraph_input()),
+    "langgraph.astream": lambda: in_a_langgraph_agent(callback_only_streaming_chat_model()).astream(
+        langgraph_input()),
+    "runnable_defined_later.stream": lambda: in_a_runnable_defined_after_the_sdk(
+        callback_only_streaming_chat_model()).stream("hi"),
+    "runnable_defined_later.astream": lambda: in_a_runnable_defined_after_the_sdk(
+        callback_only_streaming_chat_model()).astream("hi"),
+}
+
+
+@pytest.mark.parametrize("stream", sorted(LANGCHAIN_STREAMS))
+def test_a_langchain_stream_created_in_a_job_but_first_read_after_its_block_closed_keeps_that_job(stream, keys):
     created = []
-    in_job_a(lambda _a: created.append(callback_only_streaming_chat_model().stream("hi")))
-    list(created[0])
+    in_job_a(lambda _a: created.append(LANGCHAIN_STREAMS[stream]()))
+    read_to_the_end(created[0])
     drain()
 
     assert sent(keys.a) == [("job-A", "idem-A", "CustomerA")]
 
 
-# --- what a LangChain stream takes when its first chunk is read ------------------
+@pytest.mark.parametrize("stream", sorted(LANGCHAIN_STREAMS))
+def test_a_langchain_stream_created_in_one_job_and_read_in_another_is_recorded_in_the_first_job(stream, keys):
+    created = []
+    in_job_a(lambda _a: created.append(LANGCHAIN_STREAMS[stream]()))
+
+    def read_in_job_b():
+        enter_job("B")
+        read_to_the_end(created[0])
+
+    contextvars.copy_context().run(read_in_job_b)
+    drain()
+
+    assert sent(keys.a) == [("job-A", "idem-A", "CustomerA")]
+    assert sent(keys.b) == []
+
+
+def read_one_chunk_per_worker_thread(stream):
+    """As Starlette's ``StreamingResponse`` reads a sync stream: each chunk on a
+    worker thread, in a copy of the response's context."""
+    finished = object()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        while workers.submit(contextvars.copy_context().run, next, stream, finished).result() is not finished:
+            pass
+
+
+@pytest.mark.parametrize("stream", ["model.stream", "chain.stream", "langgraph.stream"])
+def test_a_langchain_stream_returned_from_a_job_and_read_on_worker_threads_keeps_that_job(stream, keys):
+    created = []
+    in_job_a(lambda _a: created.append(LANGCHAIN_STREAMS[stream]()))
+    read_one_chunk_per_worker_thread(created[0])
+    drain()
+
+    assert sent(keys.a) == [("job-A", "idem-A", "CustomerA")]
+
+
+def test_a_langchain_stream_whose_own_body_opens_a_metering_key_block_can_be_read_on_worker_threads(keys):
+    model = callback_only_streaming_chat_model()
+    from langchain_core.runnables import Runnable
+
+    class UnderCustomerB(Runnable):
+        def invoke(self, input, config=None, **kwargs):
+            raise AssertionError("only streamed here")
+
+        def stream(self, input, config=None, **kwargs):
+            with revenium_middleware.metering_key(KEY_B):
+                yield from model.stream(input, config, **kwargs)
+
+    created = []
+    in_job_a(lambda _a: created.append(UnderCustomerB().stream("hi")))
+    read_one_chunk_per_worker_thread(created[0])
+    drain()
+
+    assert sent_under(keys, KEY_B) == [("job-A", "idem-A", "CustomerA")]
+
+
+@pytest.mark.parametrize("stream", ["model.stream", "model.astream"])
+def test_a_langchain_stream_created_in_a_job_and_never_read_sends_nothing_and_is_freed(stream, keys):
+    created = []
+    in_job_a(lambda _a: created.append(weakref.ref(LANGCHAIN_STREAMS[stream]())))
+    gc.collect()
+    drain()
+
+    assert created[0]() is None
+    assert sent(keys.a) == sent(keys.b) == []
+    assert keys.factory.built == {}
+
+
+# --- what a LangChain stream takes from the blocks it was created in -------------
 
 SUBSCRIBER = {"id": "subscriber-from-the-decorator"}
 
@@ -235,64 +376,76 @@ def delivered_subscribers(client):
             if name.startswith("create_")]
 
 
-def test_a_langchain_stream_returned_unread_from_a_metering_key_block_with_no_default_key_is_not_recorded(
-        only_scoped_keys):
+def sent_under(keys, api_key):
+    return [record for (key, _url), client in keys.factory.built.items() if key == api_key
+            for record in sent(client)]
+
+
+@pytest.mark.parametrize("stream", ["model.stream", "model.astream"])
+def test_a_langchain_stream_returned_unread_from_a_metering_key_block_with_no_default_key_is_recorded_under_that_key(
+        stream, only_scoped_keys):
     created = []
 
     def create_in_the_blocks(_a_block):
         with revenium_middleware.metering_key(KEY_A):
-            created.append(callback_only_streaming_chat_model().stream("hi"))
+            created.append(LANGCHAIN_STREAMS[stream]())
 
     in_job_a(create_in_the_blocks)
-    list(created[0])
+    read_to_the_end(created[0])
     drain()
 
-    every_client = [only_scoped_keys.a, only_scoped_keys.b, *only_scoped_keys.factory.built.values()]
-    assert all(records(client) == [] for client in every_client)
-    assert len(only_scoped_keys.factory.built) == 1
+    assert sent_under(only_scoped_keys, KEY_A) == [("job-A", "idem-A", "CustomerA")]
+    assert records(only_scoped_keys.a) == records(only_scoped_keys.b) == []
 
 
-def test_a_langchain_stream_returned_unread_from_a_metering_key_block_is_recorded_under_the_default_key(keys):
+@pytest.mark.parametrize("stream", ["model.stream", "model.astream"])
+def test_a_langchain_stream_returned_unread_from_a_metering_key_block_is_recorded_under_that_key_not_the_default(
+        stream, keys):
     created = []
 
     def create_in_the_blocks(_a_block):
         with revenium_middleware.metering_key(KEY_B):
-            created.append(callback_only_streaming_chat_model().stream("hi"))
+            created.append(LANGCHAIN_STREAMS[stream]())
 
     in_job_a(create_in_the_blocks)
-    list(created[0])
+    read_to_the_end(created[0])
     drain()
 
-    assert [(job, org) for job, _idem, org in sent(keys.a)] == [(None, "CustomerA")]
-    assert records_under(keys, KEY_B) == []
-    assert sent(keys.b) == []
+    assert sent_under(keys, KEY_B) == [("job-A", "idem-A", "CustomerA")]
+    assert sent(keys.a) == sent(keys.b) == []
 
 
-def test_a_langchain_stream_created_in_one_job_and_first_read_in_another_is_recorded_in_the_second_job(keys):
-    created = []
-    in_job_a(lambda _a: created.append(callback_only_streaming_chat_model().stream("hi")))
+@pytest.mark.parametrize("stream", ["model.stream", "model.astream"])
+def test_with_selective_metering_a_langchain_stream_is_metered_by_where_it_was_created(stream, keys, monkeypatch):
+    monkeypatch.setenv("REVENIUM_SELECTIVE_METERING", "true")
 
-    def read_in_job_b():
-        enter_job("B")
-        list(created[0])
+    @revenium_middleware.revenium_meter()
+    def created_inside_a_metered_function():
+        return SimpleNamespace(body=LANGCHAIN_STREAMS[stream]())
 
-    contextvars.copy_context().run(read_in_job_b)
+    @revenium_middleware.revenium_meter()
+    def read_inside_a_metered_function(created_outside):
+        read_to_the_end(created_outside)
+
+    read_to_the_end(created_inside_a_metered_function().body)
+    drain()
+    recorded_when_created_inside = len(sent(keys.a))
+    read_inside_a_metered_function(LANGCHAIN_STREAMS[stream]())
     drain()
 
-    assert sent(keys.a) == [("job-B", "idem-B", "CustomerA")]
-    assert sent(keys.b) == []
+    assert (recorded_when_created_inside, len(sent(keys.a))) == (1, 1)
 
 
-def test_a_langchain_stream_first_read_outside_its_revenium_metadata_function_loses_those_fields(keys):
+@pytest.mark.parametrize("stream", ["model.stream", "model.astream"])
+def test_a_langchain_stream_first_read_outside_its_revenium_metadata_function_keeps_those_fields(stream, keys):
     @revenium_middleware.revenium_metadata(subscriber=SUBSCRIBER)
     def answer():
-        return SimpleNamespace(body=callback_only_streaming_chat_model().stream("hi"))
+        return SimpleNamespace(body=LANGCHAIN_STREAMS[stream]())
 
-    list(answer().body)
+    read_to_the_end(answer().body)
     drain()
 
-    assert [(job, org) for job, _idem, org in sent(keys.a)] == [(None, "CustomerA")]
-    assert delivered_subscribers(keys.a) == [None]
+    assert delivered_subscribers(keys.a) == [SUBSCRIBER]
 
 
 def test_a_langchain_stream_returned_bare_from_its_revenium_metadata_function_keeps_those_fields(keys):

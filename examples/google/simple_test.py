@@ -108,7 +108,7 @@ def validate_environment(provider):
             print("   3. Run the test again")
             return False
 
-        print(f" Google API Key: {google_api_key[:10]}...")
+        print(" Google API Key: set")
 
     elif provider == "vertex-ai":
         project_id = os.getenv("GOOGLE_CLOUD_PROJECT")
@@ -132,7 +132,7 @@ def validate_environment(provider):
         print(f" Location: {location}")
 
     if revenium_key:
-        print(f" Revenium Key: {revenium_key[:10]}...")
+        print(" Revenium Key: set")
 
     return True
 

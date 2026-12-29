@@ -16,15 +16,16 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM_MODEL = "claude-haiku-4-5-20251001"
+TEXT_ANSWER = [{"type": "text", "text": "ok"}]
 
 
-def _message(message_id, usage):
+def _message(message_id, usage, content=None):
     return {
         "id": message_id,
         "type": "message",
         "role": "assistant",
         "model": UPSTREAM_MODEL,
-        "content": [{"type": "text", "text": "ok"}],
+        "content": content or TEXT_ANSWER,
         "stop_reason": "end_turn",
         "stop_sequence": None,
         "usage": usage,
@@ -36,17 +37,26 @@ def _delta_usage(usage):
     return {name: value for name, value in usage.items() if name != "cache_creation"}
 
 
-def _stream_events(message_id, usage, start_usage=None):
+def _content_block_events(index, block):
+    """A text block streams its text as a delta; any other block arrives whole on its start event."""
+    is_text = block["type"] == "text"
+    started = {**block, "text": ""} if is_text else block
+    events = [("content_block_start", {"type": "content_block_start", "index": index, "content_block": started})]
+    if is_text:
+        events.append(("content_block_delta", {"type": "content_block_delta", "index": index,
+                                               "delta": {"type": "text_delta", "text": block["text"]}}))
+    events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    return events
+
+
+def _stream_events(message_id, usage, start_usage=None, content=None):
     start = _message(message_id, {**(start_usage or usage), "output_tokens": 1})
     start["content"] = []
     start["stop_reason"] = None
+    blocks = content or TEXT_ANSWER
     events = [
         ("message_start", {"type": "message_start", "message": start}),
-        ("content_block_start", {"type": "content_block_start", "index": 0,
-                                 "content_block": {"type": "text", "text": ""}}),
-        ("content_block_delta", {"type": "content_block_delta", "index": 0,
-                                 "delta": {"type": "text_delta", "text": "ok"}}),
-        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        *(event for index, block in enumerate(blocks) for event in _content_block_events(index, block)),
         ("message_delta", {"type": "message_delta",
                            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                            "usage": _delta_usage(usage)}),
@@ -65,11 +75,11 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         message_id = "msg_" + uuid.uuid4().hex
-        usage = self.server.usage
+        usage, content = self.server.usage, self.server.content
         if body.get("stream"):
-            self._send("text/event-stream", _stream_events(message_id, usage, self.server.start_usage))
+            self._send("text/event-stream", _stream_events(message_id, usage, self.server.start_usage, content))
             return
-        self._send("application/json", json.dumps(_message(message_id, usage)).encode())
+        self._send("application/json", json.dumps(_message(message_id, usage, content)).encode())
 
     def _send(self, content_type, payload):
         self.send_response(200)
@@ -79,15 +89,17 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def start_upstream(usage, start_usage=None):
+def start_upstream(usage, start_usage=None, content=None):
     """Serve the fake upstream on a free loopback port, answering with ``usage``; the caller shuts it down.
 
     ``start_usage`` replaces ``usage`` on a stream's ``message_start``, for a
     usage the live API sends only on ``message_delta``, such as ``iterations``.
+    ``content`` replaces the one-word text answer, for a turn that carries other blocks.
     """
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.usage = usage
     server.start_usage = start_usage
+    server.content = content
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 

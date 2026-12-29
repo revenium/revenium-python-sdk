@@ -124,8 +124,8 @@ async def test_guardrail_subtracts_only_the_write_when_a_call_reads_and_writes(g
 
 @pytest.mark.asyncio
 async def test_guardrail_subtracts_only_the_write_from_a_responses_shaped_usage(guardrail, submit):
-    """The read is not extracted from the Responses spelling on this route
-    (pre-existing, out of scope), so only input and creation are pinned here."""
+    """Only input and creation are pinned here; the read is covered in
+    test_proxy_unstreamed_cache_read.py."""
     await through_the_guardrail(guardrail, responses_shaped(6000, 10, 4000, 1500))
 
     args = submitted_args(submit)
@@ -234,20 +234,81 @@ async def test_guardrail_sends_the_12h_share_of_a_responses_write(guardrail, sub
     assert args["input_token_count"] == 3
 
 
-def test_deprecated_callback_sends_no_12h_share_because_litellm_logs_responses_usage_as_chat_usage():
-    """LiteLLM hands logging callbacks the Responses usage converted to chat usage, which keeps
-    ``cache_write_tokens`` and drops the TTL split. Should a LiteLLM release start carrying it,
-    this fails and the paths that send the 12-hour share need restating."""
-    from litellm.responses.utils import ResponseAPILoggingUtils
+def bridged_chat_usage(prompt, completion, written, twelve_hour):
+    """The chat usage LiteLLM reports for a call it served through OpenAI's Responses API.
 
-    logged = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
-        litellm_responses_usage(4583, 5, 4580, TWELVE_HOUR_SHARE))
+    A plain dict, because LiteLLM releases that do not know the 12-hour key drop it from ``Usage``.
+    """
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": written,
+            "cache_creation_tokens": written,
+            "cache_creation_token_details": {
+                "ephemeral_12h_input_tokens": twelve_hour,
+                "ephemeral_30m_input_tokens": written - twelve_hour,
+            },
+        },
+    }
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streamed", "streamed"])
+async def test_guardrail_sends_the_12h_share_of_a_bridged_chat_write(
+    stream, guardrail, submit
+):
+    data = guardrail_data(
+        stream=stream, model=OPENAI_MODEL, custom_llm_provider="openai"
+    )
+
+    await through_the_guardrail(
+        guardrail, bridged_chat_usage(2000, 5, 1500, 1000), data=data
+    )
+
+    args = submitted_args(submit)
+    assert args["is_streamed"] is stream
+    assert args["cache_creation12h_token_count"] == 1000
+    assert args["cache_creation_token_count"] == 1500
+    assert args["input_token_count"] == 500
+
+
+def metered_by_the_deprecated_callback(hook, usage):
     with patch.object(deprecated_callback, "run_async_in_thread", side_effect=drive_metering), \
             patch.object(deprecated_callback, "get_client", return_value=object()), \
             patch.object(deprecated_callback, "submit_ai_event") as mock_submit:
-        _success(logged)
+        hook(usage)
+        return submitted_args(mock_submit)
 
-        args = submitted_args(mock_submit)
-        assert "cache_creation12h_token_count" not in args
-        assert args["cache_creation_token_count"] == 4580
+
+@pytest.mark.parametrize("hook", [_success, _failure], ids=["success", "failure"])
+def test_deprecated_callback_sends_the_12h_share_of_a_bridged_chat_write(hook):
+    args = metered_by_the_deprecated_callback(
+        hook, bridged_chat_usage(2000, 5, 1500, 1000)
+    )
+
+    assert args["cache_creation12h_token_count"] == 1000
+    assert args["cache_creation_token_count"] == 1500
+    assert args["input_token_count"] == 500
+
+
+def test_deprecated_callback_sends_the_12h_share_litellm_keeps_when_it_logs_responses_usage_as_chat_usage():
+    """LiteLLM hands logging callbacks the Responses usage converted to chat usage. Releases that
+    drop the TTL split in that conversion leave nothing to send."""
+    from litellm.responses.utils import ResponseAPILoggingUtils
+
+    logged = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
+        litellm_responses_usage(4583, 5, 4580, TWELVE_HOUR_SHARE)
+    )
+    split = getattr(logged.prompt_tokens_details, "cache_creation_token_details", None)
+    if getattr(split, "ephemeral_12h_input_tokens", None) is None:
+        pytest.skip(
+            "the installed LiteLLM drops the 12-hour share when it converts Responses usage"
+        )
+
+    args = metered_by_the_deprecated_callback(_success, logged)
+
+    assert args["cache_creation12h_token_count"] == TWELVE_HOUR_SHARE
+    assert args["cache_creation_token_count"] == 4580

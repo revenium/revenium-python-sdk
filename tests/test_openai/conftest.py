@@ -7,6 +7,7 @@ tests run without making real API calls to OpenAI or Revenium.
 """
 
 import pytest
+from openai.resources.responses import AsyncResponses, Responses
 from unittest.mock import MagicMock, patch
 from revenium_middleware import shutdown_event
 
@@ -211,3 +212,17 @@ def mock_azure_client():
     client.api_key = "test-azure-key"
     return client
 
+
+def unwrap_openai_responses_middleware(monkeypatch):
+    for cls in (Responses, AsyncResponses):
+        attribute = cls.__dict__["create"]
+        while hasattr(attribute, "_self_wrapper"):
+            attribute = attribute.__wrapped__
+        monkeypatch.setattr(cls, "create", attribute)
+
+
+@pytest.fixture
+def without_openai_responses_middleware(monkeypatch):
+    """``responses.create`` as it is when no Revenium integration was imported, so
+    a LangChain callback is what records the call."""
+    unwrap_openai_responses_middleware(monkeypatch)

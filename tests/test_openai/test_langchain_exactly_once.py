@@ -43,6 +43,7 @@ from revenium_middleware._core.call_ownership import (  # noqa: E402
     reset_claimed_response_ids, take_callback_metadata, transport_claim_mark, with_callback_metadata,
     _ClaimedResponseIds, _published_in_context,
 )
+from revenium_middleware._core.package_versions import installed_version, release_of  # noqa: E402
 from revenium_middleware.openai import middleware as openai_middleware  # noqa: E402
 from revenium_middleware.openai.langchain import ReveniumCallbackHandler, attach_to, wrap  # noqa: E402
 from revenium_middleware.openai.langchain import _model_call  # noqa: E402
@@ -50,7 +51,11 @@ from revenium_middleware.openai.langchain import _model_call  # noqa: E402
 from entry_points import mistral  # noqa: E402
 
 from .openai_transport import CHUNKED_STREAMS, answer_every_transport, http_library_of  # noqa: E402
-from .responses_stream_events import event_payloads, usage_payload  # noqa: E402
+from .conftest import unwrap_openai_responses_middleware  # noqa: E402
+from .responses_stream_events import (  # noqa: E402
+    CUSTOM_TOOL_CALL, FUNCTION_CALL, TERMINAL_STATUS, WEB_SEARCH_CALL, event_payloads, response_payload,
+    usage_payload,
+)
 from .test_openai_sdk_entry_points import in_chunks_of  # noqa: E402
 
 INPUT_TOKENS = 13
@@ -80,6 +85,7 @@ class StubOpenAI:
         self.text_answers_by_prompt = {}
         self.bodies = []
         self.closed_streams = 0
+        self.responses_answer = {}
         self._lock = threading.Lock()
 
     def respond(self, request):
@@ -95,7 +101,7 @@ class StubOpenAI:
         if request.url.path.endswith("/completions") and not request.url.path.endswith("/chat/completions"):
             response = self._text_completion(response_id, body, usage, http)
         elif request.url.path.endswith("/responses"):
-            response = self._responses_stream(response_id, http)
+            response = self._responses_answered(response_id, body, http)
         elif not body.get("stream"):
             response = http.Response(200, json={
                 "id": response_id, "object": "chat.completion", "created": 1, "model": OPENAI_DATED,
@@ -158,8 +164,19 @@ class StubOpenAI:
         return http.Response(200, headers={"content-type": "text/event-stream"},
                               stream=CHUNKED_STREAMS[http](in_chunks_of(64)(body.encode())))
 
+    def _responses_answered(self, response_id, body, http):
+        if body.get("stream"):
+            return self._responses_stream(response_id, http)
+        answer = dict(self.responses_answer)
+        terminal_status = TERMINAL_STATUS[answer.pop("terminal", "response.completed")]
+        payload = response_payload(
+            status=answer.pop("status", terminal_status),
+            usage=usage_payload(input_tokens=INPUT_TOKENS, output_tokens=OUTPUT_TOKENS), **answer)
+        return http.Response(200, json=dict(payload, id=response_id, model=OPENAI_DATED))
+
     def _responses_stream(self, response_id, http):
-        events = event_payloads(usage=usage_payload(input_tokens=INPUT_TOKENS, output_tokens=OUTPUT_TOKENS))
+        events = event_payloads(usage=usage_payload(input_tokens=INPUT_TOKENS, output_tokens=OUTPUT_TOKENS),
+                                **self.responses_answer)
         for event in events:
             if "response" in event:
                 event["response"].update(id=response_id, model=OPENAI_DATED)
@@ -448,6 +465,71 @@ class TestChatOpenAIWithResponseHeaders:
         assert "".join(chunk.text for chunk in chunks) == "hi"
         assert chunks[0].response_metadata["headers"]
         assert_one_record(openai_stub, records, provider="OPENAI", streamed=True, transport=True)
+
+
+BROKEN_ARGUMENTS_CALL = dict(FUNCTION_CALL, arguments='{"city": ')
+CUT_OFF = {"terminal": "response.incomplete"}
+FILTERED = {"terminal": "response.incomplete", "incomplete_reason": "content_filter"}
+CANCELLED = {"status": "cancelled"}
+# langchain-openai before 1.8.5 passes no finish reason for a Responses answer.
+CANCELLED_STOP_REASON = "CANCELLED" if release_of(installed_version("langchain-openai")) >= (1, 8, 5) else "END"
+
+
+class TestResponsesStopReasonOnTheCallbackRecord:
+    @pytest.mark.usefixtures("without_openai_responses_middleware")
+    @pytest.mark.parametrize("call", [invoke, ainvoke, stream, astream])
+    @pytest.mark.parametrize("answer, stop_reason", [
+        pytest.param({}, "END", id="plain-text"),
+        pytest.param({"tool_calls": [WEB_SEARCH_CALL]}, "END", id="web-search"),
+        pytest.param(CUT_OFF, "TOKEN_LIMIT", id="cut-off"),
+        pytest.param(FILTERED, "ERROR", id="filtered"),
+        pytest.param({"tool_calls": [FUNCTION_CALL]}, "END_SEQUENCE", id="function-call"),
+        pytest.param({"tool_calls": [CUSTOM_TOOL_CALL]}, "END_SEQUENCE", id="custom-tool-call"),
+        pytest.param({"tool_calls": [BROKEN_ARGUMENTS_CALL]}, "END_SEQUENCE", id="broken-arguments"),
+        pytest.param(dict(CUT_OFF, tool_calls=[FUNCTION_CALL]), "TOKEN_LIMIT", id="cut-off-function-call"),
+        pytest.param(CANCELLED, CANCELLED_STOP_REASON, id="cancelled"),
+        pytest.param(dict(CANCELLED, tool_calls=[FUNCTION_CALL]), CANCELLED_STOP_REASON,
+                     id="cancelled-function-call"),
+    ])
+    def test_the_answers_own_reason_is_recorded(self, openai_stub, records, call, answer, stop_reason):
+        openai_stub.responses_answer = answer
+
+        call(with_callback(use_responses_api=True))
+
+        record = assert_one_record(openai_stub, records, provider="OPENAI",
+                                   streamed=call in (stream, astream), transport=False)
+        assert record["stop_reason"] == stop_reason
+
+    @pytest.mark.usefixtures("without_openai_responses_middleware")
+    def test_a_cut_off_reason_that_is_not_text_still_sends_the_record(self, openai_stub, records):
+        openai_stub.responses_answer = dict(CUT_OFF, incomplete_reason=["max_output_tokens"])
+
+        invoke(with_callback(use_responses_api=True))
+
+        record = assert_one_record(openai_stub, records, provider="OPENAI", streamed=False, transport=False)
+        assert record["stop_reason"] == "END"
+
+    @pytest.mark.parametrize("call", [invoke, ainvoke])
+    @pytest.mark.parametrize("answer, stop_reason", [
+        pytest.param(CUT_OFF, "TOKEN_LIMIT", id="cut-off"),
+        pytest.param(FILTERED, "ERROR", id="filtered"),
+    ])
+    def test_a_model_used_before_the_wraps_were_in_place(
+            self, openai_stub, records, monkeypatch, call, answer, stop_reason):
+        """LangChain keeps the ``create`` that ``invoke`` or ``ainvoke`` first called, so the callback goes
+        on recording those calls."""
+        model = with_callback(use_responses_api=True)
+        with monkeypatch.context() as before_the_import:
+            unwrap_openai_responses_middleware(before_the_import)
+            call(model)
+        records.clear()
+        openai_stub.responses_answer = answer
+
+        call(model)
+
+        assert len(records) == 1, records
+        assert records[0]["transaction_id"].startswith("langchain-")
+        assert records[0]["stop_reason"] == stop_reason
 
 
 @pytest.mark.usefixtures("without_anthropic_middleware")
@@ -1754,6 +1836,50 @@ class Delegating(BaseChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         return ChatResult(generations=[ChatGeneration(message=self.inner.invoke(messages))])
+
+
+class DelegatingStream(BaseChatModel):
+    """A model that streams the answer of another model, which has its own callback."""
+
+    inner: BaseChatModel
+
+    @property
+    def _llm_type(self):
+        return "delegating-stream"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        raise AssertionError("only streamed here")
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        for chunk in self.inner.stream(messages):
+            yield ChatGenerationChunk(message=chunk)
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        async for chunk in self.inner.astream(messages):
+            yield ChatGenerationChunk(message=chunk)
+
+
+def opening_each_stream_in_its_own_task(model):
+    """As langchain-openai's stream-open timeout does on Python 3.11 and earlier,
+    where ``asyncio.wait_for`` awaits the request in a task of its own."""
+    create = model.async_client.create
+    model.async_client.create = lambda **kwargs: asyncio.ensure_future(create(**kwargs))
+    return model
+
+
+@pytest.mark.parametrize("inner", [
+    pytest.param(chat_openai, id="opened-in-the-callers-task"),
+    pytest.param(lambda: opening_each_stream_in_its_own_task(chat_openai()), id="opened-in-its-own-task"),
+])
+@pytest.mark.parametrize("read", [
+    pytest.param(lambda model: "".join(chunk.text for chunk in model.stream("hi")), id="stream"),
+    pytest.param(lambda model: asyncio.run(_astream_text(model)), id="astream"),
+])
+def test_a_model_that_streams_another_models_answer_is_recorded_once(openai_stub, records, read, inner):
+    model = wrap(DelegatingStream(inner=wrap(inner())), usage_metadata=CALLBACK_METADATA)
+
+    assert read(model) == "hi"
+    assert len(records) == 1, records
 
 
 class TestBatchedCallsEachCarryTheCallbackMetadata:

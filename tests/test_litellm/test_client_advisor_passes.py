@@ -1,8 +1,9 @@
 """LiteLLM client calls to Claude bill each advisor and compaction pass at its own model (BACK-4221).
 
 Anthropic bills an advisor pass at the advisor model's rate and a compaction
-pass outside the top-level usage. LiteLLM sums every pass into
-``prompt_tokens`` and ``completion_tokens`` and keeps the passes on
+pass outside the top-level usage. LiteLLM sums the passes into
+``prompt_tokens`` and ``completion_tokens`` (every pass before 1.115, all but
+the advisors that name their model from then on) and keeps them on
 ``usage.iterations``. The main record must carry only the executor's own
 tokens, and each pass must be its own record, as the direct Anthropic
 integration sends them.
@@ -225,6 +226,20 @@ def test_compaction_pass_is_recorded_under_the_response_model(style, submissions
     assert pass_record["transaction_id"] == main["transaction_id"] + "-iteration-0"
 
 
+@pytest.mark.parametrize("style", sorted(CALL_STYLES))
+def test_an_advisor_and_a_compaction_pass_each_get_their_record(style, submissions, anthropic_upstream):
+    """LiteLLM from 1.115 leaves the advisor out of its totals and keeps the compaction pass in."""
+    compaction = {"type": "compaction", "input_tokens": 1800, "output_tokens": 350}
+    CALL_STYLES[style](anthropic_upstream(executor_usage([compaction, *REPLAY_ITERATIONS])))
+
+    main, (compaction_row, advisor) = main_and_passes(submissions, 2)
+    assert (main["input_token_count"], main["output_token_count"], main["total_token_count"]) == (2171, 30, 2201)
+    assert (compaction_row["operation_subtype"], compaction_row["model"]) == ("compaction", main["model"])
+    assert (compaction_row["input_token_count"], compaction_row["output_token_count"]) == (1800, 350)
+    assert (advisor["operation_subtype"], advisor["model"]) == ("advisor_message", ADVISOR_MODEL)
+    assert (advisor["input_token_count"], advisor["output_token_count"]) == (2603, 202)
+
+
 NO_BILLED_PASSES = {
     "absent": None,
     "empty": [],
@@ -250,7 +265,7 @@ def test_a_call_without_billed_passes_sends_one_unchanged_record(style, case, su
 
 @pytest.mark.parametrize("prompt_tokens, completion_tokens", [(5000, 232), (4774, 31), (2000, 30)])
 def test_unrecognised_totals_send_one_unchanged_record(prompt_tokens, completion_tokens, submissions):
-    """Totals that are neither every pass nor the executor's alone are sent as reported, with no pass records."""
+    """Totals that match no known shape are sent as reported, with no pass record."""
     usage = SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                             iterations=REPLAY_ITERATIONS)
     response = litellm.ModelResponse(model="claude-haiku-4-5")

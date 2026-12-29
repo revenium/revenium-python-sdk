@@ -13,14 +13,17 @@ import socket
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from decimal import Decimal
 
 import httpx
 import pytest
+from leaked_key_parts import FAKE_KEY, SCOPED_FAKE_KEY, leaked_key_parts
 from typing_extensions import Annotated, Literal, Required, get_args, get_origin
 
-from revenium_middleware._core import metering, metering_pool, tool_event_transport
+from revenium_middleware._core import config, metering, metering_pool, tool_event_transport
 from revenium_middleware._core.exceptions import OutcomeAlreadyReportedError
+from revenium_middleware._core.metering_status import get_metering_status, on_metering_error
 from revenium_middleware._core.prompt_extraction import sanitize_credentials
 from revenium_middleware._metering import ReveniumMetering
 from revenium_middleware._metering._utils._transform import _maybe_transform_key, get_type_hints
@@ -1820,3 +1823,149 @@ def test_emit_completion_names_agent_name_and_currency_and_does_not_send_them(ca
     assert len(messages) == 1
     assert "agentName" in messages[0] and "currency" in messages[0]
     client.close()
+
+
+@pytest.mark.parametrize("emit, payload", [
+    ("emit_tool_event", _TOOL_EVENT),
+    ("emit_completion", _REQUIRED_COMPLETION_FIELDS),
+], ids=["emit_tool_event", "emit_completion"])
+def test_a_malformed_usage_key_never_reaches_a_log_or_an_error(
+    isolated_metering, keep_alive_meter, sdk_log_lines, emit, payload
+):
+    events = []
+    on_metering_error(events.append)
+
+    settings = _settings(api_key=f"{FAKE_KEY}\nmore", meter_base_url=keep_alive_meter.base_url)
+    with AgenticOutcomeClient(settings) as client:
+        getattr(client, emit)(payload)
+    delivered = metering_pool.wait_until_idle(10)
+
+    errors = [get_metering_status().last_error, *(event.error for event in events)]
+    leaked_in_logs = leaked_key_parts("\n".join(sdk_log_lines))
+    leaked_in_errors = leaked_key_parts("\n".join([*map(str, errors), *map(repr, errors)]))
+    assert delivered
+    assert (leaked_in_logs, leaked_in_errors) == ([], [])
+
+
+@pytest.fixture()
+def key_checks_forgotten(monkeypatch):
+    monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
+
+
+def _malformed_key() -> str:
+    return f"{SCOPED_FAKE_KEY}\nmore"
+
+
+def _refusal_of(call) -> tuple:
+    """Whether ``call`` raised ``ValueError``, and the key parts its message leaked."""
+    try:
+        call()
+    except ValueError as refused:
+        return True, leaked_key_parts(str(refused))
+    return False, []
+
+
+@pytest.mark.usefixtures("key_checks_forgotten")
+@pytest.mark.parametrize("emits", [
+    ["emit_completion"], ["emit_tool_event"], ["emit_completion", "emit_tool_event"],
+], ids=["emit_completion", "emit_tool_event", "both"])
+def test_a_malformed_usage_key_records_nothing_under_any_key(
+    recording_meters, isolated_metering, monkeypatch, process_client, sdk_log_lines, emits
+):
+    a, b = recording_meters
+    monkeypatch.delenv("REVENIUM_PROFITSTREAM_BASE_URL", raising=False)
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", b.meter_url)
+    process_client(a.meter_url)
+    with AgenticOutcomeClient(AgenticOutcomeSettings(api_key=_malformed_key(), team_id="TEAM")) as client:
+        for emit in emits:
+            getattr(client, emit)(_payload_for(emit))
+        _wait_for_delivery()
+        warnings = sum("usage is not being recorded" in line for line in sdk_log_lines)
+        refusals = [_refusal_of(lambda: client.create_job("job-1")),
+                    _refusal_of(lambda: client.report_outcome("job-1", {"executionStatus": "SUCCESS"}))]
+
+    assert (len(a.requests), len(b.requests), isolated_metering.stats()["size"]) == (0, 0, 0)
+    assert warnings == 1
+    assert refusals == [(True, []), (True, [])]
+
+
+@pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten")
+def test_a_malformed_write_key_keeps_usage_recorded_and_outcomes_refused(recording_meters):
+    a, _ = recording_meters
+    with AgenticOutcomeClient(_stub_settings(a, outcome_api_key=_malformed_key())) as client:
+        client.emit_completion(_payload_for("emit_completion"))
+        client.emit_tool_event(_payload_for("emit_tool_event"))
+        _wait_for_delivery()
+        refusal = _refusal_of(lambda: client.report_outcome("job-1", {"executionStatus": "SUCCESS"}))
+
+    assert sorted(request["path"] for request in a.requests) == [COMPLETIONS_PATH, TOOL_EVENTS_PATH]
+    assert refusal == (True, [])
+
+
+@pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten")
+def test_a_malformed_usage_key_leaves_the_callers_own_metering_client_in_use():
+    working_client, requests = _completion_client_recording_requests()
+    callers_own = working_client._metering_client
+    with AgenticOutcomeClient(_settings(api_key=_malformed_key()), metering_client=callers_own) as client:
+        client.emit_completion(_payload_for("emit_completion"))
+        _wait_for_delivery()
+
+    assert len(requests) == 1
+
+
+@pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten")
+def test_a_clean_usage_key_without_a_revenium_prefix_is_delivered(recording_meters):
+    """Guard: a gateway token without a Revenium prefix worked before malformed keys were checked."""
+    a, _ = recording_meters
+    with AgenticOutcomeClient(_stub_settings(a, api_key=FAKE_KEY)) as client:
+        client.emit_completion(_payload_for("emit_completion"))
+        client.emit_tool_event(_payload_for("emit_tool_event"))
+        _wait_for_delivery()
+
+    under_the_usage_key = [_header(request, "x-api-key") == FAKE_KEY for request in a.requests]
+    assert under_the_usage_key == [True, True]
+
+
+@pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten", "no_process_client")
+@pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
+def test_a_job_reaches_the_address_given_with_a_malformed_process_key(recording_meters, monkeypatch, suffix):
+    a, b = recording_meters
+    monkeypatch.delenv("REVENIUM_PROFITSTREAM_BASE_URL", raising=False)
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", b.meter_url)
+    metering.initialize_metering(api_key=_malformed_key(), base_url=a.base_url + suffix)
+
+    with AgenticOutcomeClient(AgenticOutcomeSettings(api_key=WRITE_KEY, team_id="TEAM")) as client:
+        client.create_job("job-1")
+
+    assert [request["path"] for request in a.requests] == ["/profitstream/v2/api/jobs?teamId=TEAM"]
+    assert len(b.requests) == 0
+
+
+@pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten")
+@pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
+def test_calls_in_a_switched_off_block_reach_the_address_of_the_block(
+    recording_meters, monkeypatch, process_client, suffix
+):
+    a, b = recording_meters
+    monkeypatch.delenv("REVENIUM_PROFITSTREAM_BASE_URL", raising=False)
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", b.meter_url)
+    process_client(b.meter_url)
+
+    with AgenticOutcomeClient(AgenticOutcomeSettings(api_key=WRITE_KEY, team_id="TEAM")) as client:
+        with metering.metering_key(_malformed_key(), base_url=a.base_url + suffix):
+            client.create_job("job-1")
+            client.emit_completion(_payload_for("emit_completion"))
+            client.emit_tool_event(_payload_for("emit_tool_event"))
+        _wait_for_delivery()
+
+    assert sorted(request["path"] for request in a.requests) == [
+        COMPLETIONS_PATH, TOOL_EVENTS_PATH, "/profitstream/v2/api/jobs?teamId=TEAM",
+    ]
+    assert len(b.requests) == 0
+
+
+def test_printed_settings_show_neither_key():
+    leaked = leaked_key_parts(repr(_settings(api_key=FAKE_KEY, outcome_api_key=FAKE_KEY)))
+    assert leaked == []

@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import logging
 import threading
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
@@ -443,7 +444,7 @@ class TestKeySetAfterImport:
     def key_set_after_import(self, monkeypatch):
         import revenium_middleware
         from revenium_middleware import _core
-        from revenium_middleware._core import metering, metering_submission
+        from revenium_middleware._core import config, metering, metering_submission
         from revenium_middleware.anthropic import middleware
 
         monkeypatch.delenv("REVENIUM_METERING_API_KEY", raising=False)
@@ -451,6 +452,8 @@ class TestKeySetAfterImport:
         for module in (metering, metering_submission, _core, revenium_middleware):
             monkeypatch.setattr(module, "client", None, raising=False)
         monkeypatch.setattr(metering, "_last_failed_key", None)
+        monkeypatch.setattr(metering, "_process_off", None, raising=False)
+        monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
         monkeypatch.setattr(middleware, "_thread_local", threading.local(), raising=False)
         shutdown_event.clear()
 
@@ -596,7 +599,7 @@ def no_metering_key(monkeypatch):
     """No key in the environment and no metering client built yet."""
     import revenium_middleware
     from revenium_middleware import _core
-    from revenium_middleware._core import metering, metering_submission
+    from revenium_middleware._core import config, metering, metering_submission
     from revenium_middleware.anthropic import middleware
 
     monkeypatch.delenv("REVENIUM_METERING_API_KEY", raising=False)
@@ -604,6 +607,8 @@ def no_metering_key(monkeypatch):
     for module in (metering, metering_submission, _core, revenium_middleware):
         monkeypatch.setattr(module, "client", None, raising=False)
     monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
     monkeypatch.setattr(middleware, "_thread_local", threading.local(), raising=False)
     monkeypatch.setattr(metering, "_new_client", lambda key, url: _fake_metering_client())
     shutdown_event.clear()

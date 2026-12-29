@@ -25,6 +25,26 @@ client.report_outcome("job-id", {
 client.close()
 ```
 
+If one of your tool steps stands for a person's time, register its tool first. See [People's time](#peoples-time).
+
+## People's time
+
+ROI shows a tool's cost as Human only when the tool's type is Human. Every other type counts as a tool cost. The type belongs to the registered tool, and a tool event cannot carry it. The first event for an unknown tool registers that tool as Custom, so register a tool for people's time before you send its first event:
+
+```bash
+curl -X POST https://api.revenium.ai/profitstream/v2/api/tools \
+  -H "x-api-key: $REVENIUM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"teamId": "<your team id>", "toolId": "human_escalation", "name": "human_escalation", "toolType": "HUMAN", "enabled": true}'
+```
+
+The SDK has no method for this request. See the [Tools endpoints](https://revenium.readme.io/reference/get_tool).
+
+The example scripts send this request for `human_escalation` before the first job, and stop without sending anything if it fails. For your own step, add `tool_type="HUMAN"` to its `ToolStep`.
+
+- **Your account has more than one team:** set `REVENIUM_TEAM_ID` to the API key's team. Otherwise the tool can be registered in one team while its charges go to another.
+- **You ran an older copy of these scripts:** your team already has `human_escalation` as Custom. The scripts leave it as it is and print a warning. Change its type to Human once, under **Billing & pricing > Cost Sources**, **Tools** tab. Charges already recorded keep the type they had.
+
 ## Economics, baselines and period facts
 
 Job-type economics and period facts use the same write key as outcomes. Keep a
@@ -112,6 +132,15 @@ export REVENIUM_API_KEY=rev_sk_...
 workloads. To load just one: `./load-demo.sh sales` (or `coding`, `support`); `./load-demo.sh list`
 shows the available examples.
 
+The last line is the result, and it always gives the number of warnings and errors the SDK logged:
+
+- `DONE.`: every example finished.
+- `FAILED:`, on stderr, with exit code 1: it names each example that failed or did not finish, and the cause, such as `took too long and was stopped` or `stopped from outside by signal 9 before it finished`.
+
+The loader shows only what the example scripts print themselves. SDK log lines and Python tracebacks are never shown, because they can contain your API key. To see them, run the example directly, as below.
+
+The loader waits for an example's shutdown for as long as `REVENIUM_SHUTDOWN_TIMEOUT_SECONDS` allows (5 seconds by default), plus 5 seconds. If it then has to stop the example, the last line says so, because a warning logged later is not counted.
+
 ### Run one example directly
 
 ```bash
@@ -120,7 +149,7 @@ python coding.py --count 5
 python support.py --count 5
 ```
 
-Data appears in your Revenium dashboard within ~60 seconds.
+Data appears in your Revenium dashboard within ~60 seconds. By default the AI calls and tool costs in the demo data are dated about 30 days ago, so choose "Last 12 months" as the date range to see them.
 
 ## Flags
 

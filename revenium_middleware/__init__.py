@@ -230,6 +230,9 @@ from ._core.exceptions import (  # noqa: E402
     OutcomeReportingError,
     ReveniumCostLimitExceeded,
 )
+from ._core.langchain_stream_context import install_langchain_stream_context  # noqa: E402
+
+install_langchain_stream_context()
 
 __all__ = [
     # Metering exports

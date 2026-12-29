@@ -461,6 +461,8 @@ All outcome exceptions are importable from `revenium_middleware` and share the `
 | `OutcomeNotReportedError` | Amending a job that has no outcome yet (backend 422) | Call `report_outcome()` first |
 | `OutcomeAmendConflictError` | A concurrent amendment changed the outcome (backend 409, optimistic lock) | Re-check the outcome against `get_outcome_history()`, then retry with `expected_entity_version=conflict.current_entity_version` — the SDK does not auto-retry |
 
+A metering key (`rev_mk_`), or a key holding a character outside visible ASCII, raises a plain `ValueError`, which `except OutcomeReportingError:` does not catch.
+
 ### Low-Level Client
 
 For manual control over every metric (one `emit_completion` per LLM call, one `emit_tool_event` per tool/step), use `AgenticOutcomeClient` directly:
@@ -484,7 +486,7 @@ In an `emit_completion` payload the agent is named by `agent`. `agentName` and `
 
 `emit_completion` and `emit_tool_event` queue the record and return at once, like every automatic record: the SDK's background threads send it with the same timeouts and retries (see [Metering Delivery and Timeouts](#metering-delivery-and-timeouts)), and a record that fails with a timeout, a refused connection or a 5xx goes to the store-and-forward buffer and is sent when Revenium is reachable again. Delivery errors are logged, not raised; `emit_completion` still raises `ValueError` before anything is queued when the payload is missing a required key. Both calls return the payload you passed.
 
-Records go to the address set in code with `initialize_metering(base_url=...)` or a `metering_key(..., base_url=...)` block when one is set, else `REVENIUM_METERING_BASE_URL`; pass `meter_base_url=` to `AgenticOutcomeSettings` to pin another address. They are always sent under the settings' `api_key`, never a `metering_key()` key. `http_client=` serves jobs and outcomes only.
+Records go to the address set in code with `initialize_metering(base_url=...)` or a `metering_key(..., base_url=...)` block when one is set, else `REVENIUM_METERING_BASE_URL`; pass `meter_base_url=` to `AgenticOutcomeSettings` to pin another address. They are always sent under the settings' `api_key`, never a `metering_key()` key. When that key holds a character an HTTP header cannot carry, building the settings does not raise, the records are not sent, and one warning, which never contains the key, says so. `http_client=` serves jobs and outcomes only.
 
 A script that emits many records and exits right away has `REVENIUM_SHUTDOWN_TIMEOUT_SECONDS` (default 5) to send the records still queued; raise it if records are reported unsent at exit.
 
@@ -1147,7 +1149,7 @@ In client mode an OpenAI-compatible route whose address (`base_url`, else `api_b
 
 Inside a LiteLLM proxy running `ReveniumGuardrail` with `default_on: true` and `post_call` among its modes, client mode leaves each proxied request to the guardrail, so the request is recorded once, with the guardrail's subscriber. The row names the deployment's model (the `litellm_params.model` behind the `model_name` your callers use, without its provider prefix), so a call to an alias is priced as the model it reached. The guardrail also meters streamed `/v1/responses` calls (Codex CLI, the OpenAI Agents SDK) for every provider. Client mode still records the proxied calls the guardrail does not meter, which today are streamed `/v1/completions` calls, and every call your own code in the proxy's process makes to LiteLLM directly. A streamed `/v1/completions` call that fails is recorded once, by the guardrail, when its `pre_call` hook ran on the request; with `post_call` only, or with `scan_raw_request`, client mode records it. A `/v1/completions` call whose `stream` is truthy but not `true` (such as `1`) and that the provider answers without a stream is recorded once by the guardrail, as not streamed. A failed attempt the router retries is not recorded on its own, as for chat calls; only the request's final outcome is.
 
-A guardrail without `default_on: true` runs only on the requests that name it (`"guardrails": ["revenium"]` in the request body). Client mode leaves those requests to it too, so each one is recorded once, by the guardrail, with the caller's subscriber, organization and product. Requests that do not name it are recorded by client mode, as on a proxy with no guardrail. Three kinds of named request are still recorded once by client mode, without that attribution:
+A guardrail without `default_on: true` runs only on the requests that name it (`"guardrails": ["revenium"]` in the request body). Client mode leaves those requests to it too, so each one is recorded once, by the guardrail, with the caller's subscriber, organization and product. Requests that do not name it are recorded by client mode, as on a proxy with no guardrail. Three kinds of named request are still recorded once by client mode, without that attribution (with `REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER` on, they do name the key's owner as subscriber, and still no organization or product):
 
 - a streamed `/v1/completions` call, whose end reaches none of the guardrail's hooks;
 - a failed text completion or chat call, including a stream the provider breaks off, when the guardrail's `pre_call` hook did not run on the request (`post_call` only in its mode, a per-tag mode whose tag selects `post_call` only, or `scan_raw_request`), because the guardrail then records no failure; the same call's success is the guardrail's record. A failed embedding on such a request is recorded by neither, named or not: the client wrapper records no failed embedding;
@@ -1223,7 +1225,10 @@ error reason and error code. Both the guardrail and the deprecated callback reco
 exactly what every other Revenium integration enforces — including department
 budgets. An organization cap is checked against the organization the call names,
 which a caller can choose by header unless you pin it to the key's team (see
-"Organization caps and the organization header" below). It is opt-in via `REVENIUM_CIRCUIT_BREAKER_ENABLED=true`; see
+"Organization caps and the organization header" below). Per-person and department
+limits are checked against the person the call names, which a caller can likewise
+choose unless you pin it to the key's owner (see "Per-person limits and the subscriber
+headers" below). Enforcement is opt-in via `REVENIUM_CIRCUIT_BREAKER_ENABLED=true`; see
 [Cost Controls](#cost-controls). A blocked call never reaches the provider, the
 caller receives HTTP 429, and no failed-call record is sent, as with the OpenAI and
 Anthropic integrations:
@@ -1253,7 +1258,9 @@ successful LLM call into an error for the client.
 product, trace, task type, agent, subscription, quality score, and `x-revenium-effort`
 for reasoning effort), with the calling virtual key's metadata as the fallback —
 `revenium_user_id`, `revenium_organization_name`, `revenium_key_name`, and
-`revenium_agentic_job_*`. Agentic job tags (`x-revenium-agentic-job-id`, `-name`,
+`revenium_agentic_job_*`. A call pinned to its key's owner reads neither
+`revenium_user_id` nor `revenium_key_name` (see "Per-person limits and the subscriber
+headers" below). Agentic job tags (`x-revenium-agentic-job-id`, `-name`,
 `-type`, `-version`) ride along for cost/ROI correlation; the job id is required for
 the others to be recorded. A malformed header value, such as a quality score of
 `high` or an effort of `very high`, is left off the record with a WARNING in the
@@ -1265,13 +1272,15 @@ LiteLLM itself resolved for the call:
 | Revenium field | LiteLLM source | Used when |
 |---|---|---|
 | `subscriber.id` | The end user: the request's `user`, or the header named by LiteLLM's `user_header_name` | Nothing else named a subscriber id or email. A key with an owner keeps attributing to the owner, and the end user is never paired with the owner's email. |
+| `subscriber.id` | The LiteLLM user id of the key's owner | `REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER` is on and LiteLLM has no email for the owner |
 | `organizationName` | The alias of the LiteLLM organization the key belongs to | No header, team alias or `revenium_organization_name` key metadata named one |
 | `productName` | The alias of the LiteLLM project the key belongs to | No `x-revenium-product-name` header or `product_name:` tag |
 
 LiteLLM organizations and projects need a LiteLLM enterprise license; without
 one these fallbacks never apply. Every record also carries `reasoningTokenCount`
 from LiteLLM's normalized usage (it is already inside the output count, which is
-unchanged). The deprecated callback reads none of these. The record's `provider`
+unchanged). Of these, the deprecated callback reads only the owner's LiteLLM user id,
+under the same setting. The record's `provider`
 and `modelHost` follow the LiteLLM provider table above.
 
 **Trace id.** The guardrail takes a record's trace id from `x-revenium-trace-id`.
@@ -1401,7 +1410,8 @@ developer keeps getting through on the owner's budget. A call that sends someone
 else's email without an id carries no id at all, rather than the key's
 `revenium_user_id`, so it is checked against that person's balance and not the owner's. The captured header wins over a
 copy of the same key in the request's `metadata`; a blank value is ignored. Both are
-taken as the caller sends them: a shared key trusts its users to name themselves. On
+taken as the caller sends them, unless you pin them to the key's owner as described
+below: a shared key trusts its users to name themselves. On
 a team with strict ingestion enabled, the email must belong to a registered user, or
 the call's metering row is rejected instead of falling back to the key owner.
 
@@ -1411,6 +1421,66 @@ curl http://localhost:4000/v1/messages \
   -H "x-revenium-subscriber-email: dev@acme.com" \
   ...
 ```
+
+**Per-person limits and the subscriber headers.** By default the subscriber a call
+names wins over the owner of its key, for the budget check and the record alike, so
+per-person and department limits apply to whoever the caller names. That suits a key
+several people share. When each person has their own key, make the key's owner decide
+instead:
+
+```bash
+export REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER=true
+```
+
+With it on, a call made with a key that has an owner is checked and recorded as that
+owner whatever subscriber it names, in a header or in the request body (see below
+for the deprecated callback on pass-through routes). The owner is
+the email LiteLLM has for the key's user, with no id, or the LiteLLM user id when there
+is no email; an id the owner sends beside their own email is dropped. The credential
+name is the key's alias in LiteLLM. A key with no owner still takes the subscriber from
+the call. The setting takes the same values as the
+organization pin above; an unrecognised value leaves it off and logs a warning at
+startup, and the guardrail also warns at startup when limits are enforced and the
+setting was never set. Set it to `false` to keep the default without that warning. The
+deprecated callback honours the same setting for its record, and so does client mode for
+the records it writes for a gateway, such as embeddings and streamed `/v1/completions`.
+When a second guardrail also records an embedding, client mode's record of it carries no
+subscriber, so the embedding counts once for the owner.
+
+Before you turn it on:
+
+- **Shared keys.** A key several people share stops accepting names if it has an owner:
+  all its calls count as the owner. Reissue it as a LiteLLM
+  [service account key](https://docs.litellm.ai/docs/proxy/service_accounts), which has
+  no owner. LiteLLM's master key counts as having no owner too.
+- **Owners need an email.** Departments are looked up by email, so an owner without one
+  has no department limit (the gateway logs a warning the first time it sees one while
+  limits are enforced), and LiteLLM's `user_header_mappings` with the
+  `internal_user` role replaces the user id with a request header's value. With strict
+  ingestion enabled, the owner's email must belong to a registered user, or the call's
+  metering row is rejected. For an owner without an email, on a key without an alias,
+  the LiteLLM user id must then be the external id of a registered credential.
+- **`revenium_user_id` and `revenium_key_name`** in a key's metadata are no longer read
+  for a key with an owner. A balance held under that user id starts again under the
+  owner's email, and a limit filtered on that key name stops applying.
+- **LiteLLM's records decide.** Keep the rights to create service account keys or keys
+  for other members, and to change a user's email, with the administrators you trust to
+  set who a key counts as. LiteLLM's admin-viewer and organization-admin roles include
+  changing their own email.
+- **Pass-through routes.** A gateway on the deprecated callback needs LiteLLM 1.97.0 or
+  later for the setting to hold on pass-through routes such as `/anthropic/v1/messages`.
+  On `/anthropic` and `/openai` pass-through calls, a gateway whose guardrail does the
+  recording checks limits but does not yet record usage. LiteLLM runs no guardrail on
+  some other pass-through calls, such as a `/vllm` call to a model in the gateway's own
+  list, so no limit is checked there.
+- **Claude Code's own reporting.** When Claude Code also reports its usage to Revenium and
+  the shared call id described below is on, the two copies of a call become one record,
+  and the copy stored first decides the person on it.
+
+The setting covers the person only. Agent, task type, product, job type and organization
+still come from the call, and limits filtered on them follow it; a job type can also come
+from the key's metadata, and the organization has its own pin above. A limit filtered on
+a key's name follows its LiteLLM alias, which the key's owner can edit.
 
 ##### Counting a Claude Code call once (shared call id)
 
@@ -1545,7 +1615,8 @@ call is recorded once, with the subscriber, organization and product from the
 `x-revenium-*` headers. Proxied embeddings are recorded by client mode, as the callback
 has never metered them, and take the same subscriber, organization, product, trace id,
 task type, agent, subscription id, transaction name and agentic job from those headers that a
-chat call does. Two differences: an embedding sent with `x-revenium-task-type` and no
+chat call does. With `REVENIUM_LITELLM_PIN_SUBSCRIBER_TO_KEY_OWNER` on, the owner of the
+key replaces the subscriber headers on both. Two differences: an embedding sent with `x-revenium-task-type` and no
 `x-revenium-transaction-name` is named after its task type, and a callback chat row is not;
 and a blank value in one of these headers counts as absent on the embedding, while the
 callback's chat row keeps it as sent, so a blank `x-revenium-trace-id` beside
@@ -1858,30 +1929,7 @@ Async calls on a text model (`ainvoke`, `agenerate`) carry the agent, subscriber
 
 **Claude advisor and compaction passes:** a `ChatAnthropic` call metered by the callback alone sends one record per advisor or compaction pass when LangChain does not stream the call. Whenever LangChain streams it, only the main call is recorded, because LangChain keeps no per-pass usage on a streamed result: `stream`, `astream`, `streaming=True`, a `stream=True` call keyword, `astream_events`, or a LangGraph run streamed in `messages` mode, even when your code calls `invoke`. To record the passes for those calls too, also `import revenium_middleware.anthropic`, which covers every form.
 
-**Streams and jobs:** a LangChain stream is recorded under the job, the idempotency key, the `metering_key()` key and the `@revenium_metadata` fields that are active when its first chunk is read, because that is when LangChain starts the model call. This matters when a stream is created in one place and first read in another, for example one returned as `StreamingResponse(chain.stream(...))`:
-
-- A stream created inside a `JobContext` block but first read after the block closed is recorded outside the job.
-- If the stream was returned unread inside a response object from a function decorated with `@revenium_metadata`, the record has none of that decorator's fields. A function that returns the stream itself keeps them.
-- If your keys are set only with `metering_key()` and no default key is set (no `REVENIUM_METERING_API_KEY`, no `initialize_metering()`), a stream read after its `metering_key()` block closed is not recorded.
-- If a default key is set, that stream is recorded under the default key, not the `metering_key()` key.
-- A stream created in one job and first read in another is recorded in the second job.
-- A stream whose first chunk is read outside any job is recorded with no job, even if it finishes inside a job block.
-
-To record a stream under all four, read its first chunk while every block is open, and hand on the rest:
-
-```python
-def handle_request(user, inputs):
-    @revenium_metadata(subscriber={"id": user.id})
-    def open_stream():
-        stream = chain.stream(inputs)
-        first = next(stream)
-        return itertools.chain([first], stream)
-
-    with metering_key(user.revenium_key), JobContext("request-42"), idempotency_key("request-42"):
-        return StreamingResponse(open_stream())
-```
-
-For `astream`, read the first chunk with `await stream.__anext__()` inside the blocks. In a chain or agent that makes several model calls, each later call is recorded under the job active when it starts.
+**Streams and jobs:** a LangChain stream is recorded under the job, the idempotency key, the `metering_key()` key and the `@revenium_metadata` fields that were active when it was created, whenever it is read. This covers `stream`, `astream` and `astream_events` on a model, a chain, a LangGraph graph or your own `Runnable`, so a stream returned unread from its blocks, for example as `StreamingResponse(chain.stream(...))`, stays in its job. Every model call a chain or agent makes while its stream is read is recorded under the same job, whichever Revenium integration meters it. Importing `revenium_middleware` installs a wrap on these methods of every LangChain `Runnable` class, including classes created later, once your code imports LangChain, that runs each stream in a copy of the context it was created in; it does not import LangChain and sends nothing itself.
 
 **Attaching to an existing LLM:** use `attach_to()` to add tracking in-place, with any of the standard metadata fields (see [Metadata Fields](#metadata-fields)):
 
@@ -2279,7 +2327,7 @@ Control which functions are metered when selective metering mode is enabled. Thi
 
 **Note:** This decorator only has an effect when `REVENIUM_SELECTIVE_METERING=true` is set. By default, all API calls are metered automatically.
 
-Calls outside a `@revenium_meter` function are not metered, but they still accept `usage_metadata`: the middleware removes it before the request reaches the AI provider. This covers LangChain models carrying the Revenium callback and raw boto3 Bedrock calls with `REVENIUM_BEDROCK_TRANSPORT=1`. A stream, through LangChain or raw boto3, is judged when it starts, so a stream started inside a metered function is recorded even if it is read to the end outside it. Spending caps (`REVENIUM_CIRCUIT_BREAKER_ENABLED=true`) still apply to calls outside a metered function, through every provider middleware. Nested `@revenium_meter` functions keep the outer function metered after the inner one returns. A decorated generator or async generator function, such as a streaming endpoint, has the calls its body makes metered and tagged. So does one that also carries another decorator listed below the Revenium ones, such as a retry, tracing or caching decorator, and a plain or async function that returns a generator, and an async function behind a plain (sync) decorator. A coroutine a plain decorated function returns unawaited, including a provider call such as `client.aio.models.generate_content(...)`, is metered when the caller awaits it; one an `async` decorated function returns is not. A generator handed back inside another object, such as `StreamingResponse(gen())`, is not seen: decorate the generator function itself.
+Calls outside a `@revenium_meter` function are not metered, but they still accept `usage_metadata`: the middleware removes it before the request reaches the AI provider. This covers LangChain models carrying the Revenium callback and raw boto3 Bedrock calls with `REVENIUM_BEDROCK_TRANSPORT=1`. A LangChain stream is judged where it is created and a raw boto3 stream when the call is made, so a stream created inside a metered function is recorded even if it is read to the end outside it, and a LangChain stream created outside one is not recorded even if it is read inside one. Spending caps (`REVENIUM_CIRCUIT_BREAKER_ENABLED=true`) still apply to calls outside a metered function, through every provider middleware. Nested `@revenium_meter` functions keep the outer function metered after the inner one returns. A decorated generator or async generator function, such as a streaming endpoint, has the calls its body makes metered and tagged. So does one that also carries another decorator listed below the Revenium ones, such as a retry, tracing or caching decorator, and a plain or async function that returns a generator, and an async function behind a plain (sync) decorator. A coroutine a plain decorated function returns unawaited, including a provider call such as `client.aio.models.generate_content(...)`, is metered when the caller awaits it; one an `async` decorated function returns is not. A generator handed back inside another object, such as `StreamingResponse(gen())`, is not seen: decorate the generator function itself.
 
 ```bash
 # Enable selective metering
@@ -2370,6 +2418,8 @@ def lookup_customer(customer_id: str) -> dict:
 result = lookup_customer("CUST-42")
 ```
 
+When the key holds a character an HTTP header cannot carry, `configure()` does not raise and your tools keep running. Their events are not recorded, under that key or any other, and one warning, which never contains the key, says so. Calling `configure()` with a valid key records them again.
+
 When a decorated tool raises, the event is sent with `success: false` and the exception's class (for example `HTTPStatusError`) as `errorMessage`, and the exception is re-raised. The message itself often holds request URLs, keys or personal data, so it is sent only when `REVENIUM_CAPTURE_ERROR_MESSAGES=true`, as `<Class>: <message>` capped at 2048 characters, with `[REDACTED]` in place of card numbers, every key shape prompt capture masks (plus `pk-` and `Token` values), JSON Web Tokens, query-string values, `Bearer` and `Basic` tokens, URL user names and passwords, values under labels ending in a sensitive name (`password`, `secret`, `token`, `api_key`, `authorization` and the like) and emails. An exception raised from a provider's HTTP error (an OpenAI, Anthropic, LiteLLM, google-genai, Perplexity or Ollama error, an AWS error from boto3 or langchain-aws, or a langchain-mistralai HTTP error, or an exception raised while handling one) can quote the request, prompt included, so its message is sent only when `REVENIUM_CAPTURE_PROMPTS=true` as well; otherwise the class alone is sent.
 
 **Manual reporting:**
@@ -2385,6 +2435,21 @@ report_tool_call(
     usage_metadata={"records": 42},
 )
 ```
+
+Pass `cost_usd` when you know what the call cost, for example 30 minutes of a reviewer's time at $75 an hour:
+
+```python
+report_tool_call(
+    tool_id="contract-review",
+    operation="review",
+    duration_ms=1_800_000,
+    cost_usd=37.50,
+)
+```
+
+The cost counts as tool cost, not human cost, unless the tool's type in Revenium is Human when the call is reported.
+
+`cost_usd` is in US dollars, as a number or a `Decimal`, and is charged instead of any price set for the tool in Revenium, also when it is `0`. On a tool priced with volume tiers, the tiers still set the billed amount. Leave `cost_usd` out and the tool's own price applies, if it has one. A negative cost, or one that is not a number (text such as `"12.5"` included), is left off with a warning: the call is still recorded, and charged as if no cost was sent. Make the call inside a `JobContext` block to record the cost under that job.
 
 **Transaction ids:** each tool event gets its own transaction id, so every tool call is recorded. A `transaction_id` you set through `context()`, `set_context()` or `report_tool_call()` groups tool calls: it is sent as the event's `traceId`, or as `usageMetadata.callerTransactionId` when you also set a `trace_id`. A retry the SDK makes itself (an HTTP retry, or a replay from the delivery buffer) reuses the event's id and is stored once. Calling `report_tool_call` twice records two events, even with identical arguments.
 
@@ -2532,10 +2597,10 @@ When the circuit breaker is disabled, it is a no-op. When enabled:
 1. A daemon thread (`revenium-enforcement-poll`) starts on first use.
 2. It polls `GET {REVENIUM_ENFORCEMENT_BASE_URL}/v2/api/ai/enforcement-rules/{REVENIUM_TEAM_ID}` every `REVENIUM_CB_POLL_INTERVAL_SECONDS` (default 30 s, minimum 5 s) with the `x-api-key` header.
 3. Rules are cached in-process. The pre-call check only reads that cache: it never makes a network request and never sleeps, so it is safe on an event loop (LiteLLM proxy, `AsyncOpenAI`). When the cache is more than 120 s old the check wakes the poller to refresh it early and carries on with the rules it has. Only one refresh runs at a time per process.
-4. A refresh that fails (timeout, refused connection, 5xx, or any 4xx such as a 403 for a wrong key or team id) keeps the cached rules, logs a warning, and is not retried for one `REVENIUM_CB_POLL_INTERVAL_SECONDS` (default 30 s, minimum 5 s), however much traffic arrives meanwhile. A 4xx answer the SDK does not retry (any but 408 and 429) is logged at WARNING with the URL and the status, so a wrong address (404) or a wrong key or team id (401, 403) is visible without debug logging.
+4. A refresh that fails (timeout, refused connection, 5xx, any 4xx such as a 403 for a wrong key or team id, or a successful answer, other than a 204, that holds no list of rules) keeps the cached rules, logs a warning, and is not retried for one `REVENIUM_CB_POLL_INTERVAL_SECONDS` (default 30 s, minimum 5 s), however much traffic arrives meanwhile. A 4xx answer the SDK does not retry (any but 408 and 429) is logged at WARNING with the URL and the status, so a wrong address (404) or a wrong key or team id (401, 403) is visible without debug logging.
 5. `204 No Content` is treated as "no rules configured" — the cache is cleared.
 
-A rule with filters (a cap scoped to an agent, model, provider, subscriber, credential, task type, job type, product or organization) blocks or warns only the calls that match all of them; a filter the SDK cannot evaluate, such as the model of a LiteLLM proxy request or a dimension this SDK version does not know, keeps the rule applying.
+A rule with filters (a cap scoped to an agent, model, provider, subscriber, credential, task type, job type, product or organization) blocks or warns only the calls that match all of them; a filter the SDK cannot evaluate, such as the model of a LiteLLM proxy request or a dimension this SDK version does not know, keeps the rule applying. A rule this SDK version cannot read (an entry that is not an object, an action it does not know, or a `shadowMode` that is not true or false; `null`, 0 or an empty value counts as false) does not by itself make the SDK refuse a call. The SDK logs warnings about such rules when they load, with the id and the place in the list; rules that share an id can share a warning, and guardrails on tool calls are left out. A department block Revenium reports for such a rule can still apply.
 
 A job type filter is judged against the agentic job type the call's record carries: `usage_metadata["agentic_job_type"]` (or `agenticJobType`), else the job context, else `REVENIUM_AGENTIC_JOB_TYPE`. It ignores letter case, and a call with no job type is inside only an `is not` filter.
 
@@ -2601,7 +2666,7 @@ except BudgetExceededError as exc:
 
 ### Fail-Open vs Fail-Closed
 
-By default (`REVENIUM_CB_FAIL_MODE=open`) enforcement failures never propagate to user code and never delay it. If the rule fetch errors (network, 5xx, auth), the previous in-memory cache is preserved, a warning is logged, and the next attempt waits one poll interval. If there is no cache yet — the first moments after a process starts, or the whole of an outage that began before the first successful fetch — enforcement behaves as if no rules are configured and the request continues immediately; it does not wait for the fetch.
+By default (`REVENIUM_CB_FAIL_MODE=open`) enforcement failures never propagate to user code and never delay it. If the rule fetch errors (network, 5xx, auth, or an answer, other than a 204, with no list of rules), the previous in-memory cache is preserved, a warning is logged, and the next attempt waits one poll interval. If there is no cache yet — the first moments after a process starts, or the whole of an outage that began before the first successful fetch — enforcement behaves as if no rules are configured and the request continues immediately; it does not wait for the fetch.
 
 Set `REVENIUM_CB_FAIL_MODE=closed` to refuse calls until at least one rule fetch (or `REVENIUM_CACHE_DIR` snapshot) succeeds. The refusal is immediate too: a call made before the first fetch completes raises `BudgetExceededError` rather than waiting for it. Pair with `REVENIUM_CACHE_DIR` so a process restart loads the last-known rules rather than refusing every call until the first poll completes.
 
@@ -2720,7 +2785,14 @@ revenium_middleware.initialize_metering(
 ```
 
 `initialize_metering()` returns `True` when metering is enabled after the
-call; invoke it with no arguments to re-read the environment.
+call; invoke it with no arguments to re-read the environment. For a malformed
+key it returns `False` and logs one warning, which never contains the key: your
+AI calls go on, and their usage is not recorded until a valid key is set. One
+exception: with spending limits on and `REVENIUM_CB_FAIL_MODE=closed`, AI calls
+are refused while no limits have loaded for the current address and team.
+Spending limits are not updated while the process-wide key is malformed. After
+a malformed key passed to `initialize_metering()`, a key that appears in the
+environment is not picked up; call `initialize_metering()` again.
 
 #### Metering Several Customers in One Process
 
@@ -2758,8 +2830,10 @@ block, on that thread or asyncio task only: a thread started inside the block
 does not inherit it, while an asyncio task created inside it does. Wrap the
 thread's target with `carry_context` to carry the key.
 `base_url` is optional and defaults to the address set with
-`initialize_metering()` or `REVENIUM_METERING_BASE_URL`. An empty or malformed
-key raises `ValueError`.
+`initialize_metering()` or `REVENIUM_METERING_BASE_URL`. An empty key raises
+`ValueError`. A malformed key switches recording off for the block: the calls
+inside go on, their usage is recorded under no key, and one warning, which never
+contains the key, says so.
 
 - A key set with `configure(api_key=...)` still wins for tool events, and those events go to the address set with `configure(metering_url=...)`, else the process-wide address, never to the block's `base_url`. Without a `configure()` key, tool events in the block go out with the block's key and the block's address together, even when the block sets no `base_url` (the block's key then goes to the process-wide address); `configure(metering_url=...)` alone does not redirect them.
 - Spending caps follow the process-wide key (the environment or

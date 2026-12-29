@@ -481,3 +481,85 @@ def test_litellm_1_77_3_bedrock_converse_claude_has_only_the_read_taken_out(payl
     assert row["cache_read_token_count"] == 2000
     assert row["cache_creation_token_count"] == 4700
     assert CONTRADICTION_WARNING not in caplog.text
+
+
+# --- OpenAI's 12-hour cache writes -----------------------------------------
+#
+# LiteLLM 1.115.1 answers a chat call it serves through OpenAI's Responses API with
+# chat usage that carries the 12-hour share of the write.
+
+BRIDGED_GPT = "gpt-6.1-sol"
+
+
+def meter_bridged_gpt(is_streaming, split):
+    usage = SimpleNamespace(
+        prompt_tokens=2000,
+        completion_tokens=5,
+        total_tokens=2005,
+        prompt_tokens_details=SimpleNamespace(
+            cached_tokens=0,
+            cache_write_tokens=1500,
+            cache_creation_tokens=1500,
+            cache_creation_token_details=split and SimpleNamespace(**split),
+        ),
+    )
+    meter_directly(
+        litellm.ModelResponse(model=BRIDGED_GPT),
+        "openai",
+        usage=usage,
+        is_streaming=is_streaming,
+    )
+
+
+def token_counts(row):
+    return {name: value for name, value in row.items() if name.endswith("_token_count")}
+
+
+COUNTS_WITHOUT_A_SPLIT = {
+    "input_token_count": 500,
+    "output_token_count": 5,
+    "total_token_count": 2005,
+    "reasoning_token_count": 0,
+    "cache_read_token_count": 0,
+    "cache_creation_token_count": 1500,
+}
+
+
+@pytest.mark.parametrize(
+    "is_streaming", [False, True], ids=["non-streamed", "streamed"]
+)
+def test_a_bridged_openai_12h_cache_write_is_sent_as_12h(is_streaming, payloads):
+    meter_bridged_gpt(
+        is_streaming,
+        {"ephemeral_12h_input_tokens": 1000, "ephemeral_30m_input_tokens": 500},
+    )
+
+    assert token_counts(only_row(payloads)) == {
+        **COUNTS_WITHOUT_A_SPLIT,
+        "cache_creation12h_token_count": 1000,
+    }
+
+
+@pytest.mark.parametrize(
+    "is_streaming", [False, True], ids=["non-streamed", "streamed"]
+)
+@pytest.mark.parametrize(
+    "split",
+    [
+        pytest.param(None, id="no-split"),
+        pytest.param(
+            {"ephemeral_12h_input_tokens": 1501, "ephemeral_30m_input_tokens": 0},
+            id="larger-than-the-write",
+        ),
+        pytest.param(
+            {"ephemeral_12h_input_tokens": -1, "ephemeral_30m_input_tokens": 1500},
+            id="negative",
+        ),
+    ],
+)
+def test_a_bridged_openai_write_without_a_usable_12h_share_sends_the_write_alone(
+    split, is_streaming, payloads
+):
+    meter_bridged_gpt(is_streaming, split)
+
+    assert token_counts(only_row(payloads)) == COUNTS_WITHOUT_A_SPLIT

@@ -22,12 +22,13 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 
 import httpx
 
-from .config import get_team_id
+from .config import account_id_of_key, get_team_id, refuse_characters_no_header_can_carry
 from .exceptions import (
     OutcomeAlreadyReportedError,
     OutcomeAmendConflictError,
     OutcomeNotReportedError,
 )
+from .failure_kind import failure_kind
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +106,8 @@ def validate_outcome_key(api_key: str) -> str:
 
     Metering keys (``rev_mk_``) can only meter completions and tool events;
     job/outcome control needs a write-scope key (``rev_sk_``). Other prefixes
-    (legacy ``hak_`` keys) are not rejected client-side.
+    (legacy ``hak_`` keys) are not rejected client-side. A key holding a character
+    an HTTP header cannot carry is refused without being quoted.
     """
     if api_key.startswith(_METERING_KEY_PREFIX):
         raise ValueError(
@@ -114,6 +116,7 @@ def validate_outcome_key(api_key: str) -> str:
             "key via api_key= or set REVENIUM_WRITE_API_KEY. "
             "REVENIUM_OUTCOME_API_KEY remains a deprecated fallback."
         )
+    refuse_characters_no_header_can_carry(api_key)
     return api_key
 
 
@@ -232,16 +235,15 @@ def resolve_team_id(
         if env_team:
             return env_team
 
-    # Automatic resolution via key-prefix (format: rev_[ms]k_TENANTID_...) and
-    # the ProfitStream teams API.
-    parts = api_key.split("_")
-    if len(parts) < 3:
+    # Automatic resolution via key-prefix (format: rev_[ms]k_ACCOUNTID_... or
+    # hak_ACCOUNTID_...) and the ProfitStream teams API.
+    tenant_id = account_id_of_key(api_key)
+    if tenant_id is None:
         logger.warning(
             "Could not infer team ID: API key does not match expected "
-            "rev_[ms]k_TENANTID_... format. Outcome calls may target the wrong team."
+            "rev_[ms]k_ACCOUNTID_... or hak_ACCOUNTID_... format. Outcome calls may target the wrong team."
         )
         return ""
-    tenant_id = parts[2]
 
     url = f"{profitstream_base_url.rstrip('/')}/profitstream/v2/api/teams"
     try:
@@ -258,11 +260,11 @@ def resolve_team_id(
             return teams[0].get("id", "") or ""
         if teams:
             return _team_for_an_account_with_several_teams(teams, profitstream_base_url, tenant_id)
-        logger.warning("No teams returned for tenantId=%s; outcome calls may fail.", tenant_id)
+        logger.warning("No teams returned for this API key's account; outcome calls may fail.")
     except (httpx.HTTPError, ValueError) as exc:
         logger.warning(
-            "Failed to resolve team ID for tenantId=%s: %s. Outcome calls may target the wrong team.",
-            tenant_id, exc,
+            "Failed to resolve team ID: %s. Outcome calls may target the wrong team.",
+            failure_kind(exc),
         )
     return ""
 

@@ -236,7 +236,7 @@ def send_metering_data(
                 finish_reason = getattr(response.choices[0], 'finish_reason', None)
                 stop_reason = get_stop_reason(finish_reason)
             else:
-                stop_reason = responses_stop_reason(response)
+                stop_reason = responses_stop_reason(response, served_by_perplexity=True)
 
             # Get provider metadata
             provider_metadata = get_provider_metadata(provider)

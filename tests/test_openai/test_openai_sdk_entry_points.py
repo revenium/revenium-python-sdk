@@ -31,7 +31,11 @@ from openai.resources.responses import AsyncResponses, Responses
 from revenium_middleware._core import sse_body_tap
 from revenium_middleware.openai import middleware as mw
 
+from revenium_middleware._core.responses_status import responses_stop_reason
 from .responses_stream_events import (
+    CUSTOM_TOOL_CALL,
+    FUNCTION_CALL,
+    WEB_SEARCH_CALL,
     MODEL, RESPONSE_ID, TERMINAL_STATUS, event_payloads, response_payload, usage_payload,
 )
 
@@ -146,8 +150,9 @@ class FakeOpenAI:
     def __init__(self, responses_terminal="response.completed", shape=in_chunks_of(BODY_CHUNK_SIZE),
                  azure=False, fail_after=None, chat_finish_reason="stop", chat_usage=None, fail_status=None,
                  fail_message="refused", chat_content=None, first_content=None, responses_usage=None,
-                 chunked_json=False):
+                 chunked_json=False, responses_tool_calls=()):
         self.requests = []
+        self._responses_tool_calls = responses_tool_calls
         self._chunked_json = chunked_json
         self._chat_content = chat_content
         self._first_content = first_content
@@ -192,10 +197,12 @@ class FakeOpenAI:
             })
         if request.url.path.endswith("/responses"):
             if body.get("stream"):
-                events = event_payloads(self._responses_terminal, self._served_responses_usage())
+                tool_calls = [self._responses_tool_calls] if self._responses_tool_calls else []
+                events = event_payloads(self._responses_terminal, self._served_responses_usage(), *tool_calls)
                 return self._stream(_sse(events, False))
             status = TERMINAL_STATUS[self._responses_terminal]
-            return self._json(response_payload(status=status, usage=self._served_responses_usage()))
+            return self._json(response_payload(status=status, usage=self._served_responses_usage(),
+                                               tool_calls=self._responses_tool_calls))
         return httpx.Response(404, json={"error": "unrouted"})
 
     def _served_responses_usage(self):
@@ -2108,3 +2115,63 @@ def test_an_error_in_the_sdks_own_chunk_reading_is_not_recorded_as_a_provider_fa
     assert record["stop_reason"] == "END"
     assert (record["input_token_count"], record["output_token_count"]) == (11, 7)
     assert record.get("error_reason") is None
+
+
+# ---- the stop reason of a Responses answer --------------------------------
+
+ONE_CALL_PER_RESPONSES_PATH = [
+    sync_responses_create, async_responses_create, sync_responses_create_stream, async_responses_create_stream,
+    sync_responses_stream, async_responses_stream, sync_responses_raw_stream, async_responses_streaming_response,
+]
+
+
+def _recorded_stop_reason_and_tokens(payloads):
+    return [(record["stop_reason"], record["input_token_count"], record["output_token_count"],
+             record["total_token_count"]) for record in payloads]
+
+
+def _expected(stop_reason):
+    return [(stop_reason, RESPONSES_USAGE["input_tokens"],
+             RESPONSES_USAGE["output_tokens"], RESPONSES_USAGE["total_tokens"])]
+
+
+@pytest.mark.parametrize("item", [FUNCTION_CALL, CUSTOM_TOOL_CALL], ids=lambda item: item["type"])
+@pytest.mark.parametrize("call", ONE_CALL_PER_RESPONSES_PATH, ids=lambda c: c.__name__)
+def test_a_completed_responses_answer_that_asks_for_a_tool_records_end_sequence(call, item, payloads):
+    call(FakeOpenAI(responses_tool_calls=[item]), None)
+
+    assert _recorded_stop_reason_and_tokens(payloads) == _expected("END_SEQUENCE")
+
+
+@pytest.mark.parametrize("terminal, item, stop_reason", [
+    pytest.param("response.completed", WEB_SEARCH_CALL, "END", id="a-tool-the-provider-runs"),
+    pytest.param("response.incomplete", FUNCTION_CALL, "TOKEN_LIMIT", id="a-cut-off-function-call"),
+    pytest.param("response.failed", FUNCTION_CALL, "ERROR", id="a-failed-function-call"),
+])
+@pytest.mark.parametrize("call", [sync_responses_create, async_responses_create_stream], ids=lambda c: c.__name__)
+def test_only_a_completed_call_the_caller_runs_changes_the_stop_reason(call, terminal, item, stop_reason, payloads):
+    call(FakeOpenAI(responses_terminal=terminal, responses_tool_calls=[item]), None)
+
+    assert [record["stop_reason"] for record in payloads] == [stop_reason]
+
+
+@pytest.mark.parametrize("response", [
+    pytest.param(MagicMock(), id="mock"),
+    pytest.param({"status": "completed"}, id="no-output"),
+    pytest.param({"status": "completed", "output": None}, id="output-none"),
+    pytest.param({"status": "completed", "output": MagicMock()}, id="output-mock"),
+    pytest.param({"status": "completed", "output": "function_call"}, id="output-string"),
+    pytest.param({"status": "completed", "output": 1}, id="output-number"),
+    pytest.param({"status": "completed", "output": [None, 1, "function_call", {}]}, id="odd-items"),
+    pytest.param({"status": "completed", "output": [{"type": ["function_call"]}]}, id="unhashable-type"),
+    pytest.param({"output": [FUNCTION_CALL]}, id="no-status"),
+])
+def test_an_odd_or_missing_responses_output_reads_as_end(response):
+    assert responses_stop_reason(response) == "END"
+
+
+@pytest.mark.parametrize("reason", [["max_output_tokens"], {"max_output_tokens": 1}], ids=["list", "dict"])
+def test_a_cut_off_reason_that_is_not_text_reads_as_end(reason):
+    response = {"status": "incomplete", "incomplete_details": {"reason": reason}}
+
+    assert responses_stop_reason(response) == "END"

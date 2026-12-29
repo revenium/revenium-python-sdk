@@ -9,12 +9,14 @@ the saved snapshot already uses, so a key-only switch keeps the team's rules.
 """
 import logging
 import threading
+from collections import OrderedDict
 
 import pytest
+from leaked_key_parts import SCOPED_FAKE_KEY
 
 import revenium_middleware
 import revenium_middleware._core as core
-from revenium_middleware._core import enforcement, metering
+from revenium_middleware._core import config, enforcement, metering
 from revenium_middleware._core.exceptions import BudgetExceededError
 
 from .enforcement_stub_server import (
@@ -244,3 +246,29 @@ def test_caps_first_read_inside_a_metering_key_block_use_the_process_key(teams, 
 
     assert read is not None
     assert stub.api_keys == ["hak_process_owner_fake"]
+
+
+@pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
+def test_a_malformed_key_at_the_same_address_keeps_the_loaded_limits(teams, monkeypatch, suffix):
+    """The cache belongs to an address and a team, and a malformed key changes neither."""
+    monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
+    endpoint = teams.stub(HEALTHY, [TEAM_A_RULE])
+    point_enforcement_at(monkeypatch, endpoint)
+    monkeypatch.setenv("REVENIUM_TEAM_ID", TEAM_A)
+    for name in ("REVENIUM_ENFORCEMENT_BASE_URL", "REVENIUM_PROFITSTREAM_BASE_URL", "REVENIUM_METERING_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    address = endpoint.base_url + suffix
+    metering.initialize_metering(api_key=SCOPED_FAKE_KEY, base_url=address)
+    enforcement._refresh_cache()
+    loaded = refusal(BOB)
+    hits_after_loading = endpoint.hits
+
+    metering.initialize_metering(api_key=f"{SCOPED_FAKE_KEY}\nmore", base_url=address)
+    refused = refusal(BOB)
+    enforcement._refresh_cache()
+
+    assert loaded is not None and loaded.rule_name == TEAM_A_RULE["name"]
+    assert refused is not None and refused.rule_name == TEAM_A_RULE["name"]
+    assert (hits_after_loading, endpoint.hits) == (1, 1)

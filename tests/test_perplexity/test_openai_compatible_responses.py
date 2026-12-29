@@ -296,18 +296,23 @@ def _stream_summary(*events):
     return summaries[0]
 
 
-def _terminal_event(event_type, status, incomplete_reason=None):
+def _function_call(name):
+    return SimpleNamespace(type="function_call", name=name)
+
+
+def _terminal_event(event_type, status, incomplete_reason=None, output=None):
     details = SimpleNamespace(reason=incomplete_reason) if incomplete_reason else None
     usage = SimpleNamespace(input_tokens=2, output_tokens=3, total_tokens=5)
     return SimpleNamespace(type=event_type, response=SimpleNamespace(
-        id="resp_1", usage=usage, status=status, incomplete_details=details))
+        id="resp_1", usage=usage, status=status, incomplete_details=details, output=output))
 
 
 @pytest.mark.parametrize("event, stop_reason", [
     (_terminal_event("response.incomplete", "incomplete", "max_output_tokens"), "TOKEN_LIMIT"),
     (_terminal_event("response.failed", "failed"), "ERROR"),
     (_terminal_event("response.completed", "completed"), "END"),
-], ids=["incomplete_max_output_tokens", "failed", "completed"])
+    (_terminal_event("response.completed", "completed", output=[_function_call("get_weather")]), "END_SEQUENCE"),
+], ids=["incomplete_max_output_tokens", "failed", "completed", "completed_function_call"])
 def test_a_terminal_responses_event_records_its_stop_reason(recorder, event, stop_reason):
     summary = _stream_summary(SimpleNamespace(type="response.output_text.delta", delta="hi"), event)
 
@@ -318,3 +323,21 @@ def test_a_non_streamed_incomplete_responses_object_records_token_limit(recorder
     response = _terminal_event("response", "incomplete", "max_output_tokens").response
 
     assert _submitted_stop_reason(recorder, response) == "TOKEN_LIMIT"
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["response", "stream"])
+@pytest.mark.parametrize("output, stop_reason", [
+    pytest.param([_function_call("search_web")], "END", id="search"),
+    pytest.param([_function_call("search_web"), _function_call("get_weather")], "END_SEQUENCE",
+                 id="search-and-function"),
+    pytest.param([SimpleNamespace(type="custom_tool_call", name="run_code")], "END_SEQUENCE", id="custom-tool"),
+    pytest.param([_function_call(None)], "END_SEQUENCE", id="name-none"),
+    pytest.param([_function_call(["search_web"])], "END_SEQUENCE", id="name-list"),
+    pytest.param([_function_call({"search_web": 1})], "END_SEQUENCE", id="name-dict"),
+    pytest.param([SimpleNamespace(type="function_call")], "END_SEQUENCE", id="name-missing"),
+])
+def test_only_a_function_the_caller_runs_records_end_sequence(recorder, streamed, output, stop_reason):
+    event = _terminal_event("response.completed", "completed", output=output)
+    response = _stream_summary(event) if streamed else event.response
+
+    assert _submitted_stop_reason(recorder, response) == stop_reason

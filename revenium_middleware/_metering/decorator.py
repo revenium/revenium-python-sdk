@@ -17,8 +17,9 @@ import contextvars
 import functools
 import itertools
 import threading
-from typing import Any, Dict, Iterator, List, TypeVar, Callable, NamedTuple, Optional, cast
+from typing import Any, Dict, Iterator, List, TypeVar, Callable, NamedTuple, Optional, Union, cast
 from datetime import datetime, timezone
+from decimal import Decimal
 from collections.abc import Mapping
 
 from .context import ReveniumContext, get_context
@@ -31,7 +32,13 @@ from revenium_middleware._core.metering_status import (
     record_metering_error,
     record_metering_success,
 )
+from revenium_middleware._core.config import (
+    forget_malformed_keys,
+    key_is_usable,
+    refuse_characters_no_header_can_carry,
+)
 from revenium_middleware._core.json_safe import json_safe_record
+from revenium_middleware._core.wire_guards import guard_tool_event
 
 # Same reasoning: fields (and the context module it reads the ambient job from)
 # depend only on stdlib plus other _core leaves, and revenium_middleware/__init__
@@ -66,6 +73,8 @@ _no_key_warned = False
 _warn_once_lock = threading.Lock()
 _address_query_warned = False
 
+_KEY_SETTING = "The api_key passed to configure()"
+
 _overrides_of_the_call: "contextvars.ContextVar[Optional[tuple[Optional[str], Optional[str]]]]" = contextvars.ContextVar(
     "revenium_tool_call_configure_overrides", default=None
 )
@@ -86,6 +95,10 @@ def configure(
     without it. Inside a ``metering_key()`` block, ``metering_url`` alone does
     not apply: the block's address goes with the block's key.
 
+    A key holding a character an HTTP header cannot carry does not stop the
+    tools: their events are not recorded, under any key, and one warning that
+    never shows the key says so.
+
     Example:
         from revenium_middleware import configure
         configure(
@@ -94,9 +107,11 @@ def configure(
         )
     """
     global _metering_url, _api_key
+    key = api_key.strip() if api_key else api_key
     _metering_url = metering_url
-    _api_key = api_key.strip() if api_key else api_key
-    if _api_key:
+    _api_key = key
+    if key and key_is_usable(_KEY_SETTING, key, refuse_characters_no_header_can_carry):
+        forget_malformed_keys(_KEY_SETTING)
         _warn_once_that_ai_calls_are_not_metered()
 
 
@@ -110,6 +125,15 @@ def _warn_once_that_tool_events_are_not_metered() -> None:
         "Tool metering skipped: no valid API key configured "
         "(set REVENIUM_METERING_API_KEY, call initialize_metering() or configure())"
     )
+
+
+def _a_malformed_key_switched_tool_events_off() -> bool:
+    """Such a key has its own warning; the one about no key would send the developer to set another."""
+    # Imported lazily: this module is part of revenium_middleware's import cycle.
+    from revenium_middleware._core.metering import switched_off_by_a_malformed_key
+
+    _, configured_key = _overrides_of_the_call.get() or (_metering_url, _api_key)
+    return bool(configured_key) or switched_off_by_a_malformed_key()
 
 
 def _warn_once_that_ai_calls_are_not_metered() -> None:
@@ -146,10 +170,9 @@ def _env_or_default_base_url() -> str:
 
 def _process_wide_base_url() -> str:
     # Imported lazily: this module is part of revenium_middleware's import cycle.
-    from revenium_middleware._core.metering import process_client
+    from revenium_middleware._core.metering import current_address
 
-    process = process_client()
-    return str(process.base_url) if process is not None else _env_or_default_base_url()
+    return current_address(process_wide=True) or _env_or_default_base_url()
 
 
 def _resolve_endpoint() -> "tuple[Optional[str], Optional[str]]":
@@ -165,7 +188,8 @@ def _resolve_endpoint() -> "tuple[Optional[str], Optional[str]]":
     coroutine handed back through a wrapper is reported, the configure()
     values set when its tool was called take the place of the current ones
     (``_overrides_of_the_call``, set by ``_metered_returned_work``). Returns (None, None)
-    when no valid API key is available anywhere -- tool metering is then
+    when configure()'s key is malformed, whatever other key is set, or when
+    no valid API key is available anywhere -- tool metering is then
     skipped instead of posting demo credentials to localhost. The /meter
     prefix matches the main metering client's API layout and is not
     duplicated when the base URL already carries it.
@@ -176,6 +200,8 @@ def _resolve_endpoint() -> "tuple[Optional[str], Optional[str]]":
     # Snapshot both overrides in a single statement so a concurrent
     # configure() cannot yield a mismatched key/URL pair for one event.
     url_override, key_override = _overrides_of_the_call.get() or (_metering_url, _api_key)
+    if key_override and not key_is_usable(_KEY_SETTING, key_override, refuse_characters_no_header_can_carry):
+        return None, None
     client = current_client()
     if is_scoped_client(client):
         if key_override:
@@ -184,7 +210,7 @@ def _resolve_endpoint() -> "tuple[Optional[str], Optional[str]]":
             key, base = client.api_key, str(client.base_url)
     else:
         key = key_override or (client.api_key if client is not None else None)
-        base = url_override or (str(client.base_url) if client is not None else _env_or_default_base_url())
+        base = url_override or (str(client.base_url) if client is not None else _process_wide_base_url())
     if not key:
         return None, None
     meter_base, dropped = normalize_meter_base_url(base)
@@ -236,6 +262,7 @@ def _build_event_payload(
     context: ReveniumContext,
     occurred_at: datetime,
     event_sequence: str,
+    cost_usd: Optional[Union[float, Decimal]] = None,
 ) -> Dict[str, Any]:
     """Build the event payload for the metering API."""
     timestamp = occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -256,6 +283,9 @@ def _build_event_payload(
         "success": success,
         "timestamp": timestamp,
     }
+
+    if cost_usd is not None:
+        event_payload["costUsd"] = cost_usd
 
     if error_message:
         event_payload["errorMessage"] = error_message
@@ -291,7 +321,7 @@ def _build_event_payload(
     elif caller_transaction_id:
         event_payload["traceId"] = caller_transaction_id
 
-    return json_safe_record(event_payload, f"Tool event for tool {tool_id}")
+    return json_safe_record(guard_tool_event(event_payload), f"Tool event for tool {tool_id}")
 
 
 def _derive_tool_event_transaction_id(
@@ -378,7 +408,8 @@ def _dispatch_tool_event(**event_kwargs: Any) -> None:
         # under which key this event is delivered.
         url, key = _resolve_endpoint()
         if url is None:
-            _warn_once_that_tool_events_are_not_metered()
+            if not _a_malformed_key_switched_tool_events_off():
+                _warn_once_that_tool_events_are_not_metered()
             return
         event_kwargs["usage_metadata"] = snapshot_metadata(event_kwargs.get("usage_metadata"))
         coro = _send_tool_event_async(
@@ -421,6 +452,7 @@ async def _send_tool_event_async(
     context: ReveniumContext,
     occurred_at: datetime,
     event_sequence: str,
+    cost_usd: Optional[Union[float, Decimal]] = None,
 ) -> None:
     """
     Deliver one tool event on a metering worker.
@@ -432,7 +464,8 @@ async def _send_tool_event_async(
     time and passed in.
     """
     event_payload = _build_event_payload(
-        tool_id, operation, duration_ms, success, error_message, usage_metadata, context, occurred_at, event_sequence
+        tool_id, operation, duration_ms, success, error_message, usage_metadata, context, occurred_at, event_sequence,
+        cost_usd,
     )
     tool_event = {"url": url, "key": key, "event_payload": event_payload}
     if deliver_tool_event(tool_event):
@@ -500,6 +533,8 @@ def report_tool_call(
     workflow_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     transaction_id: Optional[str] = None,
+    *,
+    cost_usd: Optional[Union[float, Decimal]] = None,
 ) -> None:
     """
     Manually report a tool call.
@@ -515,6 +550,13 @@ def report_tool_call(
             organization_name="AcmeCorp",
             product_name="chatbot"
         )
+
+    ``cost_usd`` is what the call cost in US dollars, such as a reviewer's time,
+    as a number or a ``Decimal``. It is charged instead of any price set for the
+    tool, also when it is 0. On a tool priced with volume tiers, the tiers still
+    set the billed amount. A negative cost, or one that is not a finite number
+    (text and booleans included), is left off with a warning: the call is still
+    recorded, and charged as if no cost was sent.
     """
     ctx = get_context().merge(
         agent=agent,
@@ -535,6 +577,7 @@ def report_tool_call(
         error_message=error_message,
         usage_metadata=usage_metadata,
         context=ctx,
+        cost_usd=cost_usd,
     )
 
 

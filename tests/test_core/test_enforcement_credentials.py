@@ -6,11 +6,13 @@ records but no caps, and with ``REVENIUM_CB_FAIL_MODE=closed`` every call was
 refused for the life of the process.
 """
 import logging
+from collections import OrderedDict
 
 import pytest
+from leaked_key_parts import SCOPED_FAKE_KEY
 
 import revenium_middleware._core as core
-from revenium_middleware._core import enforcement, metering
+from revenium_middleware._core import config, enforcement, metering
 from revenium_middleware._core.exceptions import BudgetExceededError
 
 from .enforcement_stub_server import HEALTHY, EnforcementStub, point_enforcement_at, shut_down, wait_until
@@ -154,6 +156,8 @@ def test_a_padded_key_in_the_environment_reaches_the_cap_reader_trimmed(stub, mo
     monkeypatch.setenv("REVENIUM_METERING_API_KEY", ENV_KEY + suffix)
     monkeypatch.setattr(metering, "client", None)
     monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
     monkeypatch.setattr(enforcement, "_FETCH_MAX_ATTEMPTS", 1)
 
     enforcement._refresh_cache()
@@ -192,3 +196,32 @@ def test_a_padded_circuit_breaker_flag_still_fetches_rules_and_refuses(stub, mon
 
     assert endpoint.hits >= 1
     assert refused()
+
+
+@pytest.mark.parametrize("limits", ["true", None], ids=["limits-on", "limits-off"])
+@pytest.mark.parametrize("setting", ["process-key-in-code", "process-key-in-environment", "metering-key"],
+                         ids=["process-key-in-code", "process-key-in-environment", "metering-key"])
+def test_the_malformed_key_warning_mentions_limits_only_for_the_process_key(
+    monkeypatch, no_process_client, sdk_log_lines, setting, limits
+):
+    monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
+    monkeypatch.delenv("REVENIUM_CIRCUIT_BREAKER_ENABLED", raising=False)
+    if limits:
+        monkeypatch.setenv("REVENIUM_CIRCUIT_BREAKER_ENABLED", limits)
+    key = f"{SCOPED_FAKE_KEY}\nmore"
+
+    if setting == "process-key-in-code":
+        metering.initialize_metering(api_key=key)
+    elif setting == "process-key-in-environment":
+        monkeypatch.setenv("REVENIUM_METERING_API_KEY", key)
+        metering.initialize_metering()
+    else:
+        with metering.metering_key(key):
+            pass
+
+    warnings = sum("usage is not being recorded" in line for line in sdk_log_lines)
+    mentions = sum("Spending limits are not being updated either" in line for line in sdk_log_lines)
+    assert warnings == 1
+    assert mentions == (1 if limits and setting != "metering-key" else 0)

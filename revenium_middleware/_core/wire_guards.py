@@ -8,18 +8,26 @@ instead; the rules mirror the metering API's own checks.
 Revenium also answers 201 for a record whose text tag or model name is longer
 than its column, then never stores it. Each such value is cut to the stored
 length with a WARNING. The model name is cut, never removed.
+
+A negative tool call cost is the exception: the API accepts it and charges it.
+It is left off on purpose, so that every Revenium client follows one rule.
 """
 
+import decimal
 import logging
 import math
+import numbers
 import re
-from typing import Any, Callable, Dict, Mapping
+from typing import Any, Callable, Dict, Mapping, Union
+
+from .json_safe import _text_without_surrogates
 
 logger = logging.getLogger("revenium_middleware")
 
 __all__ = [
     "COMPLETION_FIELDS_REFUSING_EMPTY",
     "STORED_LENGTHS",
+    "guard_tool_event",
     "guard_wire_fields",
     "stored_subscriber_value",
     "stored_tag_value",
@@ -37,6 +45,7 @@ _MAX_PROMPT_LENGTH = 2147483647
 # Stored as numeric(5,2): 999.995 rounds up to 1000.00, which overflows the column.
 _QUALITY_SCORE_LIMIT = 999.995
 _PRICING_TIERS = ("STANDARD", "BATCH")
+_TOOL_COST_RULE = "must be a finite number, zero or more; the call is charged as if no cost was sent"
 _OPTIONAL_TAG_LENGTHS = {
     "transaction_name": 255,
     "task_type": 255,
@@ -113,6 +122,20 @@ def _quality_score(value: Any) -> Any:
     return value
 
 
+def _tool_cost(value: object) -> Union[int, float]:
+    """The cost as a number JSON can write, so a record sent uncleaned still carries it."""
+    if isinstance(value, bool) or not isinstance(value, (numbers.Real, decimal.Decimal)):
+        raise _Malformed(_TOOL_COST_RULE)
+    try:
+        negative = bool(value < 0)  # Read before converting: float() rounds a tiny negative Decimal to zero.
+        dollars = float(value)
+    except Exception:  # A caller's own number type can raise anything, and metering must not break the caller.
+        raise _Malformed(_TOOL_COST_RULE) from None
+    if negative or not math.isfinite(dollars):
+        raise _Malformed(_TOOL_COST_RULE)
+    return value if isinstance(value, (int, float)) else dollars
+
+
 def _pricing_tier(value: Any) -> Any:
     if isinstance(value, str) and value.upper() in _PRICING_TIERS:
         return value.upper()
@@ -148,6 +171,7 @@ _RULES_BY_OPERATION: Dict[str, Dict[str, Callable[[Any], Any]]] = {
         "cost_multiplier": _finite_number,
     },
 }
+_TOOL_EVENT_RULES: Dict[str, Callable[[object], object]] = {"costUsd": _tool_cost}
 _SUBSCRIBER_RULES: Dict[str, Callable[[Any], Any]] = {field: _scalar for field in _SUBSCRIBER_STORED_LENGTHS}
 
 
@@ -231,3 +255,14 @@ def guard_wire_fields(args: Mapping[str, Any], operation: str) -> Dict[str, Any]
     rules = _RULES_BY_OPERATION.get(operation, _SHARED_RULES)
     kept = _guard_pass(_drop_malformed, args, rules, _SUBSCRIBER_RULES)
     return _guard_pass(_cut_overlong, kept, STORED_LENGTHS, _SUBSCRIBER_STORED_LENGTHS)
+
+
+def guard_tool_event(event: Mapping[str, object]) -> Dict[str, object]:
+    """A copy of one tool event without a ``costUsd`` that is negative or not a finite number.
+
+    A dropped cost logs one WARNING per event naming the tool, never the value,
+    and the platform then charges the call as if no cost was sent. Zero is a cost
+    and is kept; an absent or None cost is left as it is. ``event`` is never changed.
+    """
+    tool_id = _text_without_surrogates(str(event.get("toolId")))
+    return _drop_malformed(event, _TOOL_EVENT_RULES, f"{tool_id}.")

@@ -1191,7 +1191,7 @@ MODEL_OR_PROVIDER = "model, provider, region or deployment name"
 NUMBER = "number, duration or count"
 OPERATION = "operation, event kind or call type label"
 OUTCOME_BODY = "Revenium's own 409 reply, capped at 200 characters"
-RULE = "usage field name, the SDK's fixed rule text and lengths, never the value"
+RULE = "usage field name (after the tool id for a tool event), the SDK's fixed rule text and lengths, never the value"
 SANITIZED = "built by sanitize_for_logging on the line above"
 SETTING = "SDK setting, flag or version"
 THREAD = "metering thread object"
@@ -1203,6 +1203,7 @@ SAFE_LOG_LINES = {
     ('_core/config.py', 'logger.warning("Invalid %s=%r; using default %s", name, raw, default)'): SETTING,
     ('_core/config.py', 'logger.warning("%s=%d is below the minimum; using %d", name, length, MIN_PROMPT_LENGTH)'): SETTING,
     ('_core/config.py', 'logger.warning("%s=%r is not a recognised value; using %s", name, raw, fallback)'): SETTING,
+    ('_core/config.py', 'setting, reason, limits_note,'): SETTING,
     ('_core/delivery_circuit.py', 'self._failures_to_open, self._probe_interval,'): NUMBER,
     ('_core/delivery_circuit.py', 'describe_destination(self._destination),'): DESTINATION,
     ('_core/enforcement.py', 'resource, _FETCH_MAX_ATTEMPTS,'): OPERATION,
@@ -1229,6 +1230,10 @@ SAFE_LOG_LINES = {
     ('_core/enforcement.py', 'logger.debug("Enforcement %s read answered with a body that is not JSON; falling open", resource)'): OPERATION,
     ('_core/enforcement.py', 'logger.warning("Unexpected enforcement %s response shape: %r", resource, type(payload).__name__)'): OPERATION,
     ('_core/enforcement.py', 'Config.ENV_REVENIUM_CB_POLL_INTERVAL_SECONDS, seconds, _MIN_POLL_INTERVAL)'): SETTING,
+    ('_core/enforcement_readability.py', 'safe_name,'): OPERATION,
+    ('_core/enforcement_readability.py', 'entry.position,'): OPERATION,
+    ('_core/enforcement_readability.py', 'entry.listed_in,'): OPERATION,
+    ('_core/enforcement_readability.py', 'part,'): OPERATION,
     ('_core/fields.py', 'logger.warning(msg, old_camel, old_snake, new_camel, new_camel, new_snake)'): ID_LIST,
     ('_core/metadata_args.py', 'f"Flat subscriber keys are deprecated: {flat_keys_used}. "'): ID_LIST,
     ('_core/json_safe.py', '_text_without_surrogates(subject),'): UNSENDABLE_VALUE,
@@ -1243,7 +1248,7 @@ SAFE_LOG_LINES = {
     ('_core/metering_buffer.py', 'len(blocking), deadline_seconds)'): NUMBER,
     ('_core/metering_buffer.py', 'event.kind,'): OPERATION,
     ('_core/metering_buffer.py', 'describe_destination(lane.destination),'): DESTINATION,
-    ('_core/metering_buffer.py', '_failure_without_address(error),'): FAILURE_KIND,
+    ('_core/metering_buffer.py', 'failure_kind(error),'): FAILURE_KIND,
     ('_core/metering_buffer.py', 'self._max_size,'): NUMBER,
     ('_core/metering_buffer.py', 'asked,'): LOCATION,
     ('_core/metering_buffer.py', '_redirect_target(response),'): LOCATION,
@@ -1254,6 +1259,7 @@ SAFE_LOG_LINES = {
     ('_core/metering_submission.py', 'args.get("output_token_count"),'): NUMBER,
     ('_core/metering_submission.py', 'args.get("total_token_count"),'): NUMBER,
     ('_core/metering_submission.py', 'operation,'): OPERATION,
+    ('_core/outcomes.py', 'failure_kind(exc),'): FAILURE_KIND,
     ('_core/outcomes.py', 'response.text,'): OUTCOME_BODY,
     ('_core/parse_failures.py', '"the response, so the call\'s usage was not recorded", provider, type(error).__name__'): MODEL_OR_PROVIDER,
     ('_core/patch_registry.py', 'logger.debug("Skipping already-patched function: %s", function_path)'): LOCATION,
@@ -1435,6 +1441,8 @@ SAFE_LOG_LINES = {
      'logger.debug("A streamed text completion\'s usage is not captured for %s: %s", key, error)'): LOCATION,
     ('openai/langchain/_async_text_run_offer.py',
      'logger.debug("Async text runs are not offered their attribution for %s: %s", key, error)'): LOCATION,
+    ('_core/langchain_stream_context.py',
+     'logger.debug("Streams of %s keep the context of their first read: %s", cls.__qualname__, error)'): LOCATION,
     ('openai/langchain/unified_handler.py', 'logger.debug(f"LLM started ({context}) - run_id: {run_id}")'): OPERATION,
     ('openai/langchain/unified_handler.py', 'error.name or error,'): LOCATION,
     ('openai/langchain/unified_handler.py', '_INSTALL_COMMAND,'): SETTING,

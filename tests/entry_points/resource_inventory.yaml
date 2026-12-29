@@ -10,7 +10,9 @@
 # `allowed` under a group whose `reason` says why it is not executed.
 # test_resource_inventory.py fails on any live method that is neither, so a
 # provider release that adds a surface fails the build until someone decides
-# which it is.
+# which it is. On a pull request that leaves this file alone, CI reports drift in
+# a provider release-verify installs instead of failing, and release-verify files
+# a ticket naming the methods.
 #
 # Raw and streaming-response forms (`.with_raw_response.`, `.with_streaming_response.`)
 # are walked too. One whose base method is `allowed` inherits that group, since
@@ -59,9 +61,12 @@
 # openai 3.71.0 added on 2026-12-16 (BACK-7585), and the agent session outcome
 # evaluations openai 3.72.0 added, the organization telemetry destinations
 # anthropic 2.22.0 added and the model_list deployment runner and local helpers
-# litellm 1.114 made public on 2026-12-17 (BACK-7674). Group A is
-# the list of known billable gaps: moving a method out of A means adding its wrap
-# and its manifest rows.
+# litellm 1.114 made public on 2026-12-17 (BACK-7674), and the organization
+# academy enrollments list anthropic 2.24.0 added on 2026-12-22 (BACK-7806),
+# and the claude_tag bundle create and the bundle credentials and domains
+# anthropic 2.25.0 added on 2026-12-29 (BACK-7889). Group A is the list of
+# known billable gaps: moving a method out of A means adding its wrap and its
+# manifest rows.
 #
 # A group marked `disclose: true` is one the customer pays the provider for while
 # nothing reaches Revenium. README.md's "Calls the SDK does not meter" list must
@@ -1442,6 +1447,7 @@ providers:
           - "Anthropic.beta.compliance.review.cases.retrieve"
           - "Anthropic.beta.compliance.review.items.retrieve"
           - "Anthropic.beta.compliance.review.notices.list"
+          - "Anthropic.beta.organization.academy.enrollments.list"
           - "Anthropic.beta.organization.analytics.apps.chat.projects.list"
           - "Anthropic.beta.organization.analytics.artifacts.list"
           - "Anthropic.beta.organization.analytics.connectors.list"
@@ -1474,6 +1480,17 @@ providers:
           - "Anthropic.beta.organization.claude_code.managed_settings.rbac_groups.list"
           - "Anthropic.beta.organization.claude_code.managed_settings.rbac_groups.retrieve"
           - "Anthropic.beta.organization.claude_code.managed_settings.rbac_groups.set"
+          - "Anthropic.beta.organization.claude_tag.bundles.create"
+          - "Anthropic.beta.organization.claude_tag.bundles.credentials.create"
+          - "Anthropic.beta.organization.claude_tag.bundles.credentials.delete"
+          - "Anthropic.beta.organization.claude_tag.bundles.credentials.list"
+          - "Anthropic.beta.organization.claude_tag.bundles.credentials.retrieve"
+          - "Anthropic.beta.organization.claude_tag.bundles.credentials.update"
+          - "Anthropic.beta.organization.claude_tag.bundles.domains.create"
+          - "Anthropic.beta.organization.claude_tag.bundles.domains.delete"
+          - "Anthropic.beta.organization.claude_tag.bundles.domains.list"
+          - "Anthropic.beta.organization.claude_tag.bundles.domains.retrieve"
+          - "Anthropic.beta.organization.claude_tag.bundles.domains.update"
           - "Anthropic.beta.organization.claude_tag.bundles.list"
           - "Anthropic.beta.organization.claude_tag.bundles.plugins.retrieve"
           - "Anthropic.beta.organization.claude_tag.bundles.plugins.update"
@@ -1628,6 +1645,7 @@ providers:
           - "Anthropic.beta.organization.workspaces.update"
           - "Anthropic.beta.user_profiles.providers.google.data_controls.retrieve"
           - "Anthropic.beta.user_profiles.providers.google.data_controls.update"
+          - "Anthropic.organization.academy.enrollments.list"
           - "Anthropic.organization.analytics.apps.chat.projects.list"
           - "Anthropic.organization.analytics.artifacts.list"
           - "Anthropic.organization.analytics.connectors.list"
@@ -1743,6 +1761,7 @@ providers:
           - "AsyncAnthropic.beta.compliance.review.cases.retrieve"
           - "AsyncAnthropic.beta.compliance.review.items.retrieve"
           - "AsyncAnthropic.beta.compliance.review.notices.list"
+          - "AsyncAnthropic.beta.organization.academy.enrollments.list"
           - "AsyncAnthropic.beta.organization.analytics.apps.chat.projects.list"
           - "AsyncAnthropic.beta.organization.analytics.artifacts.list"
           - "AsyncAnthropic.beta.organization.analytics.connectors.list"
@@ -1775,6 +1794,17 @@ providers:
           - "AsyncAnthropic.beta.organization.claude_code.managed_settings.rbac_groups.list"
           - "AsyncAnthropic.beta.organization.claude_code.managed_settings.rbac_groups.retrieve"
           - "AsyncAnthropic.beta.organization.claude_code.managed_settings.rbac_groups.set"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.create"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.credentials.create"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.credentials.delete"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.credentials.list"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.credentials.retrieve"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.credentials.update"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.domains.create"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.domains.delete"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.domains.list"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.domains.retrieve"
+          - "AsyncAnthropic.beta.organization.claude_tag.bundles.domains.update"
           - "AsyncAnthropic.beta.organization.claude_tag.bundles.list"
           - "AsyncAnthropic.beta.organization.claude_tag.bundles.plugins.retrieve"
           - "AsyncAnthropic.beta.organization.claude_tag.bundles.plugins.update"
@@ -1929,6 +1959,7 @@ providers:
           - "AsyncAnthropic.beta.organization.workspaces.update"
           - "AsyncAnthropic.beta.user_profiles.providers.google.data_controls.retrieve"
           - "AsyncAnthropic.beta.user_profiles.providers.google.data_controls.update"
+          - "AsyncAnthropic.organization.academy.enrollments.list"
           - "AsyncAnthropic.organization.analytics.apps.chat.projects.list"
           - "AsyncAnthropic.organization.analytics.artifacts.list"
           - "AsyncAnthropic.organization.analytics.connectors.list"

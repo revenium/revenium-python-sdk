@@ -9,6 +9,7 @@ from common import ExampleSpec, LlmStep, Outcome, Scenario, ToolStep, run_exampl
 # CUSTOMIZATION POINTS:
 # - change SUBSCRIBER, LLM_STEPS, TOOL_STEPS, and the conversion rule in pick_outcome
 # - keep business-specific outcome metadata in build_metadata
+# - a tool step that stands for a person's time needs tool_type="HUMAN"
 SUBSCRIBER = {"email": "demo-runner@example.com"}
 LLM_STEPS = (
     LlmStep("sales.prospecting", "claude-sonnet-4-5", "anthropic", 1200, 400, 1500, 0.0014,
@@ -27,27 +28,36 @@ LLM_STEPS = (
 TOOL_STEPS = (
     ToolStep("zoominfo.enrich", "enrich", 1.00, 900, {"records_returned": 1}),
     ToolStep("apollo.search", "search", 0.50, 600, {"records_returned": 12}),
-    ToolStep("human_escalation", "sdr_handoff", 2.00, 1_800_000, {"sdr_minutes": 30}),
+    ToolStep("human_escalation", "sdr_handoff", 2.00, 1_800_000, {"sdr_minutes": 30}, tool_type="HUMAN"),
 )
 
 
 def pick_outcome(rng: random.Random, scenario: Scenario | None, job_idx: int) -> Outcome:
-    """Sales funnel: 12 converted deals + 6 unsuccessful per 100 leads; rest lost."""
+    """Sales funnel per 100 leads: 12 converted, 3 unsuccessful, 3 that broke, 82 lost (reported as unsuccessful)."""
     _ = rng, scenario
     num = job_idx + 1
     bucket = job_idx % 100
     if bucket < 12:
         return Outcome("CONVERTED", 300.00, f"ACME-2026-Q2-{num:03d}", "SUCCESS", "deal_closed")
+    if bucket < 15:
+        return Outcome("UNSUCCESSFUL", 0.0, f"ACME-2026-Q2-FAIL-{num:03d}", "SUCCESS", "deal_unsuccessful")
     if bucket < 18:
-        return Outcome("UNSUCCESSFUL", 0.0, f"ACME-2026-Q2-FAIL-{num:03d}", "FAILED", "deal_unsuccessful")
-    return Outcome(None, 0.0, f"ACME-2026-Q2-LOST-{num:03d}", "SUCCESS", "deal_lost")
+        # The run itself broke, so the status is FAILED. The API refuses a value without a type, so the type stays.
+        return Outcome("UNSUCCESSFUL", 0.0, f"ACME-2026-Q2-ERR-{num:03d}", "FAILED", "enrichment_api_timeout")
+    return Outcome("UNSUCCESSFUL", 0.0, f"ACME-2026-Q2-LOST-{num:03d}", "SUCCESS", "deal_lost")
+
+
+def _opportunity_stage(outcome: Outcome) -> str:
+    if outcome.execution_status == "FAILED":
+        return "open"
+    return "closed_won" if outcome.outcome_type == "CONVERTED" else "closed_lost"
 
 
 def build_metadata(scenario: Scenario | None, job_idx: int, n_llm: int, outcome: Outcome,
                    total_cost: float, job_id: str, job_name: str) -> dict[str, Any]:
     _ = scenario, job_idx, n_llm
     return {
-        "opportunity_stage": "closed_won" if outcome.outcome_type == "CONVERTED" else "closed_lost",
+        "opportunity_stage": _opportunity_stage(outcome),
         "contract_term_months": 24,
         "ae_email": SUBSCRIBER["email"],
         "agent_cost_usd": round(total_cost, 2),

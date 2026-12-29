@@ -56,28 +56,39 @@ def _message_item(status, text):
     return {"id": "msg_1", "type": "message", "role": "assistant", "status": status, "content": content}
 
 
-def response_payload(status="completed", usage=None, with_output=True):
+FUNCTION_CALL = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_weather",
+                 "arguments": '{"city": "Paris"}', "status": "completed"}
+CUSTOM_TOOL_CALL = {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_2", "name": "run_code",
+                    "input": "print(1)"}
+WEB_SEARCH_CALL = {"type": "web_search_call", "id": "ws_1", "status": "completed",
+                   "action": {"type": "search", "query": "weather"}}
+
+
+def response_payload(status="completed", usage=None, with_output=True, tool_calls=(),
+                     incomplete_reason="max_output_tokens"):
     payload = {
         "id": RESPONSE_ID,
         "object": "response",
         "created_at": 1,
         "model": MODEL,
         "status": status,
-        "output": [_message_item("completed", "hi")] if with_output else [],
+        "output": [_message_item("completed", "hi"), *tool_calls] if with_output else [],
         "parallel_tool_calls": True,
         "tool_choice": "auto",
         "tools": [],
         "usage": usage,
     }
     if status == "incomplete":
-        payload["incomplete_details"] = {"reason": "max_output_tokens"}
+        payload["incomplete_details"] = {"reason": incomplete_reason}
     if status == "failed":
         payload["error"] = {"code": "server_error", "message": "upstream failure"}
     return payload
 
 
-def event_payloads(terminal="response.completed", usage=None):
-    """``response.created`` through the terminal event, which carries ``usage``."""
+def event_payloads(terminal="response.completed", usage=None, tool_calls=(),
+                   incomplete_reason="max_output_tokens", status=None):
+    """``response.created`` through the terminal event, which carries ``usage``
+    and ``status``, its own type's when None."""
     usage = usage_payload() if usage is None else usage
     text_part = {"type": "output_text", "text": "", "annotations": []}
     text_ref = {"output_index": 0, "content_index": 0, "item_id": "msg_1"}
@@ -92,8 +103,11 @@ def event_payloads(terminal="response.completed", usage=None):
         {"type": "response.content_part.done", **text_ref, "part": {**text_part, "text": "hi"}},
         {"type": "response.output_item.done", "output_index": 0,
          "item": _message_item("completed", "hi")},
+        *[{"type": f"response.output_item.{step}", "output_index": index, "item": item}
+          for index, item in enumerate(tool_calls, start=1) for step in ("added", "done")],
         {"type": terminal,
-         "response": response_payload(status=TERMINAL_STATUS[terminal], usage=usage)},
+         "response": response_payload(status=status or TERMINAL_STATUS[terminal], usage=usage,
+                                      tool_calls=tool_calls, incomplete_reason=incomplete_reason)},
     ]
     return [{**event, "sequence_number": i} for i, event in enumerate(events)]
 

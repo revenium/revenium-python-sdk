@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 anthropic = pytest.importorskip("anthropic")
 
 from anthropic.types import (  # noqa: E402
+    InputJSONDelta,
     Message,
     RawContentBlockDeltaEvent,
     RawContentBlockStartEvent,
@@ -33,6 +34,7 @@ from anthropic.types import (  # noqa: E402
     RawMessageStopEvent,
     TextBlock,
     TextDelta,
+    ToolUseBlock,
     Usage,
 )
 
@@ -96,9 +98,10 @@ class FakeRawStream:
     produce a final message.
     """
 
-    def __init__(self, events, fail_after=None):
+    def __init__(self, events, fail_after=None, before_event=lambda event: None):
         self._events = list(events)
         self._fail_after = fail_after
+        self._before_event = before_event
         self.closed = False
 
     async def __aiter__(self):
@@ -107,6 +110,7 @@ class FakeRawStream:
                 raise RuntimeError("stream closed before completion")
             if self._fail_after is not None and index == self._fail_after:
                 raise RuntimeError("upstream stream failed")
+            self._before_event(event)
             yield event
 
     async def close(self):
@@ -116,9 +120,10 @@ class FakeRawStream:
 class SyncFakeRawStream:
     """The sync twin of FakeRawStream, standing in for anthropic.Stream."""
 
-    def __init__(self, events, fail_after=None):
+    def __init__(self, events, fail_after=None, before_event=lambda event: None):
         self._events = list(events)
         self._fail_after = fail_after
+        self._before_event = before_event
         self.closed = False
 
     def __iter__(self):
@@ -127,6 +132,7 @@ class SyncFakeRawStream:
                 raise RuntimeError("stream closed before completion")
             if self._fail_after is not None and index == self._fail_after:
                 raise RuntimeError("upstream stream failed")
+            self._before_event(event)
             yield event
 
     def close(self):
@@ -188,7 +194,7 @@ def install_network_seam(client, raw_stream):
 
 
 def stream_payloads(consume, client=None, events=None, fail_after=None,
-                    expect_error=None, request_kwargs=None, with_metadata=True):
+                    expect_error=None, request_kwargs=None, with_metadata=True, **stream_options):
     """Drive one async streaming scenario and return the metering payloads.
 
     ``consume`` stands in for the customer's code inside the ``async with``
@@ -197,7 +203,7 @@ def stream_payloads(consume, client=None, events=None, fail_after=None,
     client = client if client is not None else anthropic.AsyncAnthropic(api_key="test-key")
     messages = install_network_seam(
         client,
-        FakeRawStream(raw_events() if events is None else events, fail_after=fail_after),
+        FakeRawStream(raw_events() if events is None else events, fail_after=fail_after, **stream_options),
     )
     kwargs = call_kwargs(with_metadata, request_kwargs)
 
@@ -217,12 +223,12 @@ def stream_payloads(consume, client=None, events=None, fail_after=None,
 
 
 def sync_stream_payloads(consume, client=None, events=None, fail_after=None,
-                         expect_error=None, with_metadata=True, request_kwargs=None):
+                         expect_error=None, with_metadata=True, request_kwargs=None, **stream_options):
     """The sync twin of stream_payloads, for the parity assertions."""
     client = client if client is not None else anthropic.Anthropic(api_key="test-key")
     messages = install_network_seam(
         client,
-        SyncFakeRawStream(raw_events() if events is None else events, fail_after=fail_after),
+        SyncFakeRawStream(raw_events() if events is None else events, fail_after=fail_after, **stream_options),
     )
     kwargs = call_kwargs(with_metadata, request_kwargs)
 
@@ -575,15 +581,76 @@ def test_sync_completion_start_time_is_the_first_token_not_the_stream_end():
     assert payload["time_to_first_token"] == 42000
 
 
-def test_completion_start_time_falls_back_to_the_end_when_no_token_was_seen():
-    """No text was read, so there is no first-token moment to report."""
-    async def consume(stream):
-        await stream.get_final_message()
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("read", ["get_final_message", "get_final_text", "until_done"])
+def test_a_stream_read_without_its_text_records_its_first_event(read, asynchronous):
+    with freeze_time("2023-11-14T22:13:20Z") as frozen:
+        def consume(stream):
+            frozen.tick(1)
+            getattr(stream, read)()
+            frozen.tick(7)
 
-    payload = stream_payloads(consume)[0]
+        async def consume_async(stream):
+            frozen.tick(1)
+            await getattr(stream, read)()
+            frozen.tick(7)
 
-    assert payload["completion_start_time"] == payload["response_time"]
-    assert payload["time_to_first_token"] == 0
+        payload = (stream_payloads(consume_async) if asynchronous else sync_stream_payloads(consume))[0]
+
+    assert payload["time_to_first_token"] == 1000
+    assert payload["completion_start_time"] == "2023-11-14T22:13:21Z"
+    assert payload["response_time"] == "2023-11-14T22:13:28Z"
+    assert payload["request_duration"] == 8000
+
+
+def tool_only_events():
+    started, _text_start, *_text_deltas, block_stop, message_delta, message_stop = raw_events()
+    return [
+        started,
+        RawContentBlockStartEvent(type="content_block_start", index=0, content_block=ToolUseBlock(
+            type="tool_use", id="toolu_1", name="lookup", input={})),
+        RawContentBlockDeltaEvent(type="content_block_delta", index=0, delta=InputJSONDelta(
+            type="input_json_delta", partial_json='{"city": "Oslo"}')),
+        block_stop,
+        message_delta,
+        message_stop,
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_tool_only_answer_records_its_first_event(asynchronous):
+    with freeze_time("2023-11-14T22:13:20Z") as frozen:
+        def consume(stream):
+            frozen.tick(1)
+            list(stream)
+            frozen.tick(7)
+
+        async def consume_async(stream):
+            frozen.tick(1)
+            await consume_events(stream)
+            frozen.tick(7)
+
+        events = tool_only_events()
+        payload = (stream_payloads(consume_async, events=events) if asynchronous
+                   else sync_stream_payloads(consume, events=events))[0]
+
+    assert payload["time_to_first_token"] == 1000
+    assert payload["completion_start_time"] == "2023-11-14T22:13:21Z"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_stream_read_piece_by_piece_still_records_its_first_text(asynchronous):
+    with freeze_time("2023-11-14T22:13:20Z") as frozen:
+        def think_before_the_text(event):
+            if event.type == "content_block_start":
+                frozen.tick(5)
+
+        payload = (stream_payloads(consume_text, before_event=think_before_the_text) if asynchronous
+                   else sync_stream_payloads(lambda stream: list(stream.text_stream),
+                                             before_event=think_before_the_text))[0]
+
+    assert payload["time_to_first_token"] == 5000
+    assert payload["completion_start_time"] == "2023-11-14T22:13:25Z"
 
 
 @requires_foundry_client

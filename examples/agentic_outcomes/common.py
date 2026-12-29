@@ -12,13 +12,18 @@ import argparse
 import json
 import os
 import random
+import re
 import time as time_mod
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
+import httpx
+
 from revenium_middleware._core.config import Config, resolve_write_api_key
+from revenium_middleware._core.outcomes import _request_with_retry, post_with_retry
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,7 @@ class ToolStep:
     duration_ms: int
     metadata: dict[str, Any]
     agent_role: str = ""
+    tool_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,9 @@ _EMITTER_RNG = random.Random(1337)
 # loud at the end, with non-zero exit. This is for the customer-facing example — silent
 # swallowing of failures is the WRONG pattern; loud-but-non-fatal is right.
 _OUTCOME_FAILURES: list[dict] = []
+# load-demo.sh stops a script after about 180 seconds, so give up well before that.
+_TOOL_REGISTRY_ATTEMPTS = 3
+_TOOL_REGISTRY_MAX_WAIT_SECONDS = 10.0
 
 
 def reload_from_env() -> None:
@@ -302,6 +311,83 @@ def send_tool_event(*, step: ToolStep, cost_usd: float, agent: str, subscriber: 
     return payload
 
 
+def register_typed_tools(spec: ExampleSpec, *, dry_run: bool) -> list[str]:
+    """Register every tool that names a type, before the first charge.
+
+    The platform creates an unknown tool as CUSTOM when its first charge arrives, and ROI counts
+    a CUSTOM tool as a tool cost, not as people's time.
+
+    Returns:
+        One warning for each tool the team already has with another type. That tool is not changed.
+
+    Raises:
+        SystemExit: after printing why, a tool could not be registered. Nothing has been sent at that point.
+    """
+    url = f"{PROFITSTREAM_BASE_URL.rstrip('/')}/profitstream/v2/api/tools"
+    steps = (*spec.tool_steps, spec.escalation_tool)
+    wanted_types = {step.tool_id: step.tool_type for step in steps if step and step.tool_type}
+    warnings = []
+    for tool_id, wanted_type in wanted_types.items():
+        if dry_run:
+            _print_dry_run(url, _tool_registration(TEAM_ID or "<your team id>", tool_id, wanted_type))
+            continue
+        registered_type = _register_tool(url, tool_id, wanted_type)
+        if registered_type != wanted_type:
+            warnings.append(
+                f"WARNING: Your team already has the tool '{tool_id}' as {registered_type}, so its charges are "
+                f"recorded as {registered_type}, not {wanted_type}. To correct later runs, change its type in "
+                "Revenium under Billing & pricing > Cost Sources, Tools tab."
+            )
+    return warnings
+
+
+def _register_tool(url: str, tool_id: str, wanted_type: str) -> str:
+    """Create the tool, or read the type of the one the team already has."""
+    try:
+        client = _client()
+        api_key = client._outcome_key()
+        team_id = client._get_team_id()
+        if not team_id:
+            raise ValueError(
+                "the team for this API key could not be looked up, or the key has no team. "
+                "Check the key and the connection, or set REVENIUM_TEAM_ID"
+            )
+        created = post_with_retry(
+            client.http_client, url, params=None, body=_tool_registration(team_id, tool_id, wanted_type),
+            api_key=api_key, accept_409=True,
+            retry_attempts=_TOOL_REGISTRY_ATTEMPTS, retry_max_seconds=_TOOL_REGISTRY_MAX_WAIT_SECONDS,
+        )
+        assert created is not None
+        if created.status_code != 409:
+            return wanted_type
+        existing = _request_with_retry(
+            client.http_client, "GET", f"{url}/by-tool-id/{urllib.parse.quote(tool_id, safe='')}",
+            params={"teamId": team_id}, body=None, api_key=api_key,
+            retry_attempts=_TOOL_REGISTRY_ATTEMPTS, retry_max_seconds=_TOOL_REGISTRY_MAX_WAIT_SECONDS,
+        )
+        assert existing is not None
+        registered_type = str(existing.json().get("toolType"))
+        return registered_type if re.fullmatch("[A-Z_]+", registered_type) else "an unknown type"
+    except (httpx.HTTPError, ValueError) as error:
+        print(
+            f"ERROR: Nothing was sent. The tool '{tool_id}' could not be registered as {wanted_type}: "
+            f"{_failure_reason(error)}"
+        )
+        raise SystemExit(1) from error
+
+
+def _tool_registration(team_id: str, tool_id: str, tool_type: str) -> dict[str, Any]:
+    return {"teamId": team_id, "toolId": tool_id, "name": tool_id, "toolType": tool_type, "enabled": True}
+
+
+def _failure_reason(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"the API answered HTTP {error.response.status_code}"
+    # The SDK's own checks raise a plain ValueError that never quotes the key. Any other error's text
+    # can: a transport error quotes a rejected header, and one header is the API key.
+    return str(error) if type(error) is ValueError else type(error).__name__
+
+
 def report_outcome(*, outcome: Outcome, value: float, reported_by: str,
                    agentic_job_id: str, metadata: dict[str, Any], timestamp: str | None,
                    dry_run: bool, outcome_reason: str | None = None) -> None:
@@ -328,7 +414,7 @@ def report_outcome(*, outcome: Outcome, value: float, reported_by: str,
     try:
         _client().report_outcome(agentic_job_id, payload)
     except Exception as e:
-        _OUTCOME_FAILURES.append({"job_id": agentic_job_id, "error": str(e)})
+        _OUTCOME_FAILURES.append({"job_id": agentic_job_id, "error": _failure_reason(e)})
 
 
 def _run_one_job(spec: ExampleSpec, item: JobPlan, job_base: datetime,
@@ -507,6 +593,19 @@ def _maybe_sleep(rng: random.Random, lo: float, hi: float, scale: float) -> None
 
 
 def run_example(spec: ExampleSpec) -> None:
+    """Run the example from the command line.
+
+    load-demo.sh shows only what is printed on stdout, and takes the last "ERROR: " line as the cause
+    of a failure. So no text printed here may contain the API key.
+    """
+    try:
+        _run_from_command_line(spec)
+    except Exception as error:  # any crash: name its class for the loader, then let it surface
+        print(f"ERROR: The run stopped on a {type(error).__name__}.")
+        raise
+
+
+def _run_from_command_line(spec: ExampleSpec) -> None:
     parser = argparse.ArgumentParser(description=spec.description)
     parser.add_argument("--count", type=int, default=5, help="Number of jobs to run")
     parser.add_argument("--seed", type=str, help="Seed for deterministic plan")
@@ -580,6 +679,7 @@ def run_example(spec: ExampleSpec) -> None:
             print(f"Job {p.job_idx+1}: scenario={p.scenario.key if p.scenario else 'None'} steps={len(p.llm_steps)} outcome={p.outcome.outcome_type}")
         return
 
+    tool_warnings = register_typed_tools(spec, dry_run=args.dry_run)
     sleep_rng = random.Random(f"sleep:{rng_seed}")
     totals: dict[str, float] = {"ai": 0.0, "tool": 0.0}
     elapsed_start = time_mod.time()
@@ -609,8 +709,13 @@ def run_example(spec: ExampleSpec) -> None:
         print(f"Per-job tool cost: $ {totals['tool']/max(1, args.count):10.2f}")
         print(f"Total agent cost:  $ {totals['ai'] + totals['tool']:10.2f}")
 
+    for warning in tool_warnings:
+        print(warning)
+
     if _OUTCOME_FAILURES:
-        print(f"WARNING: {len(_OUTCOME_FAILURES)} outcome reporting failures:")
+        print(f"ERROR: {len(_OUTCOME_FAILURES)} outcome(s) could not be reported.")
         for fail in _OUTCOME_FAILURES[:5]:
             print(f"  - Job {fail['job_id']}: {fail['error']}")
         raise SystemExit(1)
+    # load-demo.sh matches this exact line (FINISHED_LINE) to tell a finished run from a hung one.
+    print("Run finished.")

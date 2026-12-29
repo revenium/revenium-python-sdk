@@ -34,6 +34,30 @@ JUNIT_WITH_A_RED_CELL = """<?xml version="1.0" encoding="utf-8"?>
 </testsuite></testsuites>
 """
 
+DRIFTED_ANTHROPIC_METHODS = ["Anthropic.organization.academy.enrollments.list",
+                             "AsyncAnthropic.organization.academy.enrollments.list"]
+
+JUNIT_WITH_INVENTORY_DRIFT = """<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="pytest">
+  <testcase classname="tests.entry_points.test_entry_point_matrix"
+            name="test_entry_point_emits_one_payload[openai.chat.create.sync]"/>
+  <testcase classname="tests.entry_points.test_resource_inventory"
+            name="test_every_public_method_is_registered_or_allowed[anthropic]">
+    <properties>
+      <property name="unclassified_methods" value='""" + json.dumps(DRIFTED_ANTHROPIC_METHODS) + """'/>
+    </properties>
+    <failure message="AssertionError: 2 public anthropic method(s) are neither registered nor allow-listed...">trace</failure>
+  </testcase>
+</testsuite></testsuites>
+"""
+
+JUNIT_WITH_DRIFT_AND_A_RED_ROW = JUNIT_WITH_INVENTORY_DRIFT.replace("</testsuite>", """
+  <testcase classname="tests.entry_points.test_entry_point_matrix"
+            name="test_entry_point_emits_one_payload[litellm.acompletion.async]">
+    <failure message="OracleMismatch: expected exactly one payload, got 0 | []">trace</failure>
+  </testcase>
+</testsuite>""")
+
 JUNIT_ALL_GREEN = """<?xml version="1.0" encoding="utf-8"?>
 <testsuites><testsuite name="pytest">
   <testcase classname="tests.entry_points.test_entry_point_matrix"
@@ -59,9 +83,12 @@ def green_junit(tmp_path):
 class FakeLinear:
     """Answers the four GraphQL operations the script sends, and records every request."""
 
-    def __init__(self, existing_issue=None, label_nodes=(), create_success=True, errors=None):
+    def __init__(self, existing_issue=None, label_nodes=(), create_success=True, errors=None, open_issues=(),
+                 failing_creates=0):
         self.requests = []
+        self.failing_creates = failing_creates
         self.existing_issue = existing_issue
+        self.open_issues = list(open_issues)
         self.label_nodes = list(label_nodes)
         self.create_success = create_success
         self.errors = errors
@@ -72,6 +99,9 @@ class FakeLinear:
         if self.errors:
             return {"errors": self.errors}
         query = request["query"]
+        if "issueCreate" in query and self.failing_creates:
+            self.failing_creates -= 1
+            return {"errors": [{"message": "Linear is down"}]}
         if "issueCreate" in query:
             issue = {"identifier": "BACK-9999", "url": "https://linear.app/revenium/issue/BACK-9999"}
             return {"data": {"issueCreate": {"success": self.create_success, "issue": issue}}}
@@ -80,7 +110,9 @@ class FakeLinear:
         if "teams" in query:
             return {"data": {"teams": {"nodes": [{"id": "team-back-id"}]}}}
         if "issues(" in query:
-            nodes = [self.existing_issue] if self.existing_issue else []
+            marker = request["variables"]["marker"]
+            nodes = [self.existing_issue] if self.existing_issue else [
+                issue for issue in self.open_issues if marker in issue["title"]]
             return {"data": {"issues": {"nodes": nodes}}}
         raise AssertionError(f"unexpected query: {query}")
 
@@ -93,6 +125,9 @@ class FakeLinear:
 
     def created_input(self):
         return next(r["variables"]["input"] for r in self.requests if "issueCreate" in r["query"])
+
+    def created_inputs(self):
+        return [r["variables"]["input"] for r in self.requests if "issueCreate" in r["query"]]
 
 
 def _file_args(junit, *extra):
@@ -226,6 +261,108 @@ class TestFile:
     def test_rejects_a_malformed_pair(self, red_junit):
         with pytest.raises(SystemExit):
             _run(["file", "--version", "0.9.2", "--junit", red_junit])
+
+
+def _write(tmp_path, name, text):
+    path = tmp_path / name
+    path.write_text(text)
+    return str(path)
+
+
+def _drift_args(tmp_path, junit_text, versions_text="anthropic==2.24.0\nopenai==3.74.1\n"):
+    junit = _write(tmp_path, "junit-default.xml", junit_text)
+    versions = _write(tmp_path, "versions-default.txt", versions_text)
+    return _file_args(junit, "--provider-versions", f"default={versions}")
+
+
+class TestInventoryDrift:
+    DRIFT_TITLE = "[python-sdk] Provider inventory: anthropic 2.24.0 has 2 public method(s) to classify"
+
+    def test_files_a_ticket_of_its_own_that_names_every_method_and_where_to_list_it(self, tmp_path):
+        fake = FakeLinear()
+        code, out = _run(_drift_args(tmp_path, JUNIT_WITH_INVENTORY_DRIFT), environ={"LINEAR_API_KEY": STUB_KEY},
+                         post=fake)
+        assert code == 0
+        [created] = fake.created_inputs()
+        assert created["title"] == self.DRIFT_TITLE
+        for expected in (*DRIFTED_ANTHROPIC_METHODS, "tests/entry_points/resource_inventory.yaml",
+                         "`registered`", "`allowed`", "providers.anthropic", "actions/runs/1"):
+            assert expected in created["description"]
+        assert created["priority"] == ticket.DRIFT_PRIORITY
+        assert "Filed BACK-9999" in out
+
+    def test_other_red_cells_still_file_the_release_ticket_without_the_drift(self, tmp_path):
+        fake = FakeLinear()
+        _run(_drift_args(tmp_path, JUNIT_WITH_DRIFT_AND_A_RED_ROW), environ={"LINEAR_API_KEY": STUB_KEY}, post=fake)
+        drift, release = fake.created_inputs()
+        assert drift["title"] == self.DRIFT_TITLE
+        assert release["title"] == "[python-sdk] Release verify failed for 0.9.2: 1 cell(s) red"
+        assert "`litellm.acompletion.async`" in release["description"]
+        assert "test_every_public_method_is_registered_or_allowed" not in release["description"]
+        assert "priority" not in release
+
+    def test_an_open_release_ticket_for_the_version_does_not_hide_new_drift(self, tmp_path):
+        release_ticket = {"identifier": "BACK-7100", "url": "https://linear.app/x/BACK-7100",
+                          "title": "[python-sdk] Release verify failed for 0.9.2: 3 cell(s) red"}
+        fake = FakeLinear(open_issues=[release_ticket])
+        _run(_drift_args(tmp_path, JUNIT_WITH_INVENTORY_DRIFT), environ={"LINEAR_API_KEY": STUB_KEY}, post=fake)
+        assert [created["title"] for created in fake.created_inputs()] == [self.DRIFT_TITLE]
+
+    def test_an_open_drift_ticket_for_the_same_provider_release_suppresses_a_second(self, tmp_path):
+        drift_ticket = {"identifier": "BACK-7806", "url": "https://linear.app/x/BACK-7806", "title": self.DRIFT_TITLE}
+        fake = FakeLinear(open_issues=[drift_ticket])
+        code, out = _run(_drift_args(tmp_path, JUNIT_WITH_INVENTORY_DRIFT), environ={"LINEAR_API_KEY": STUB_KEY},
+                         post=fake)
+        assert fake.created_inputs() == []
+        assert fake.requests[0]["variables"]["marker"] == "Provider inventory: anthropic 2.24.0 has"
+        assert "Already filed: BACK-7806" in out
+
+    def test_a_provider_release_that_was_not_recorded_is_named_so(self, tmp_path):
+        fake = FakeLinear()
+        _run(_drift_args(tmp_path, JUNIT_WITH_INVENTORY_DRIFT, versions_text="openai==3.74.1\n"),
+             environ={"LINEAR_API_KEY": STUB_KEY}, post=fake)
+        assert fake.created_input()["title"] == (
+            "[python-sdk] Provider inventory: anthropic (version not recorded) has 2 public method(s) to classify")
+
+    @pytest.mark.parametrize("provider, freeze_line, expected", [
+        ("perplexity", "perplexityai==0.51.1", "perplexity 0.51.1"),
+        ("fal", "fal_client==1.1.1", "fal 1.1.1"),
+        ("vertex", "google-cloud-aiplatform==2.13.0", "vertex 2.13.0"),
+        ("google-genai", "google-genai==3.12.0", "google-genai 3.12.0"),
+    ])
+    def test_the_provider_release_is_read_from_its_distribution(self, tmp_path, provider, freeze_line, expected):
+        junit_text = JUNIT_WITH_INVENTORY_DRIFT.replace("allowed[anthropic]", f"allowed[{provider}]")
+        fake = FakeLinear()
+        _run(_drift_args(tmp_path, junit_text, versions_text=freeze_line + "\n"),
+             environ={"LINEAR_API_KEY": STUB_KEY}, post=fake)
+        assert fake.created_input()["title"].startswith(f"[python-sdk] Provider inventory: {expected} has")
+
+    def test_without_a_key_prints_the_drift_ticket(self, tmp_path):
+        code, out = _run(_drift_args(tmp_path, JUNIT_WITH_INVENTORY_DRIFT), environ={})
+        payload = json.loads(out.split("It would be:", 1)[1])
+        assert payload["title"] == self.DRIFT_TITLE
+        assert payload["priority"] == ticket.DRIFT_PRIORITY
+
+    def test_a_ticket_that_cannot_be_filed_does_not_stop_the_others(self, tmp_path):
+        fake = FakeLinear(failing_creates=1)
+        with pytest.raises(RuntimeError, match="1 of 2 ticket"):
+            _run(_drift_args(tmp_path, JUNIT_WITH_DRIFT_AND_A_RED_ROW), environ={"LINEAR_API_KEY": STUB_KEY},
+                 post=fake)
+        assert [created["title"] for created in fake.created_inputs()] == [
+            self.DRIFT_TITLE, "[python-sdk] Release verify failed for 0.9.2: 1 cell(s) red"]
+
+    def test_the_release_ticket_points_at_the_drift_tickets_instead_of_listing_drift(self, tmp_path):
+        fake = FakeLinear()
+        _run(_drift_args(tmp_path, JUNIT_WITH_DRIFT_AND_A_RED_ROW), environ={"LINEAR_API_KEY": STUB_KEY}, post=fake)
+        release = fake.created_inputs()[1]["description"]
+        assert "neither registered nor allow-listed" not in release
+        assert "`Provider inventory:`" in release
+
+    def test_the_inventory_test_records_the_property_this_script_reads(self):
+        from entry_points import test_resource_inventory
+        assert ticket.UNCLASSIFIED_PROPERTY == test_resource_inventory.UNCLASSIFIED_PROPERTY
+        inventory_check = test_resource_inventory.test_every_public_method_is_registered_or_allowed.__name__
+        assert ticket.INVENTORY_TEST.match(f"test_resource_inventory::{inventory_check}[openai]")
 
 
 class TestFileUnresolved:

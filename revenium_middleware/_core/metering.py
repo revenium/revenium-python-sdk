@@ -12,13 +12,22 @@ import re
 import http.cookiejar
 import weakref
 from collections import OrderedDict
-from typing import Literal, Awaitable, Any, Dict, Iterator, List, Optional, Callable, Tuple
+from typing import Literal, Awaitable, Any, Dict, Iterator, List, NamedTuple, Optional, Callable, Tuple, Union
 
 import httpx
 
 from revenium_middleware._metering import ReveniumMetering
 from revenium_middleware._metering._base_client import DefaultHttpxClient
-from revenium_middleware._core.config import Config, read_env_number, validate_api_key
+from revenium_middleware._metering._client import normalize_meter_base_url
+from revenium_middleware._core.config import (
+    PROCESS_KEY_FROM_CODE,
+    PROCESS_KEY_FROM_ENVIRONMENT,
+    Config,
+    forget_malformed_keys,
+    key_is_usable,
+    read_env_number,
+    validate_api_key,
+)
 from revenium_middleware._core.log_sanitize import redact_error_text
 from revenium_middleware._core import metering_buffer, metering_pool
 from revenium_middleware._core.delivery_circuit import (
@@ -104,6 +113,21 @@ def _valid_base_url(base_url_raw: Optional[str]) -> Optional[str]:
     return None
 
 
+def _process_key_address(base_url_raw: Optional[str]) -> str:
+    """The address the process key's records go to: ``base_url_raw`` when it is an http(s) URL, else the default."""
+    if base_url_raw is None:
+        return DEFAULT_METERING_BASE_URL
+    validated_base_url = _valid_base_url(base_url_raw)
+    if validated_base_url is not None:
+        return validated_base_url
+    logger.warning(
+        "REVENIUM_METERING_BASE_URL=%r is invalid (must start with http:// or https://); "
+        "falling back to default endpoint",
+        redact_error_text(_without_schemeless_userinfo(base_url_raw.strip()), _MAX_LOGGED_ADDRESS_CHARS),
+    )
+    return DEFAULT_METERING_BASE_URL
+
+
 def _build_metering_client(
     api_key: Optional[str],
     base_url_raw: Optional[str],
@@ -117,13 +141,7 @@ def _build_metering_client(
     a valid http(s) URL.
     """
     api_key = api_key.strip() if api_key else api_key
-    validated_base_url = _valid_base_url(base_url_raw)
-    if base_url_raw is not None and validated_base_url is None:
-        logger.warning(
-            "REVENIUM_METERING_BASE_URL=%r is invalid (must start with http:// or https://); "
-            "falling back to default endpoint",
-            redact_error_text(_without_schemeless_userinfo(base_url_raw.strip()), _MAX_LOGGED_ADDRESS_CHARS),
-        )
+    address = _process_key_address(base_url_raw)
 
     if not api_key:
         logger.error(
@@ -135,12 +153,34 @@ def _build_metering_client(
         return None
 
     validate_api_key(api_key)
-    if validated_base_url is not None:
-        return _new_client(api_key, validated_base_url)
-    if base_url_raw is not None:
-        return _new_client(api_key, DEFAULT_METERING_BASE_URL)
-    return _new_client(api_key, None)
+    return _new_client(api_key, address if base_url_raw is not None else None)
 
+
+class _MeteringOff(NamedTuple):
+    """Recording is off because of a malformed key; ``base_url`` is where a good key's records still go.
+
+    ``_process_off`` holds one while the last ``initialize_metering()`` was
+    given a malformed key and the key or the address came from code; with both
+    from the environment it stays None and the environment is retried.
+    ``_scoped_client`` holds one inside a ``metering_key()`` block with a
+    malformed key.
+
+    ``retries_environment`` is set when the malformed key came from the
+    environment and the address from code: a corrected environment key then
+    records at ``base_url``.
+    """
+
+    base_url: str
+    retries_environment: bool = False
+
+
+def _switched_off(address: str, *, retries_environment: bool = False) -> _MeteringOff:
+    """The off state for ``address``, held in the form a client holds it so both read the same."""
+    return _MeteringOff(normalize_meter_base_url(address)[0], retries_environment)
+
+
+_process_off: Optional[_MeteringOff] = None
+_process_client_changes = 0
 
 # Remembers a malformed env key so the lazy path doesn't re-raise per call.
 _last_failed_key: Optional[str] = None
@@ -152,15 +192,14 @@ try:
 except ValueError as e:
     client = None
     _last_failed_key = api_key
-    logger.warning(
-        "REVENIUM_METERING_API_KEY is malformed (%s); metering is disabled until a valid key is set",
-        e,
-    )
+    if key_is_usable(PROCESS_KEY_FROM_ENVIRONMENT, api_key, validate_api_key):
+        logger.warning("Metering initialization failed: %s", e)
 
 # Set in a forked child: the key and address of the client it inherited, so
 # its first record builds its own client with them, once.
 _client_settings_from_parent: Optional[Tuple[str, str]] = None
-_client_rebuild_lock = threading.Lock()
+# Reentrant because Python can run a finalizer, which can report a tool event, on a thread that already holds it.
+_client_rebuild_lock = threading.RLock()
 
 
 def _sync_client_reexports(new_client: Optional[ReveniumMetering]) -> None:
@@ -190,25 +229,63 @@ def initialize_metering(api_key: Optional[str] = None, base_url: Optional[str] =
     settings hooks) or to reconfigure at runtime. Explicit arguments take
     precedence over ``REVENIUM_METERING_API_KEY`` / ``REVENIUM_METERING_BASE_URL``.
 
-    Returns True when metering is enabled after the call; a missing/empty key
-    logs an ERROR and leaves metering disabled. Raises ``ValueError`` for a
-    malformed API key -- explicit configuration fails loudly, unlike the lazy
-    ``get_client()`` path, which logs a warning once for a malformed env key
-    and leaves metering disabled.
+    Returns True when metering is enabled after the call. A missing/empty key
+    logs an ERROR and leaves metering disabled. So does a malformed one, with
+    one warning that never shows the key: AI calls go on, and their usage is
+    not recorded, under any key, until a valid key is set. A malformed
+    ``api_key`` given here is not replaced by a key in the environment; call
+    this again with a valid one. With spending limits on and
+    ``REVENIUM_CB_FAIL_MODE=closed``, AI calls are refused while no limits
+    have loaded for the current address and team.
     """
-    global client, _client_settings_from_parent
+    global _client_settings_from_parent, _last_failed_key
     _client_settings_from_parent = None
-    key = api_key if api_key is not None else os.environ.get("REVENIUM_METERING_API_KEY")
+    key = ((api_key if api_key is not None else os.environ.get("REVENIUM_METERING_API_KEY")) or "").strip()
     url = base_url if base_url is not None else os.environ.get("REVENIUM_METERING_BASE_URL")
+    setting = PROCESS_KEY_FROM_CODE if api_key is not None else PROCESS_KEY_FROM_ENVIRONMENT
+    if key and not key_is_usable(setting, key, validate_api_key):
+        address = _process_key_address(url)
+        off = None
+        if api_key is not None or base_url is not None:
+            off = _switched_off(address, retries_environment=api_key is None)
+        if api_key is None:
+            _last_failed_key = key
+        _set_process_client(None, off)
+        return False
     new_client = _build_metering_client(key, url)
-    client = new_client
-    _sync_client_reexports(new_client)
+    _set_process_client(new_client, None)
+    if new_client is not None:
+        _forget_malformed_process_keys()
     return new_client is not None
 
 
+def _set_process_client(new_client: Optional[ReveniumMetering], off: Optional[_MeteringOff]) -> None:
+    """Put ``new_client``, or the off state that replaces it, in force.
+
+    The off state is set first: a reader without the lock that finds no client
+    must also find why, or it would build one from the environment's key.
+    """
+    global client, _process_off, _process_client_changes
+    with _client_rebuild_lock:
+        _process_client_changes += 1
+        _process_off = off
+        client = new_client
+        _sync_client_reexports(new_client)
+
+
+def _forget_malformed_process_keys() -> None:
+    forget_malformed_keys(PROCESS_KEY_FROM_ENVIRONMENT)
+    forget_malformed_keys(PROCESS_KEY_FROM_CODE)
+
+
 def get_client() -> Optional[ReveniumMetering]:
-    """Return the metering client of the enclosing ``metering_key()`` block, else ``process_client()``."""
+    """Return the metering client of the enclosing ``metering_key()`` block, else ``process_client()``.
+
+    None inside a block whose key is malformed: its usage belongs to no other key.
+    """
     scoped = _scoped_client.get()
+    if isinstance(scoped, _MeteringOff):
+        return None
     return _own_client(scoped) if scoped is not None else process_client()
 
 
@@ -221,21 +298,67 @@ def process_client() -> Optional[ReveniumMetering]:
 
     A missing/unset key is logged at ERROR level by the build path; a
     malformed env key is logged once as a warning and metering stays
-    disabled, whereas the explicit ``initialize_metering()`` raises
-    ``ValueError`` so programmatic misconfiguration fails loudly.
+    disabled. After a malformed key passed to ``initialize_metering()`` the
+    environment is not retried: its key is another key.
     """
-    global _last_failed_key
     if client is None and _client_settings_from_parent is not None:
         _rebuild_client_inherited_at_fork()
     if client is None:
-        env_key = (os.environ.get("REVENIUM_METERING_API_KEY") or "").strip()
-        if env_key and env_key != _last_failed_key:
-            try:
-                initialize_metering()
-            except ValueError as e:
-                logger.warning("Deferred metering initialization failed: %s", e)
-                _last_failed_key = env_key
+        _build_from_environment()
     return client
+
+
+def _build_from_environment() -> None:
+    """Build the process-wide client from the environment's key, unless a key set in code switched recording off.
+
+    Checked again before the new client is put in force: another thread may
+    have set a key meanwhile, and that one wins.
+    """
+    global _last_failed_key
+    changes_seen = _process_client_changes
+    off = _process_off
+    if off is not None and not off.retries_environment:
+        return
+    env_key = (os.environ.get("REVENIUM_METERING_API_KEY") or "").strip()
+    if not env_key or env_key == _last_failed_key:
+        return
+    if not key_is_usable(PROCESS_KEY_FROM_ENVIRONMENT, env_key, validate_api_key):
+        _last_failed_key = env_key
+        return
+    try:
+        new_client = _build_metering_client(
+            env_key, off.base_url if off is not None else os.environ.get("REVENIUM_METERING_BASE_URL")
+        )
+    except ValueError as e:
+        logger.warning("Deferred metering initialization failed: %s", e)
+        _last_failed_key = env_key
+        return
+    with _client_rebuild_lock:
+        if client is not None or _process_client_changes != changes_seen:
+            return
+        _set_process_client(new_client, None)
+    if new_client is not None:
+        _forget_malformed_process_keys()
+
+
+def switched_off_by_a_malformed_key() -> bool:
+    """Whether the ``metering_key()`` block in force, else the process, has recording off for a malformed key."""
+    return isinstance(_scoped_client.get() or _process_off, _MeteringOff)
+
+
+def current_address(*, process_wide: bool = False) -> Optional[str]:
+    """The usage address in force, recording or switched off: the ``metering_key()`` block's, else the process's.
+
+    None when none was set through a client: the caller then uses the environment or the default.
+    """
+    if not process_wide:
+        in_block = current_client() or _scoped_client.get()
+        if in_block is not None:
+            return str(in_block.base_url)
+    process_client()
+    with _client_rebuild_lock:
+        in_process = client or _process_off
+    return str(in_process.base_url) if in_process is not None else None
 
 
 def process_destination() -> Optional[Destination]:
@@ -297,7 +420,7 @@ def recorded_under(metering_client: Optional[ReveniumMetering]) -> Iterator[None
         _enqueued_client.reset(token)
 
 
-_scoped_client: "contextvars.ContextVar[Optional[ReveniumMetering]]" = contextvars.ContextVar(
+_scoped_client: "contextvars.ContextVar[Union[ReveniumMetering, _MeteringOff, None]]" = contextvars.ContextVar(
     "revenium_scoped_client", default=None
 )
 
@@ -354,9 +477,9 @@ def is_scoped_client(metering_client: Optional[ReveniumMetering]) -> bool:
 
 def _scoped_base_url(base_url: Optional[str]) -> str:
     if base_url is None:
-        process = process_client()
-        if process is not None:
-            return str(process.base_url)
+        in_force = current_address(process_wide=True)
+        if in_force is not None:
+            return in_force
         base_url = os.environ.get("REVENIUM_METERING_BASE_URL")
         if base_url is None:
             return DEFAULT_METERING_BASE_URL
@@ -408,14 +531,23 @@ def metering_key(api_key: str, base_url: Optional[str] = None) -> Iterator[None]
     Spending caps keep following the process-wide key and ``REVENIUM_TEAM_ID``.
     Outcomes and jobs are not affected; they need a write key (``rev_sk_``).
 
+    A malformed ``api_key`` switches recording off for the block, with one
+    warning that never shows the key: the calls inside go on, and their usage
+    is recorded under no key.
+
     Raises:
-        ValueError: if ``api_key`` is missing, empty or malformed.
+        ValueError: if ``api_key`` is missing or empty.
     """
     api_key = api_key.strip() if api_key else api_key
     if not api_key:
         raise ValueError("metering_key() needs a Revenium API key; it was missing or empty")
-    validate_api_key(api_key)
-    token = _scoped_client.set(_scoped_client_for(api_key, _scoped_base_url(base_url)))
+    address = _scoped_base_url(base_url)
+    in_block: Union[ReveniumMetering, _MeteringOff]
+    if key_is_usable("The api_key passed to metering_key()", api_key, validate_api_key):
+        in_block = _scoped_client_for(api_key, address)
+    else:
+        in_block = _switched_off(address)
+    token = _scoped_client.set(in_block)
     try:
         yield
     finally:
@@ -694,7 +826,7 @@ def _forget_parent_clients() -> None:
     _scoped_clients = OrderedDict()
     _scoped_clients_lock = threading.Lock()
     _scoped_http_client = None
-    _client_rebuild_lock = threading.Lock()
+    _client_rebuild_lock = threading.RLock()
     _exit_lock = threading.RLock()
     _running_exit_drain = None
     _child_exit_deadline = None

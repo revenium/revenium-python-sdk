@@ -502,7 +502,11 @@ class UnifiedReveniumCallbackHandler(AsyncCallbackHandler):
     def _read_response_fields(response: Any, run_info: Dict[str, Any]) -> None:
         """The record's fields read from the response, set before any record of the run is built."""
         run_info['response_model_provider'] = response_model_provider(response)
-        run_info['stop_reason'] = response_stop_reason(response)
+        labels = provider_metadata_for(
+            run_info['serialized'], run_info['invocation_params'], run_info.get('run_metadata'),
+            served_by=getattr(run_info.get('published_metadata'), 'served_by', None))
+        run_info['stop_reason'] = response_stop_reason(
+            response, served_by_perplexity=(labels or {}).get('provider') == "PERPLEXITY")
         run_info['reply'] = reply_text(response) if run_info.get('prompts') is not None else None
         run_info['image_output'] = vertex_image_output(
             response, run_info['serialized'], run_info['invocation_params'], run_info.get('run_metadata'))

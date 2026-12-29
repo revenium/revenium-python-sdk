@@ -69,6 +69,9 @@ def _responses_events():
     return _sse([
         {"type": "response.output_text.delta", "sequence_number": 1, "item_id": "msg_1", "output_index": 0,
          "content_index": 0, "delta": ANSWER},
+        *[{"type": f"response.output_item.{step}", "sequence_number": 2, "output_index": index, "item": item}
+          for index, item in enumerate(_RESPONSES_BODY["output"]) if item["type"] != "message"
+          for step in ("added", "done")],
         {"type": "response.completed", "sequence_number": 2, "response": _RESPONSES_BODY},
     ])
 
