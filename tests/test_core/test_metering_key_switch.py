@@ -1522,10 +1522,14 @@ def test_a_good_block_inside_a_switched_off_one_records_under_its_own_key(proces
 
 @pytest.mark.usefixtures("no_process_client", "isolated_metering", "key_checks_forgotten")
 @pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
-def test_a_good_block_reaches_the_address_given_with_a_malformed_process_key(recording_meters, monkeypatch, suffix):
+@pytest.mark.parametrize("process_key", ["malformed", "no-key"], ids=["malformed", "no-key"])
+def test_a_good_block_reaches_the_address_given_without_a_usable_process_key(
+    recording_meters, monkeypatch, suffix, process_key
+):
     in_code, in_environment = recording_meters
     monkeypatch.setenv("REVENIUM_METERING_BASE_URL", in_environment.meter_url)
-    metering.initialize_metering(api_key=malformed_key(), base_url=in_code.base_url + suffix)
+    api_key = malformed_key() if process_key == "malformed" else None
+    metering.initialize_metering(api_key=api_key, base_url=in_code.base_url + suffix)
 
     with revenium_middleware.metering_key(KEY_B):
         chat("CustomerB")

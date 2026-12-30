@@ -60,6 +60,7 @@ def _client(body, status=200):
         seen["query"] = dict(req.url.params)
         seen["raw_path"] = req.url.raw_path.decode().split("?", 1)[0]
         seen["url"] = str(req.url)
+        seen["body"] = req.content.decode()
         return httpx.Response(status, json=body)
 
     return httpx.Client(transport=httpx.MockTransport(handler)), seen
@@ -1034,3 +1035,9 @@ class TestJobTransactionsPaging:
             with pytest.raises(ValueError, match="write-scope"):
                 read(profitstream_base_url=BASE, http_client=server.client())
         assert server.queries == []
+
+
+@pytest.mark.parametrize("job_id", ["", "   ", ".", ".."], ids=["empty", "blank", "dot", "dot-dot"])
+def test_outcome_history_refuses_an_id_that_is_no_job_name_before_reading_a_key(job_id):
+    with pytest.raises(ValueError, match="job_id must be"):
+        get_outcome_history(job_id, profitstream_base_url=BASE)

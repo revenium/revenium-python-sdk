@@ -20,7 +20,9 @@ regression reproduces the customer's 4.5x directly.
 """
 import asyncio
 import datetime
+import uuid
 from types import SimpleNamespace
+from typing import Any, NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,6 +34,7 @@ pytest.importorskip("litellm")
 pytest.importorskip("fastapi")
 
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig  # noqa: E402
+from litellm.llms.azure_ai.anthropic.transformation import AzureAnthropicConfig  # noqa: E402
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig  # noqa: E402
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig  # noqa: E402
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import (  # noqa: E402
@@ -43,6 +46,7 @@ from revenium_middleware.litellm.proxy.guardrail import ReveniumGuardrail  # noq
 
 from .proxy_hook_harness import (  # noqa: E402
     GuardrailResponse,
+    SubscriptableResponse,
     after_pre_call,
     base_kwargs,
     drive_metering,
@@ -653,7 +657,7 @@ class TestAOneHourWriteIsSplitOnEveryLeg:
         assert CONTRADICTION_WARNING not in caplog.text
 
 
-# --- Claude on LiteLLM's Bedrock and Vertex AI routes (BACK-4162) ---------
+# --- Claude on LiteLLM's Bedrock, Vertex AI and azure_ai routes (BACK-4162, BACK-5800) ---------
 
 BEDROCK_CLAUDE = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 BEDROCK_NOVA = "us.amazon.nova-micro-v1:0"
@@ -682,14 +686,23 @@ def bedrock_converse_usage(input_tokens=ROUTE_INPUT, cache_read=ROUTE_READ, cach
     })
 
 
-def vertex_claude_usage(input_tokens=ROUTE_INPUT, cache_read=ROUTE_READ, cache_write=ROUTE_WRITE):
-    """LiteLLM's own Vertex AI Claude conversion."""
-    return VertexAIAnthropicConfig().calculate_usage({
-        "input_tokens": input_tokens,
+def anthropic_shaped_usage(litellm_config):
+    return litellm_config().calculate_usage({
+        "input_tokens": ROUTE_INPUT,
         "output_tokens": 5,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
+        "cache_read_input_tokens": ROUTE_READ,
+        "cache_creation_input_tokens": ROUTE_WRITE,
     }, None)
+
+
+def vertex_claude_usage():
+    """LiteLLM's own Vertex AI Claude conversion."""
+    return anthropic_shaped_usage(VertexAIAnthropicConfig)
+
+
+def azure_claude_usage():
+    """LiteLLM's own conversion for Claude on Microsoft Foundry."""
+    return anthropic_shaped_usage(AzureAnthropicConfig)
 
 
 def vertex_gemini_usage():
@@ -710,6 +723,7 @@ def openai_shaped_usage(cache_write=0):
 
 
 CLAUDE_ROUTES = {
+    "azure-claude": ("azure_ai", "claude-haiku-4-5", azure_claude_usage),
     "bedrock-claude": ("bedrock", BEDROCK_CLAUDE, bedrock_converse_usage),
     "vertex-claude": ("vertex_ai", VERTEX_CLAUDE, vertex_claude_usage),
 }
@@ -783,7 +797,7 @@ def client_row(provider, model, usage, litellm_model_name=None):
 
 
 class TestClaudeOnBedrockAndVertexIsNettedOnEveryLeg:
-    """Every gateway leg nets a Claude call on Bedrock or Vertex AI like a direct one."""
+    """Each leg tested here nets a straight Claude call on Bedrock, Vertex AI or ``azure_ai`` like a direct one."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("route", sorted(CLAUDE_ROUTES))
@@ -819,6 +833,7 @@ class TestClaudeOnBedrockAndVertexIsNettedOnEveryLeg:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("provider, model", [
         ("bedrock", BEDROCK_CLAUDE), ("bedrock", BEDROCK_ARN), ("vertex_ai", VERTEX_CLAUDE),
+        ("azure_ai", "claude-haiku-4-5"),
     ])
     async def test_a_raw_messages_body_is_not_netted_a_second_time(self, guardrail, submit, provider, model):
         """Non-streamed ``/v1/messages`` hands over Anthropic's own count, already net."""
@@ -1379,6 +1394,157 @@ class TestAnArnOnV1MessagesIsNetted:
         assert response.usage.prompt_tokens == ROUTE_INPUT + ROUTE_READ + ROUTE_WRITE
 
         assert_netted(callback_success(kwargs, response))
+
+
+AZURE_CLAUDE = "azure_ai/claude-haiku-4-5"
+AZURE_GPT = "azure_ai/gpt-oss-120b"
+REFUSING_ADDRESS = "http://127.0.0.1:9"
+MODEL_GROUP = "caller-alias"
+READ_INSIDE_INPUT, READ_BESIDE_INPUT, READ_UNREPORTED = (14000, 4000, 0), (10000, 4000, 0), (14000, 0, 0)
+
+
+@pytest.fixture
+def azure_upstreams(monkeypatch):
+    from . import fake_anthropic_upstream, fake_openai_upstream
+
+    monkeypatch.setattr(fake_openai_upstream, "UPSTREAM_MODEL", "gpt-oss-120b")
+    monkeypatch.setattr(fake_openai_upstream, "USAGE", {
+        "prompt_tokens": 14000, "completion_tokens": 30, "total_tokens": 14030,
+        "prompt_tokens_details": {"cached_tokens": 4000}})
+    openai_server = fake_openai_upstream.start_upstream()
+    anthropic_server = fake_anthropic_upstream.start_upstream({
+        "input_tokens": 10000, "output_tokens": 30,
+        "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 0})
+    yield {AZURE_GPT: fake_openai_upstream.api_base(openai_server),
+           AZURE_CLAUDE: fake_anthropic_upstream.api_base(anthropic_server)}
+    for server in (openai_server, anthropic_server):
+        server.shutdown()
+        server.server_close()
+
+
+class RouterAnswer(NamedTuple):
+    request: dict
+    response: Any
+    logged_kwargs: dict
+    logged_response: Any
+
+
+def deployment(model, address, **params):
+    return {"model": model, "api_base": address, "api_key": "fake", **params}
+
+
+def deployment_falling_back(upstreams, first, then):
+    return deployment(first, REFUSING_ADDRESS, fallbacks=[deployment(then, upstreams[then])])
+
+
+def router_answer(litellm_params, call):
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+
+    asked = {"messages": [{"role": "user", "content": "hi"}]} if call == "acompletion" else {"input": "hi"}
+    request = {"model": MODEL_GROUP, "metadata": {}, **asked}
+    events = []
+
+    class Capture(CustomLogger):
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            events.append((kwargs, response_obj))
+
+    async def served(logging_obj):
+        router = litellm.Router(model_list=[{"model_name": MODEL_GROUP, "litellm_params": litellm_params}],
+                                num_retries=0)
+        response = await getattr(router, call)(**request, litellm_logging_obj=logging_obj)
+        for _ in range(100):
+            if events:
+                break
+            await asyncio.sleep(0.05)
+        return response
+
+    previous = litellm.callbacks
+    litellm.callbacks = [Capture()]
+    try:
+        logging_obj, _ = litellm.utils.function_setup(
+            call, litellm.utils.Rules(), datetime.datetime.now(), litellm_call_id=str(uuid.uuid4()), **request)
+        response = asyncio.run(served(logging_obj))
+    finally:
+        litellm.callbacks = previous
+    assert len(events) == 1
+    return RouterAnswer({**request, "litellm_logging_obj": logging_obj}, response, *events[0])
+
+
+async def guardrail_row(guardrail, submit, answer):
+    await guardrail.async_post_call_success_hook(
+        data=answer.request, user_api_key_dict=make_key_dict(), response=answer.response)
+    return submitted_args(submit)
+
+
+def counts(args):
+    return tuple(args[field] for field in PRICED_FIELDS)
+
+
+class TestAnAzureDeploymentWithItsOwnFallbackList:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call, expected", [
+        ("acompletion", READ_INSIDE_INPUT), ("aresponses", READ_UNREPORTED),
+    ])
+    async def test_the_guardrail_keeps_the_count_of_a_gpt_that_answered_for_claude(
+            self, guardrail, submit, azure_upstreams, call, expected):
+        claude_then_gpt = deployment_falling_back(azure_upstreams, AZURE_CLAUDE, AZURE_GPT)
+        answer = await asyncio.to_thread(router_answer, claude_then_gpt, call)
+        assert answer.response._hidden_params["litellm_model_name"] == AZURE_CLAUDE
+
+        args = await guardrail_row(guardrail, submit, answer)
+
+        assert counts(args) == expected
+        assert (args["provider"], args["model"], args["model_host"]) == ("LITELLM", "gpt-oss-120b", "foundry")
+
+    @pytest.mark.parametrize("call", ["acompletion", "aresponses"])
+    def test_the_callback_keeps_the_count_of_a_gpt_that_answered_for_claude(self, azure_upstreams, call):
+        answer = router_answer(deployment_falling_back(azure_upstreams, AZURE_CLAUDE, AZURE_GPT), call)
+        assert answer.logged_response._hidden_params["litellm_model_name"] == AZURE_CLAUDE
+
+        args = callback_success(answer.logged_kwargs, answer.logged_response)
+
+        assert counts(args) == READ_INSIDE_INPUT
+        assert (args["provider"], args["model"], args["model_host"]) == ("LITELLM", "gpt-oss-120b", "foundry")
+
+    @pytest.mark.asyncio
+    async def test_a_claude_that_answered_for_a_gpt_is_left_as_it_is_by_the_guardrail(
+            self, guardrail, submit, azure_upstreams):
+        gpt_then_claude = deployment_falling_back(azure_upstreams, AZURE_GPT, AZURE_CLAUDE)
+        answer = await asyncio.to_thread(router_answer, gpt_then_claude, "acompletion")
+
+        assert counts(await guardrail_row(guardrail, submit, answer)) == READ_INSIDE_INPUT
+
+    def test_a_claude_that_answered_for_a_gpt_is_left_as_it_is_by_the_callback(self, azure_upstreams):
+        answer = router_answer(deployment_falling_back(azure_upstreams, AZURE_GPT, AZURE_CLAUDE), "acompletion")
+
+        assert counts(callback_success(answer.logged_kwargs, answer.logged_response)) == READ_INSIDE_INPUT
+
+    def test_a_vertex_gemini_that_answered_for_claude_is_left_as_it_is(self):
+        response = SubscriptableResponse("chatcmpl-gemini", vertex_gemini_usage())
+        response._hidden_params = {"custom_llm_provider": "vertex_ai", "litellm_model_name": AZURE_CLAUDE}
+
+        args = callback_success(base_kwargs(model=VERTEX_GEMINI, custom_llm_provider="vertex_ai"), response)
+
+        assert counts(args) == (4911 - 4084, 4084, 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("alias", ["azure_ai/fast", "fast"])
+    async def test_the_guardrail_nets_a_straight_claude_call_whose_answer_carries_an_alias(
+            self, guardrail, submit, azure_upstreams, alias):
+        straight = deployment(AZURE_CLAUDE, azure_upstreams[AZURE_CLAUDE])
+        answer = await asyncio.to_thread(router_answer, straight, "acompletion")
+        answer.response.model = alias
+
+        assert counts(await guardrail_row(guardrail, submit, answer)) == READ_BESIDE_INPUT
+
+    @pytest.mark.parametrize("alias", ["azure_ai/fast", "fast"])
+    def test_the_callback_nets_a_straight_claude_call_whose_answer_carries_an_alias(self, azure_upstreams, alias):
+        answer = router_answer(deployment(AZURE_CLAUDE, azure_upstreams[AZURE_CLAUDE]), "acompletion")
+        answer.logged_response.model = alias
+
+        assert counts(callback_success(answer.logged_kwargs, answer.logged_response)) == READ_BESIDE_INPUT
 
 
 def test_the_installed_litellm_folds_the_cache_the_way_the_netting_assumes():

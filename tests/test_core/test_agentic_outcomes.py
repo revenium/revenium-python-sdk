@@ -1930,11 +1930,15 @@ def test_a_clean_usage_key_without_a_revenium_prefix_is_delivered(recording_mete
 
 @pytest.mark.usefixtures("isolated_metering", "key_checks_forgotten", "no_process_client")
 @pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
-def test_a_job_reaches_the_address_given_with_a_malformed_process_key(recording_meters, monkeypatch, suffix):
+@pytest.mark.parametrize("process_key", ["malformed", "no-key"], ids=["malformed", "no-key"])
+def test_a_job_reaches_the_address_given_without_a_usable_process_key(
+    recording_meters, monkeypatch, suffix, process_key
+):
     a, b = recording_meters
     monkeypatch.delenv("REVENIUM_PROFITSTREAM_BASE_URL", raising=False)
     monkeypatch.setenv("REVENIUM_METERING_BASE_URL", b.meter_url)
-    metering.initialize_metering(api_key=_malformed_key(), base_url=a.base_url + suffix)
+    api_key = _malformed_key() if process_key == "malformed" else None
+    metering.initialize_metering(api_key=api_key, base_url=a.base_url + suffix)
 
     with AgenticOutcomeClient(AgenticOutcomeSettings(api_key=WRITE_KEY, team_id="TEAM")) as client:
         client.create_job("job-1")

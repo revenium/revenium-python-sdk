@@ -74,6 +74,12 @@ def guardrail_owns_metering():
         return _owner is not None
 
 
+def is_metering_owner(guardrail):
+    """True when ``guardrail`` itself is the one registered to meter every proxied request."""
+    with _lock:
+        return _owner is guardrail
+
+
 def _metering_guardrails():
     """The guardrails whose hooks may record a proxied call: the registered owner alone, else every configured one."""
     with _lock:

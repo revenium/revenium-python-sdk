@@ -272,3 +272,18 @@ def test_a_malformed_key_at_the_same_address_keeps_the_loaded_limits(teams, monk
     assert loaded is not None and loaded.rule_name == TEAM_A_RULE["name"]
     assert refused is not None and refused.rule_name == TEAM_A_RULE["name"]
     assert (hits_after_loading, endpoint.hits) == (1, 1)
+
+
+def test_limits_are_read_at_the_address_set_in_code_while_the_key_is_missing(teams, monkeypatch):
+    for name in ("REVENIUM_METERING_API_KEY", "REVENIUM_ENFORCEMENT_BASE_URL", "REVENIUM_PROFITSTREAM_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", "https://environment.example")
+    for module in (metering, core, revenium_middleware):
+        monkeypatch.setattr(module, "client", None)
+    monkeypatch.setattr(metering, "_last_failed_key", None)
+    monkeypatch.setattr(metering, "_process_off", None, raising=False)
+    monkeypatch.setattr(config, "_warned_malformed_keys", OrderedDict(), raising=False)
+
+    metering.initialize_metering(base_url="https://in-code.example")
+
+    assert enforcement._get_enforcement_base_url() == "https://in-code.example/profitstream"

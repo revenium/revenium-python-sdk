@@ -529,17 +529,29 @@ def test_in_a_switched_off_block_a_configure_key_goes_to_the_process_address(blo
 
 
 @pytest.mark.parametrize("suffix", ["", "/meter/v2"], ids=["plain-address", "address-below-meter"])
-def test_a_configure_key_reaches_the_address_given_with_a_malformed_process_key(tool_env, suffix):
+@pytest.mark.parametrize("process_key", [f"{SCOPED_FAKE_KEY}\nmore", None], ids=["malformed", "no-key"])
+def test_a_configure_key_reaches_the_address_given_without_a_usable_process_key(tool_env, suffix, process_key):
     stub, monkeypatch = tool_env
     monkeypatch.setenv("REVENIUM_METERING_BASE_URL", "https://environment.example")
-    metering.initialize_metering(
-        api_key=f"{SCOPED_FAKE_KEY}\nmore", base_url=f"https://process.example{suffix}"
-    )
+    metering.initialize_metering(api_key=process_key, base_url=f"https://process.example{suffix}")
     configure(api_key=CONFIGURE_KEY)
 
     report_tool_call(tool_id="configured-tool", duration_ms=5)
 
     assert events_url_and_whether_the_configure_key_was_used(stub) == [(PROCESS_EVENTS_URL, True)]
+
+
+def test_a_missing_key_is_still_reported_with_an_address_set_in_code(tool_env, sdk_log_lines):
+    stub, monkeypatch = tool_env
+    monkeypatch.setenv("REVENIUM_METERING_BASE_URL", "https://environment.example")
+    metering.initialize_metering(base_url="https://process.example")
+
+    report_tool_call(tool_id="lookup-tool", duration_ms=5)
+    delivered = metering_pool.wait_until_idle(10)
+
+    reported_as_no_key = sum("no valid API key configured" in line for line in sdk_log_lines)
+    assert delivered
+    assert (reported_as_no_key, len(stub.calls)) == (1, 0)
 
 
 @pytest.mark.parametrize("setting", ["configure", "metering_key"])

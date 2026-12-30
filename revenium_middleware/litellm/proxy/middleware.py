@@ -3,9 +3,9 @@
 ``MiddlewareHandler`` is a ``CustomLogger`` that meters proxied calls but never
 enforces a budget. It is superseded by
 ``revenium_middleware.litellm.proxy.guardrail.ReveniumGuardrail``, which adds
-pre-call budget enforcement and covers everything this callback does. It keeps
-working for this release; see the README's "Migrating from the callback"
-section.
+pre-call budget enforcement and meters the gateway's calls. It keeps working for
+this release; see the README's "Pass-through routes" paragraph and "Migrating
+from the callback" section.
 
 A proxy that enables both would meter every call twice. When the guardrail is
 configured to run on every request it claims metering ownership (see
@@ -18,13 +18,14 @@ import logging
 import os
 import uuid
 import warnings
-from typing import Any, Dict, NamedTuple, Optional, Sequence
+from typing import Any, Dict, NamedTuple, Optional, Sequence, Tuple
 
 from litellm.integrations.custom_logger import CustomLogger
 from revenium_middleware import client, get_client, run_async_in_thread
 from revenium_middleware._core.fields import extract_skill_fields, merge_extra_body
 from revenium_middleware._core.cache_tokens import (  # noqa: F401  re-exported for guardrail.py
     ANTHROPIC_MESSAGES_CALL_TYPE,
+    FOUNDRY_UPSTREAM,
     _CACHE_FOLDING_PROVIDERS,
     billable_input_tokens,
     cache_creation_inside_litellm_prompt,
@@ -32,6 +33,7 @@ from revenium_middleware._core.cache_tokens import (  # noqa: F401  re-exported 
     extract_cache_creation_ttl_counts,
     extract_cache_tokens,
     get_usage_field,
+    names_claude_model,
     prompt_tokens_fold_cache,
     serving_provider,
     total_beside_a_kept_read,
@@ -147,10 +149,11 @@ DEPRECATION_MESSAGE = (
     "revenium_middleware.litellm.proxy.middleware.MiddlewareHandler (the "
     "litellm_settings.callbacks entry 'proxy_handler_instance') is deprecated. "
     "Use revenium_middleware.litellm.proxy.guardrail.ReveniumGuardrail instead: "
-    "it adds pre-call budget enforcement and meters everything this callback "
-    "does. Remove the callback when you enable the guardrail -- running both "
-    "meters every call twice. See the 'Migrating from the callback' section of "
-    "the README."
+    "it adds pre-call budget enforcement and meters the gateway's calls. The "
+    "README's 'Pass-through routes' paragraph lists the pass-through providers "
+    "this was measured on. Remove the callback when you enable the guardrail -- "
+    "running both meters every call twice. See the 'Migrating from the callback' "
+    "section of the README."
 )
 
 # Said once per process, not once per metered call: the hazard is a
@@ -653,6 +656,30 @@ def _extract_agentic_job_from_headers(headers):
     return result
 
 
+def sources_led_by_an_answering_azure_model(
+    call_details: Any,  # Any: LiteLLM hands in its call details dict, or None, with no shared type
+    sources: Tuple[Any, ...],  # Any: as for ``prompt_tokens_fold_cache``
+) -> Tuple[Any, ...]:
+    """``sources`` led by the model LiteLLM's call details name for an ``azure_ai`` call, when it is not Claude.
+
+    When a deployment's own ``fallbacks`` list answers, LiteLLM can leave the requested model in
+    ``_hidden_params``, and another model's count would be netted as Claude's. Claude answering a call
+    that is not streamed from the ``fallbacks`` list of a deployment that is not Claude is knowingly left as
+    it was recorded before (BACK-5800).
+
+    Args:
+        call_details: LiteLLM's own details of the call, never the caller's request body.
+        sources: The LiteLLM-populated surfaces, in lookup order.
+
+    Returns:
+        The surfaces to count the call by, in lookup order.
+    """
+    model = call_details.get("model") if hasattr(call_details, "get") else None
+    if serving_provider(*sources) == FOUNDRY_UPSTREAM and not names_claude_model(model):
+        return ({"model": model}, *sources)
+    return sources
+
+
 class MainRecordUsage(NamedTuple):
     """A gateway usage's cache counts with every separately billed pass taken out, and those passes.
 
@@ -822,7 +849,8 @@ class MiddlewareHandler(CustomLogger):
         cache_read_tokens, cache_creation_tokens = main_usage.cache_read_tokens, main_usage.cache_creation_tokens
         # An unconverted Anthropic body stays unpriced here on purpose: the
         # guardrail owns that route.
-        upstream_sources = (getattr(response_obj, "_hidden_params", None), kwargs, litellm_params)
+        upstream_sources = sources_led_by_an_answering_azure_model(
+            kwargs, (getattr(response_obj, "_hidden_params", None), kwargs, litellm_params))
         input_tokens = billable_input_tokens(
             without_openai_cache_writes(main_usage.prompt_tokens, usage),
             cache_read_the_sdk_takes_out(cache_read_tokens, *upstream_sources),

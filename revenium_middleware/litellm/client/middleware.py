@@ -23,11 +23,13 @@ from revenium_middleware._core.enforcement import (
 from revenium_middleware._core.subscriber import extract_subscriber_from_metadata, without_subscriber
 from revenium_middleware._core.fields import extract_org_and_product, extract_common_metadata, extract_agentic_job_fields, extract_effort_field, extract_prompt_context_fields, extract_skill_fields, merge_extra_body
 from revenium_middleware._core.cache_tokens import (
+    FOUNDRY_UPSTREAM,
     billable_input_tokens,
     cache_creation_inside_litellm_prompt,
     cache_read_the_sdk_takes_out,
     extract_cache_creation_ttl_counts,
     extract_cache_tokens,
+    names_claude_model,
     prompt_tokens_fold_cache,
     serving_provider,
     total_beside_a_kept_read,
@@ -104,11 +106,14 @@ _stream_without_usage_warned = False
 class _CallRoute(NamedTuple):
     """Where a call was sent: the LiteLLM provider, its label, the raw provider that invoices it, which only
     ``model_host_field`` turns into the wire ``model_host``, and whether its record sends the cost Perplexity
-    reported instead of leaving the call to token pricing."""
+    reported instead of leaving the call to token pricing. ``answering_model`` is the model that decides the
+    cache arithmetic on ``azure_ai`` when ``_hidden_params`` may name another: the one a fallback names, or
+    the answer's own when it is not Claude."""
     upstream_provider: Any = None
     provider: Optional[str] = None
     invoicing_provider: Optional[str] = None
     perplexity_cost_applies: bool = False
+    answering_model: Optional[str] = None
 
 
 class _PreparedCall(NamedTuple):
@@ -453,6 +458,9 @@ def _served_route(call, *sources):
     """The route of what answered ``call``, with whether Perplexity's reported cost applies settled for a call
     the LiteLLM proxy served (``_proxied_row_carries_perplexitys_cost``). ``sources`` end with the answer itself."""
     route = _route_of_what_answered(call, sources)
+    answered = _field(sources[-1], "model")
+    if route.upstream_provider == FOUNDRY_UPSTREAM and answered and not names_claude_model(answered):
+        route = route._replace(answering_model=answered)
     if _proxied(call.kwargs):
         return route._replace(perplexity_cost_applies=_proxied_row_carries_perplexitys_cost(call.kwargs, sources[-1]))
     return route
@@ -471,13 +479,15 @@ def _route_of_what_answered(call, sources):
         return call.route
     fallback = _fallback_that_answered(call.kwargs, attempted)
     overrides = fallback if isinstance(fallback, Mapping) else {}
-    model = fallback if isinstance(fallback, str) else overrides.get("model", _field(sources[-1], "model"))
+    fallback_model = fallback if isinstance(fallback, str) else overrides.get("model")
+    model = fallback_model or _field(sources[-1], "model")
     provider = (serving_provider(*(_field(source, "_hidden_params") for source in sources))
                 or _provider_litellm_routes_to(model, overrides))
     address = routed_api_base(overrides)
     if address is None and model_host(provider) == model_host(call.route.upstream_provider):
         address = routed_api_base(call.kwargs)
-    return _route_for(provider, perplexity_serves(provider, address), model, _proxied(call.kwargs))
+    route = _route_for(provider, perplexity_serves(provider, address), model, _proxied(call.kwargs))
+    return route._replace(answering_model=fallback_model) if provider == FOUNDRY_UPSTREAM else route
 
 
 def _captured_prompt_fields(request_kwargs, response=None, accumulated_content=None):
@@ -1336,7 +1346,8 @@ def handle_response(response, request_time_dt, usage_metadata, is_streaming, ope
         cache_creation_tokens = main_usage.cache_creation_tokens
         total_tokens = prompt_tokens + completion_tokens
         upstream_sources = (
-            {"custom_llm_provider": route.upstream_provider},
+            # LiteLLM can leave the requested model, not the fallback's, in _hidden_params.
+            {"custom_llm_provider": route.upstream_provider, "model": route.answering_model},
             getattr(response, "_hidden_params", None),
             # The caller called LiteLLM directly, so this is the deployment;
             # a stream's usage chunk names it nowhere else.

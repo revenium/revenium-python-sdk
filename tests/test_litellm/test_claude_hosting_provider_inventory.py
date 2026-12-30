@@ -14,13 +14,12 @@ from revenium_middleware._core.cache_tokens import prompt_tokens_fold_cache  # n
 # Whether a Claude call on each of LiteLLM's Bedrock-, Vertex AI- and
 # Azure-flavoured providers is netted here. A provider LiteLLM adds later is in
 # neither table, which fails the test below until someone decides.
-PROVIDERS_NETTED_FOR_CLAUDE = {"bedrock", "bedrock_mantle", "vertex_ai"}
+PROVIDERS_NETTED_FOR_CLAUDE = {"azure_ai", "bedrock", "bedrock_mantle", "vertex_ai"}
 PROVIDERS_NOT_NETTED_FOR_CLAUDE = {
     "vertex_ai_beta": "LiteLLM dispatches it to its Gemini handler only",
     "azure": "Azure OpenAI deployments; no Claude",
     "azure_text": "Azure OpenAI completions; no Claude",
     "azure_speech": "speech only",
-    "azure_ai": "folds by code reading, stored row not yet checked (BACK-5800)",
 }
 HOSTING_FLAVOURS = ("bedrock", "vertex", "azure")
 

@@ -208,10 +208,11 @@ _ORG_UNIT_WARNINGS_KEYS = ("departmentBudgetWarnings", "orgUnitBudgetWarnings")
 # department cap that could apply to that person, best first, each cached with
 # the fields ``_usable_candidates`` keeps, among them the person's own balance
 # and own limit (``threshold``) under that cap. Published only for people with at
-# least one candidate whose rule has a call-scope filter row; for them it
-# replaces the three single-slot maps above, because one slot cannot say
-# whether a second cap, matching a call the first does not cover, is hidden.
-# It has no org-unit spelling: it postdates the rename.
+# least one candidate whose rule has a call-scope filter row or whose verdict
+# carries their own amount, as a person at $0 always does; for them it replaces
+# the three single-slot maps above, because one slot cannot say whether a second
+# cap, matching a call the first does not cover, is hidden. It has no org-unit
+# spelling: it postdates the rename.
 _ORG_UNIT_CANDIDATES_KEYS = ("departmentBudgetCandidates",)
 _CANDIDATE_TIERS = frozenset({"BLOCK", "WARN"})
 # Filter rows of a department cap that the server decided in naming the person
@@ -625,7 +626,7 @@ def _process_metering_client():
 
 
 def _process_metering_url() -> Optional[str]:
-    """The process-wide usage address, kept while a malformed key has recording switched off."""
+    """The process-wide usage address, kept while recording is off."""
     # Imported lazily: the metering module does not import this one.
     from revenium_middleware._core.metering import _valid_base_url, current_address
     return _valid_base_url(current_address(process_wide=True))
@@ -2430,6 +2431,14 @@ def _window_has_ended(rule: dict) -> bool:
         return False
 
 
+def _verdict_has_lapsed(rule: dict, own_limit: Optional[float]) -> bool:
+    """True once the window is over, unless the person's own amount is 0.
+
+    A 0 meant for that window only is held too: the server does not say which kind it is.
+    """
+    return _window_has_ended(rule) and own_limit != 0
+
+
 def _is_per_person_rule(rule: dict, breakdown) -> bool:
     """True when ``groupBreakdown`` holds the verdict for this rule.
 
@@ -3091,6 +3100,17 @@ def _judged_by_own_rows(rule: dict) -> bool:
     return _is_per_person_rule(rule, rule.get("groupBreakdown"))
 
 
+def _own_numbers_unread(rule: dict) -> bool:
+    """True for an ``ownNumbersOnly`` budget served without its per-person rows.
+
+    The API documents a null ``groupBreakdown`` there as no reading, not to be
+    treated as within the limit, and an empty list as nobody having spent. A
+    rule marked ``spendUnread`` keeps the judgement it had before.
+    """
+    return (rule.get("ownNumbersOnly") is True and rule.get("groupBreakdown") is None
+            and not _spend_unread(rule))
+
+
 def _spend_read_at(rule: dict) -> Optional[str]:
     """``spendReadAt`` as the server wrote it, or ``None`` when it names no time."""
     read_at = rule.get("spendReadAt")
@@ -3118,11 +3138,12 @@ def _refuses_as_unread(rule: dict, scope: _CallScope) -> bool:
     standing whenever it has rows and a figure, and can refuse only a call
     that names someone.
     """
-    if not (_spend_unread(rule) and _fail_mode_is_closed() and _action_blocks(rule)):
+    own_numbers_unread = _own_numbers_unread(rule)
+    if not ((_spend_unread(rule) or own_numbers_unread) and _fail_mode_is_closed() and _action_blocks(rule)):
         return False
     if _window_has_ended(rule):
         return False
-    if not _judged_by_own_rows(rule):
+    if not (own_numbers_unread or _judged_by_own_rows(rule)):
         return True
     has_no_rows = not rule.get("groupBreakdown")
     has_no_figure = _spend_read_at(rule) is None
@@ -3350,7 +3371,7 @@ def _raise_department_verdict(rules: list, rule_id: int, own_balance: Optional[f
             rule_id=rule_id,
         )
 
-    if _window_has_ended(rule):
+    if _verdict_has_lapsed(rule, own_limit):
         logger.debug("Department budget rule %s is from a window that has ended; not blocking", rule_id)
         return
 
@@ -3524,13 +3545,20 @@ def _department_cap_covers_call(rule: dict, scope: _CallScope) -> bool:
     return _rule_applies_to_call(rule, scope, ignore_case=True, decided_dimensions=decided)
 
 
+def _blocks_at_zero(rule: dict, candidate: dict) -> bool:
+    """True for a candidate that refuses the call with the person's own amount at 0."""
+    return (candidate.get("threshold") == 0 and candidate["tier"] == "BLOCK"
+            and _action_blocks(rule) and not rule.get("shadowMode", False))
+
+
 def _first_candidate_for_call(rules: list, candidates: List[dict],
                               scope: _CallScope) -> Optional[dict]:
     """The first candidate whose cap covers this call, else ``None``.
 
     A candidate whose rule the cached rules do not carry covers it, as a
     single-slot block naming a missing rule always has. One whose window has
-    ended is passed over for the next. Otherwise its rule's filter rows are
+    ended is passed over for the next, unless it blocks a person whose own
+    amount is 0 (``_blocks_at_zero``). Otherwise its rule's filter rows are
     judged by ``_department_cap_covers_call``, without the rows the server
     decided in building the list.
     """
@@ -3538,7 +3566,7 @@ def _first_candidate_for_call(rules: list, candidates: List[dict],
         rule = _rule_by_id(rules, candidate["ruleId"])
         if rule is None:
             return candidate
-        if _window_has_ended(rule):
+        if _window_has_ended(rule) and not _blocks_at_zero(rule, candidate):
             continue
         if _department_cap_covers_call(rule, scope):
             return candidate
@@ -3700,7 +3728,9 @@ def check_enforcement(usage_metadata: Optional[dict] = None, *,
             is not a limit: there it is ``None`` without the caller's own. With ``REVENIUM_CB_FAIL_MODE=closed``
             it is also raised, after every known block, for a BLOCK rule that
             covers the call and whose spend the server could not read
-            (``spendUnread``), with ``current_value`` ``None``.
+            (``spendUnread``), with ``current_value`` ``None``, and for a
+            call that names a subscriber under a BLOCK rule marked
+            ``ownNumbersOnly`` that came with no ``groupBreakdown``.
             ``spend_read_at`` is when a held figure was last read, else
             ``None``.
     """
