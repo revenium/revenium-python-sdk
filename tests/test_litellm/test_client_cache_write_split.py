@@ -236,8 +236,7 @@ def bedrock_kwargs(endpoint, model=BEDROCK_CLAUDE, **extra):
     }
 
 
-def bedrock_call(style, endpoint, model=BEDROCK_CLAUDE):
-    kwargs = bedrock_kwargs(endpoint, model)
+def call_in_style(style, kwargs):
     streamed = style.endswith("-stream")
     if streamed:
         kwargs["stream"] = True
@@ -249,6 +248,10 @@ def bedrock_call(style, endpoint, model=BEDROCK_CLAUDE):
         return asyncio.run(run())
     response = litellm.completion(**kwargs)
     return list(response) if streamed else response
+
+
+def bedrock_call(style, endpoint, model=BEDROCK_CLAUDE):
+    return call_in_style(style, bedrock_kwargs(endpoint, model))
 
 
 BEDROCK_CACHE_CASES = {
@@ -563,3 +566,97 @@ def test_a_bridged_openai_write_without_a_usable_12h_share_sends_the_write_alone
     meter_bridged_gpt(is_streaming, split)
 
     assert token_counts(only_row(payloads)) == COUNTS_WITHOUT_A_SPLIT
+
+
+AZURE_CLAUDE = "azure_ai/claude-haiku-4-5"
+AZURE_GPT = "azure_ai/gpt-oss-120b"
+# Azure's own usage for claude-haiku-4-5, captured 2026-12-29.
+AZURE_CAPTURED = {"write": (12, 0, 7520), "read": (12, 7520, 0)}
+AZURE_CASES = {**AZURE_CAPTURED, "large-uncached-read": (10000, 4000, 0), "read-and-write": (10000, 4000, 3000)}
+
+
+def azure_usage(uncached, read, write):
+    return {"input_tokens": uncached, "output_tokens": 4, "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write}
+
+
+@pytest.mark.parametrize("case", sorted(AZURE_CASES))
+@pytest.mark.parametrize("style", sorted(CALL_STYLES))
+def test_claude_on_azure_counts_only_uncached_input(style, case, payloads, anthropic_upstream):
+    uncached, read, write = AZURE_CASES[case]
+    call_in_style(style, {**call_kwargs(anthropic_upstream(azure_usage(uncached, read, write))), "model": AZURE_CLAUDE})
+    row = only_row(payloads)
+    assert row["provider"] == "Foundry"
+    assert row["input_token_count"] == uncached
+    assert row["cache_read_token_count"] == read
+    assert row["cache_creation_token_count"] == write
+    assert row["total_token_count"] == uncached + read + write + 4
+
+
+@pytest.fixture
+def gpt_upstream(monkeypatch):
+    monkeypatch.setattr(fake_openai_upstream, "USAGE", {
+        "prompt_tokens": 14000, "completion_tokens": 4, "total_tokens": 14004,
+        "prompt_tokens_details": {"cached_tokens": 4000}})
+    server = fake_openai_upstream.start_upstream()
+    yield fake_openai_upstream.api_base(server)
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("style", ["completion", "acompletion"])
+@pytest.mark.parametrize("requested, answering, uncached", [
+    pytest.param(AZURE_CLAUDE, AZURE_GPT, 14000, id="claude-to-gpt"),
+    pytest.param(AZURE_GPT, AZURE_CLAUDE, 10000, id="gpt-to-claude")])
+def test_a_fallback_on_azure_is_counted_by_the_model_that_answered(
+        requested, answering, uncached, style, payloads, anthropic_upstream, gpt_upstream):
+    base = gpt_upstream if answering == AZURE_GPT else anthropic_upstream(azure_usage(10000, 4000, 0))
+    call_in_style(style, {"model": requested, "messages": MESSAGES, "api_key": "fake",
+                          "mock_response": Exception("primary unavailable"),
+                          "fallbacks": [{"model": answering, "api_base": base, "api_key": "fake",
+                                         "mock_response": None}]})
+    row = only_row(payloads)
+    assert (row["input_token_count"], row["cache_read_token_count"]) == (uncached, 4000)
+
+
+@pytest.mark.parametrize("requested, fallback, provider, named_by_litellm, answered, uncached", [
+    pytest.param(AZURE_CLAUDE, AZURE_GPT, "azure_ai", AZURE_CLAUDE, "gpt-oss-120b", 14000,
+                 id="string-gpt-after-claude"),
+    pytest.param(AZURE_GPT, AZURE_CLAUDE, "azure_ai", AZURE_GPT, "claude-haiku-4-5", 10000,
+                 id="string-claude-after-gpt"),
+    pytest.param(AZURE_CLAUDE, {"api_key": "k"}, "azure_ai", None, "claude-haiku-4-5", 10000,
+                 id="no-model-after-claude-streamed"),
+    pytest.param(AZURE_GPT, {"api_key": "k"}, "azure_ai", AZURE_GPT, "gpt-oss-120b", 14000,
+                 id="no-model-after-gpt"),
+    pytest.param("vertex_ai/" + VERTEX_CLAUDE, "vertex_ai/" + VERTEX_GEMINI, "vertex_ai",
+                 "vertex_ai/" + VERTEX_CLAUDE, VERTEX_GEMINI, 10000, id="vertex-left-as-it-is"),
+])
+def test_only_an_azure_fallback_brings_its_own_model(
+        requested, fallback, provider, named_by_litellm, answered, uncached, payloads):
+    hidden_params = {"custom_llm_provider": provider, "additional_headers": {mw.FALLBACKS_ATTEMPTED_HEADER: 1}}
+    if named_by_litellm:
+        hidden_params["litellm_model_name"] = named_by_litellm
+    kwargs = {"model": requested, "messages": MESSAGES, "fallbacks": [fallback]}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    call = mw._PreparedCall(kwargs, {}, now, False, True, model=requested, route=mw._call_route(requested, kwargs))
+    response = SimpleNamespace(
+        id="r", model=answered, finish_reason="stop",
+        usage=SimpleNamespace(prompt_tokens=14000, completion_tokens=4, total_tokens=14004,
+                              prompt_tokens_details=SimpleNamespace(cached_tokens=4000)),
+        _hidden_params=hidden_params)
+    mw.handle_response(response, now, {}, False, route=mw._served_route(call, response))
+    row = only_row(payloads)
+    assert (row["input_token_count"], row["cache_read_token_count"]) == (uncached, 4000)
+
+
+def test_an_answer_a_fallback_gave_keeps_its_read_when_litellms_cache_returns_it(payloads, gpt_upstream, monkeypatch):
+    """LiteLLM's response cache names the requested Claude, stamps no fallback, and returns GPT's answer."""
+    pytest.importorskip("fastapi", reason="LiteLLM's response cache imports its proxy")
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    request = {"model": AZURE_CLAUDE, "messages": MESSAGES, "api_key": "fake", "caching": True,
+               "mock_response": Exception("primary unavailable"),
+               "fallbacks": [{"model": AZURE_GPT, "api_base": gpt_upstream, "api_key": "fake", "mock_response": None}]}
+    litellm.completion(**request)
+    litellm.completion(**request)
+
+    assert [(row["input_token_count"], row["cache_read_token_count"]) for row in payloads] == [(14000, 4000)] * 2

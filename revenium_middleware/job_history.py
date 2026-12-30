@@ -1,10 +1,10 @@
-"""Reads of agentic jobs: the job list, one job, job types, ROI, transactions, conversion funnel, outcome history and outcome metric values."""
+"""Reads of agentic jobs: the job list, one job, job types, ROI, costs, transactions, conversion funnel, outcome history and outcome metric values."""
 
 import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set
 
 import httpx
 
@@ -57,8 +57,7 @@ def get_outcome_history(
     The retry knobs match ``JobContext``: omit them for the default bounded
     schedule, or pass any of them to tune this GET's transient-error retry.
     """
-    if not isinstance(job_id, str) or not job_id.strip():
-        raise ValueError("job_id must be a non-empty string")
+    _path_segment("job_id", job_id)
     key = resolve_write_api_key(api_key)
     if not key:
         raise OutcomeReportingError(
@@ -126,16 +125,27 @@ def _parse_dt(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
-_JobsRead = Callable[[str, Optional[Mapping[str, Any]]], Any]
+_JobsRead = Callable[..., Any]
 
 
 def _read_jobs_api(
     path: str,
     query: Optional[Mapping[str, Any]] = None,
+    body: Optional[Dict[str, Any]] = None,
     **connection: Any,
 ) -> Any:
     with _jobs_reader(**connection) as read:
-        return read(path, query)
+        return read(path, query, body)
+
+
+def _read_jobs_list(path: str, query: Optional[Mapping[str, Any]] = None, **connection: Any) -> List[Any]:
+    data = _read_jobs_api(path, query, **connection)
+    if not isinstance(data, list):
+        raise OutcomeReportingError(
+            f"The jobs API answered {path} with something other than a list; "
+            "stopped rather than report it as empty."
+        )
+    return data
 
 
 @contextmanager
@@ -174,15 +184,19 @@ def _jobs_reader(
                 "Could not resolve team_id: pass team_id= or set REVENIUM_TEAM_ID."
             )
 
-        def read(path: str, query: Optional[Mapping[str, Any]] = None) -> Any:
+        def read(
+            path: str,
+            query: Optional[Mapping[str, Any]] = None,
+            body: Optional[Dict[str, Any]] = None,
+        ) -> Any:
             params = {"teamId": resolved_team}
             params.update({name: str(value) for name, value in (query or {}).items() if value is not None})
             response = _request_with_retry(
                 client,
-                "GET",
+                "GET" if body is None else "POST",
                 f"{base_url.rstrip('/')}/profitstream/v2/api/jobs{path}",
                 params=params,
-                body=None,
+                body=body,
                 api_key=key,
                 **retry_kwargs,
             )
@@ -194,10 +208,25 @@ def _jobs_reader(
             client.close()
 
 
+def _path_segment(name: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    if value in (".", ".."):
+        raise ValueError(f"{name} must be a name, not {value!r}, which would address another endpoint")
+    return "/" + urllib.parse.quote(value, safe="")
+
+
 def _job_path(job_id: str, suffix: str = "") -> str:
-    if not isinstance(job_id, str) or not job_id.strip():
-        raise ValueError("job_id must be a non-empty string")
-    return "/" + urllib.parse.quote(job_id, safe="") + suffix
+    return _path_segment("job_id", job_id) + suffix
+
+
+def _string_list(name: str, values: Sequence[str]) -> List[str]:
+    if isinstance(values, (str, bytes)):
+        raise ValueError(f"{name} must be a list of strings, not one string")
+    items = list(values)
+    if any(not isinstance(item, str) for item in items):
+        raise ValueError(f"{name} must hold only strings")
+    return items
 
 
 def _page(data: Any, embedded_list: str = "jobResourceList") -> Dict[str, Any]:
@@ -393,6 +422,71 @@ def get_job_roi(
     """
     return _read_jobs_api(
         _job_path(job_id, "/roi"), team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def get_job_cost_breakdown(
+    job_ids: Sequence[str],
+    *,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Return what each of up to 100 jobs cost, one row per job in the order asked.
+
+    Each row splits ``totalCost`` into ``tokenCost``, ``modalityCost`` (image,
+    video and audio calls) and ``toolCost`` (tool and human charges), and
+    carries ``totalTokens``. A job with no counted call and no charge, and an
+    id that names no job of the team, has no row, so match rows by
+    ``agenticJobId``. The API refuses more than 100 ids with a 400.
+
+    An answer that is JSON but not a list raises ``OutcomeReportingError``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    return _read_jobs_list(
+        "/cost-breakdown", body={"agenticJobIds": _string_list("job_ids", job_ids)},
+        team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def get_job_cost_detail(
+    job_id: str,
+    *,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Return a job's AI calls with their costs, and the overhead its job type declares.
+
+    ``aiCalls`` lists at most 5,000 calls, oldest first; ``aiCallsTruncated``
+    is true when the job has more. ``overhead`` is null when the job type
+    declares none. ``attributedCost`` is the cost of every counted call plus
+    the overhead, without tool and human charges, so it can differ from the
+    ``totalCost`` of ``get_job_roi``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    return _read_jobs_api(
+        _job_path(job_id, "/cost-detail"), team_id=team_id, api_key=api_key,
         profitstream_base_url=profitstream_base_url, http_client=http_client,
         retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
         retry_max_seconds=retry_max_seconds,
@@ -612,6 +706,319 @@ def get_conversion_funnel(
     }
     return _read_jobs_api(
         "/conversion-funnel", query, team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def get_job_roi_totals(
+    *,
+    start_date: str,
+    end_date: str,
+    job_type: Optional[str] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Return job counts, costs, value and ``roi`` over a window, in one total.
+
+    Counts and value cover the jobs created in the window. Costs cover the AI
+    calls and charges dated in it, whenever the job was created, so they can
+    include jobs that ``totalJobs`` does not. Without ``job_type``, every tool
+    and human charge of the team counts. ``roi`` is in percent;
+    ``conversionRate`` and ``deflectionRate`` are from 0 to 1. ``start_date``
+    and ``end_date`` are inclusive ISO 8601 instants, at most 366 days apart.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    query = {
+        "startDate": start_date,
+        "endDate": end_date,
+        "jobType": job_type,
+    }
+    return _read_jobs_api(
+        "/roi/kpi", query, team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def list_job_roi_by_type(
+    *,
+    start_date: str,
+    end_date: str,
+    job_type: Optional[str] = None,
+    job_types: Optional[Sequence[str]] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Return one row of job counts, costs, value and ``roi`` per job type over a window.
+
+    Counts cover the jobs created in the window; ``totalValue`` can also hold
+    values recorded in it for other jobs or for a period. Costs cover the AI
+    calls and charges dated in it, whenever the job was created, so a job type
+    with only AI calls in the window has a row with ``totalJobs`` 0. The job
+    type worth the most for its cost comes first. ``roi`` is in percent and
+    ``successRate`` from 0 to 1. Pass ``job_type``, ``job_types`` or both to
+    narrow the rows; a row must match both, and an empty ``job_types`` filters
+    nothing. A name with a comma can only be passed as ``job_type``.
+    ``start_date`` and ``end_date`` are inclusive ISO 8601 instants, at most
+    366 days apart.
+
+    An answer that is JSON but not a list raises ``OutcomeReportingError``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    names = None if job_types is None else _string_list("job_types", job_types)
+    if names and any(not name.strip() for name in names):
+        raise ValueError("job_types cannot hold a blank name")
+    if names and any("," in name for name in names):
+        raise ValueError("job_types cannot hold a name with a comma; pass it as job_type")
+    query = {
+        "startDate": start_date,
+        "endDate": end_date,
+        "jobType": job_type,
+        "jobTypes": None if names is None else ",".join(names),
+    }
+    return _read_jobs_list(
+        "/roi/types", query, team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def list_job_roi_trends(
+    *,
+    start_date: str,
+    end_date: str,
+    job_type: Optional[str] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Return cost, value and ``roi`` over time, one point per time bucket and job type.
+
+    The oldest bucket comes first; the API picks the bucket size from the
+    length of the window. ``jobCount`` and ``value`` cover the jobs created in
+    the window. ``cost`` covers the AI calls made in it, whenever the job was
+    created, without tool and human charges, so a point can hold a cost with
+    ``jobCount`` 0. ``roi`` is in percent. ``start_date`` and ``end_date`` are
+    inclusive ISO 8601 instants, at most 366 days apart.
+
+    An answer that is JSON but not a list raises ``OutcomeReportingError``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    query = {
+        "startDate": start_date,
+        "endDate": end_date,
+        "jobType": job_type,
+    }
+    return _read_jobs_list(
+        "/roi/trends", query, team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def list_top_jobs_by_value(
+    *,
+    start_date: str,
+    end_date: str,
+    limit: Optional[int] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Return the jobs of highest value among those created in a window, highest first.
+
+    Only jobs with an AI call in the window and a value above zero are listed.
+    ``limit`` is from 1 to 100; the API defaults it to 5. ``totalCost`` holds
+    the job's AI calls in the window only, without tool and human charges, and
+    ``roi`` is in percent. ``start_date`` and ``end_date`` are inclusive ISO
+    8601 instants, at most 366 days apart.
+
+    An answer that is JSON but not a list raises ``OutcomeReportingError``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    query = {
+        "startDate": start_date,
+        "endDate": end_date,
+        "limit": limit,
+    }
+    return _read_jobs_list(
+        "/roi/top-by-value", query, team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def get_job_cost_composition(
+    *,
+    start_date: str,
+    end_date: str,
+    job_type: Optional[str] = None,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Return what jobs cost in a window, as ``totalCost`` and its ``slices``.
+
+    One slice is for token-priced AI calls, one for image, video and audio
+    calls, and one for each tool; declared overhead has none. Calls and charges
+    count by their own date, whenever the job was created. Without
+    ``job_type``, every tool and human charge of the team counts.
+    ``start_date`` and ``end_date`` are inclusive ISO 8601 instants, at most
+    366 days apart.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    query = {
+        "startDate": start_date,
+        "endDate": end_date,
+        "jobType": job_type,
+    }
+    return _read_jobs_api(
+        "/roi/cost-composition", query, team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def list_job_roi_types(
+    *,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> List[str]:
+    """Return the job types the ROI reads can filter by, at most 1,000.
+
+    Unlike ``get_job_types``, the list also holds registered job types that no
+    job has used, and names are trimmed and in lower case.
+
+    An answer that is JSON but not a list raises ``OutcomeReportingError``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    return _read_jobs_list(
+        "/roi/job-types", team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def get_job_type_unit_economics(
+    job_type: str,
+    *,
+    start_date: str,
+    end_date: str,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Return what one registered job type cost per unit of work in a window.
+
+    The answer holds the units, cost by kind, savings against the baseline in
+    force at ``end_date``, quality, value and each week of the window.
+    ``costPerUnit`` is null when no unit was recorded. Units, AI calls and
+    charges count by their own date, whenever the job was created;
+    ``totalJobs`` counts the jobs created in the window. A job type that is not
+    registered raises ``httpx.HTTPStatusError`` (404). For the settings
+    declared on a job type, see ``get_job_type_economics``. ``start_date`` and
+    ``end_date`` are inclusive ISO 8601 instants, at most 366 days apart.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    return _read_jobs_api(
+        "/roi/types" + _path_segment("job_type", job_type) + "/unit-economics",
+        {"startDate": start_date, "endDate": end_date},
+        team_id=team_id, api_key=api_key,
+        profitstream_base_url=profitstream_base_url, http_client=http_client,
+        retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
+        retry_max_seconds=retry_max_seconds,
+    )
+
+
+def list_job_type_unit_economics(
+    *,
+    start_date: str,
+    end_date: str,
+    team_id: Optional[str] = None,
+    api_key: Optional[str] = None,
+    profitstream_base_url: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+    retry_attempts: Optional[int] = None,
+    retry_initial_seconds: Optional[float] = None,
+    retry_max_seconds: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Return one row of unit economics per registered job type, in name order.
+
+    Each row counts as ``get_job_type_unit_economics`` does. A job type with
+    nothing recorded in the window has a row of zeros. The cost of job types
+    that are not registered, which the API sends in a response header, is not
+    returned. ``start_date`` and ``end_date`` are inclusive ISO 8601 instants,
+    at most 366 days apart.
+
+    An answer that is JSON but not a list raises ``OutcomeReportingError``.
+
+    Requires a write-scope API key (``rev_sk_``): explicit ``api_key`` >
+    ``REVENIUM_WRITE_API_KEY`` > ``REVENIUM_OUTCOME_API_KEY`` (deprecated
+    fallback) > ``REVENIUM_METERING_API_KEY``.
+    """
+    return _read_jobs_list(
+        "/roi/unit-economics", {"startDate": start_date, "endDate": end_date},
+        team_id=team_id, api_key=api_key,
         profitstream_base_url=profitstream_base_url, http_client=http_client,
         retry_attempts=retry_attempts, retry_initial_seconds=retry_initial_seconds,
         retry_max_seconds=retry_max_seconds,

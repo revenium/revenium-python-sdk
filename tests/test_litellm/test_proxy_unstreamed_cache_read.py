@@ -41,6 +41,7 @@ READ_BESIDE_INPUT = {
     "bedrock_grok": ("bedrock", "chat_completions/us.xai.grok-4.7"),
     "bedrock_kimi_in_region": ("bedrock", "chat_completions/moonshotai.kimi-k2.5"),
     "vertex_claude": ("vertex_ai", "claude-haiku-4-5"),
+    "azure_claude": ("azure_ai", "claude-haiku-4-5"),
 }
 # Recorded with the read inside the input.
 READ_INSIDE_INPUT = {
@@ -61,6 +62,7 @@ READ_INSIDE_INPUT = {
 LEFT_ALONE = {
     "vllm": ("hosted_vllm", "acme-llama"),
     "vllm_through_the_openai_route": ("openai", "acme-llama"),
+    "azure_ai_gpt_oss": ("azure_ai", "gpt-oss-120b"),
     "deepseek": ("deepseek", "deepseek-chat"),
     "gemini": ("gemini", "gemini-2.5-flash"),
     "vertex_gemini": ("vertex_ai", "gemini-2.5-flash"),
@@ -178,6 +180,20 @@ async def test_any_other_anthropic_shaped_answer_keeps_the_read_out_of_the_input
 async def test_a_responses_call_whose_pricing_is_not_known_keeps_the_read_unreported(guardrail, submit, host):
     counts = await recorded(guardrail, submit, LEFT_ALONE[host], responses_usage(100, 40, 0))
     assert counts == (100, 0, 0, 130)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answering_model", ["gpt-oss-120b", "mistral-large", "openai/gpt-4o-mini"])
+async def test_a_responses_call_another_model_answered_for_claude_on_azure_keeps_the_read_unreported(
+        guardrail, submit, answering_model):
+    names = {"litellm_model_name": "azure_ai/claude-haiku-4-5", "custom_llm_provider": "azure_ai"}
+    await guardrail.async_post_call_success_hook(
+        data=guardrail_data(model="caller-alias", custom_llm_provider="azure_ai", call_type="aresponses",
+                            upstream_model=answering_model),
+        user_api_key_dict=make_key_dict(),
+        response=GuardrailResponse(response_id="resp_1", usage=responses_usage(100, 40, 0), hidden_params=names))
+    args = submitted_args(submit)
+    assert tuple(args[name] for name in COUNTS) == (100, 0, 0, 130)
 
 
 @pytest.mark.asyncio

@@ -407,9 +407,13 @@ These calls need a write-scope key (`rev_sk_`), like every other outcome call. A
 
 ```python
 from revenium_middleware import (
-    get_conversion_funnel, get_job, get_job_roi, get_job_transactions,
-    get_job_transactions_page, get_job_types, iter_job_transactions,
-    list_job_outcome_metrics, list_jobs,
+    get_conversion_funnel, get_job, get_job_cost_breakdown,
+    get_job_cost_composition, get_job_cost_detail, get_job_roi,
+    get_job_roi_totals, get_job_transactions, get_job_transactions_page,
+    get_job_type_unit_economics, get_job_types, iter_job_transactions,
+    list_job_outcome_metrics, list_job_roi_trends, list_job_roi_types,
+    list_job_roi_by_type, list_job_type_unit_economics, list_jobs,
+    list_top_jobs_by_value,
 )
 
 page = list_jobs(job_type="loan_processing", execution_status="SUCCESS", size=50)
@@ -421,6 +425,11 @@ types = get_job_types()
 job_roi = get_job_roi("loan-app-12345")
 roi, call_count = job_roi["roi"], job_roi["transactionCount"]
 calls = get_job_transactions("loan-app-12345")["transactions"]  # every call, all pages
+
+for row in get_job_cost_breakdown(["loan-app-12345", "loan-app-12346"]):
+    print(row["agenticJobId"], row["tokenCost"], row["toolCost"], row["totalCost"])
+detail = get_job_cost_detail("loan-app-12345")
+print(detail["attributedCost"], detail["aiCallsTruncated"])
 
 for call in iter_job_transactions("loan-app-12345"):  # one page in memory at a time
     print(call["transactionId"])
@@ -437,6 +446,17 @@ rate = get_conversion_funnel(
     start_date="2026-09-01T00:00:00Z", end_date="2026-09-30T23:59:59Z",
 )["conversionRate"]
 
+october = {"start_date": "2026-10-01T00:00:00Z", "end_date": "2026-10-31T23:59:59Z"}
+totals = get_job_roi_totals(**october)
+print(totals["totalJobs"], totals["totalCost"], totals["totalValue"], totals["roi"])
+by_type = list_job_roi_by_type(job_types=["loan_processing", "claims"], **october)
+trend = list_job_roi_trends(job_type="loan_processing", **october)
+top_jobs = list_top_jobs_by_value(limit=10, **october)
+slices = get_job_cost_composition(**october)["slices"]
+filter_choices = list_job_roi_types()
+cost_per_unit = get_job_type_unit_economics("loan_processing", **october)["costPerUnit"]
+comparison = list_job_type_unit_economics(**october)
+
 facts = list_job_outcome_metrics("claim-8842", size=100)
 for fact in facts["content"]:
     print(fact["key"], fact["value"], fact["provenance"], fact["active"])
@@ -446,8 +466,11 @@ for fact in facts["content"]:
 - **Paging:** `list_jobs` returns `{"content": [...], "page": {...}}`; `page` is 0-based and only the filters you pass are sent.
 - **A job's transactions:** the API returns them a page at a time, as `{"transactions": [...], "hasMore": bool, "cursor": str | None}`. `get_job_transactions` reads every page and returns the whole job: a job of 1,000 calls or fewer takes one request and a 42,000-call job takes 42. What it returns is the last page as the API sent it, with `transactions` holding the calls of every page, so a top-level field the API adds to the page reaches you as on the last page. `iter_job_transactions` yields the same calls lazily, fetching the next page only when the last one is used up. `get_job_transactions_page` returns one page as the API sent it: omit `cursor` for the first page and, while `hasMore` is true, pass the returned `cursor` back unchanged (it is opaque; the API answers 400 `invalid cursor` to one it cannot read; it is `None` on the last page). `size` is the page size, which the API defaults to 1,000 and keeps within 1 to 1,000. The response has no total: the job's number of calls is `transactionCount` in `get_job_roi`. A jobs API that does not page yet answers every call in one response with neither `hasMore` nor `cursor`; all three functions read that first answer as the whole job.
 - **No partial lists:** a request that fails part way through raises, and so does a page whose `hasMore` is not true or false, a page that says `hasMore` without a new cursor string, a page that says no more but still carries a cursor, or an answer that is not a page of transactions (`OutcomeReportingError`), so `get_job_transactions` never returns part of a job as if it were all of it.
+- **What jobs cost:** `get_job_cost_breakdown` takes up to 100 job ids and returns one row per job, with `totalCost` split into `tokenCost`, `modalityCost` (image, video and audio calls) and `toolCost` (tool and human charges). A job with no counted call and no charge, and an id that names no job of the team, has no row, so match rows by `agenticJobId`. `get_job_cost_detail` lists one job's AI calls with their costs, at most 5,000 (`aiCallsTruncated` is true when there are more), and the overhead its job type declares. Its `attributedCost` leaves out tool and human charges and can differ from the `totalCost` of `get_job_roi`.
+- **ROI across jobs:** `get_job_roi_totals`, `list_job_roi_by_type`, `list_job_roi_trends`, `list_top_jobs_by_value` and `get_job_cost_composition` cover a window of time, and `get_job_type_unit_economics` and `list_job_type_unit_economics` give what a unit of work of a registered job type cost in one. Job counts cover the jobs created in the window. Costs cover the AI calls and charges dated in it, whenever the job was created, so `totalJobs` can be 0 beside a cost; only `list_top_jobs_by_value` is limited to jobs created in the window. `get_job_cost_composition` has no slice for declared overhead, and `list_job_type_unit_economics` does not return the cost of job types that are not registered, which the API sends in a response header. `start_date` and `end_date` are required, inclusive ISO 8601 instants at most 366 days apart. `roi` is in percent, and the costs in `list_job_roi_trends` and `list_top_jobs_by_value` are AI calls only. `list_job_roi_types` takes no window: it lists the job types to filter by, including registered ones that no job has used.
+- **Platform release:** the two cost reads and the eight reads in the previous point need platform release 2.31.0 or later. An earlier one refuses them with `httpx.HTTPStatusError`. Those that return a list raise `OutcomeReportingError` if the API answers with JSON that is not a list.
 - **A job's metric facts:** `list_job_outcome_metrics` returns one page of the facts recorded with `append_outcome_metrics()` or `metrics=`, as `{"content": [...], "page": {...}}`, each fact as the platform recorded it (`key`, `value`, `provenance`, `recordedBy`, `source`, `recordedAt`, `active`, `reason`). `page` is 0-based and `size` is at most 100; a larger size is served as 100. A superseded fact stays listed with `active` false. Facts are listed by the time the platform recorded them, so a correction is not guaranteed to list after the fact it replaced, and a fact recorded between two page reads can shift the later pages so one fact repeats and another is skipped: to read every fact exactly once, read all pages after writes to the job have stopped. A job with no facts returns `content == []`.
-- **Missing job:** a job that does not exist raises `httpx.HTTPStatusError` (404).
+- **Missing job:** a job that does not exist raises `httpx.HTTPStatusError` (404), except in `get_job_cost_breakdown`, which leaves it out.
 - **Team and retries:** team resolution and the retry knobs work as for `get_outcome_history()`.
 
 ### Outcome Exceptions
@@ -1219,6 +1242,13 @@ error reason and error code. Both the guardrail and the deprecated callback reco
 
 **Streamed Perplexity calls are stored at token price.** On LiteLLM 1.110 and later, a streamed Perplexity call through the gateway is stored at token price, because LiteLLM writes its own bill over Perplexity's figure on a stream and keeps no copy of Perplexity's charge that the gateway can read. On LiteLLM 1.105.7 a streamed call is stored at Perplexity's cost, except a stream that arrives without a readable cost, which is stored at LiteLLM's own token estimate. Both leave out Perplexity's request and search fees, so recorded spend for these calls is far too low, and budgets and spending caps on it trip late: in the SDK's test fixture the stored figure is 0.000009 against the 0.00876 Perplexity charged, about 970 times low. Unstreamed Perplexity calls through the gateway are stored at Perplexity's cost.
 
+**Pass-through routes.** With `default_on: true` and `post_call` among its modes, `ReveniumGuardrail` records a successful call through a LiteLLM pass-through route, such as Claude Code pointed at `<proxy>/anthropic`, once, streamed or not, also while the deprecated callback is still configured. Without those settings, do not count on the guardrail to record these calls.
+
+- **Measured:** `/anthropic/v1/messages`, `/openai/v1/chat/completions` and Gemini's `generateContent` and `streamGenerateContent` under `/gemini`, on LiteLLM 1.94.0, 1.105.7 and 1.115.1, against local stand-ins for the providers. **Not measured:** every other provider, such as `/vertex_ai` and `/bedrock`; check that their calls appear in Revenium before you rely on them.
+- **Streams.** On LiteLLM 1.94.0 and 1.105.7 a streamed `/anthropic` call is recorded only when the gateway calls `api.anthropic.com` itself, not another address set in `ANTHROPIC_API_BASE`; 1.115.1 reads both. A streamed OpenAI chat call needs `"stream_options": {"include_usage": true}`: without it OpenAI sends no token counts, and the record carries LiteLLM's own estimate, which can be far too low.
+- **Whose limits.** LiteLLM does not show the limit check the request headers of these calls. With spending limits on and `pre_call` among the guardrail's modes, a call is therefore checked and recorded as the owner and team of its key, and the subscriber and organization headers are ignored: a call on a key with no owner, such as a key several people share, is recorded without a person, unless the key's own metadata names one (an `email`), in which case every call on that key is checked and recorded as that person. A person or organization that the caller names in the request body's `metadata` (a `headers` mapping there) is still read by the limit check, and the call is then checked and recorded as them. With limits off, or without `pre_call`, no limit is checked on these calls and the record names the person and organization in those headers. The other `x-revenium-*` headers, such as the agent, reach the record but not the limit check. An unstreamed call to a pass-through endpoint whose own configuration lists `guardrails` is recorded without any of these headers, limits on or off.
+- **Counted once or twice.** A call to `/anthropic` is recorded under the `request-id` of Anthropic's answer, the id Claude Code also reports, so a call that both report is counted once while the shared call id described below is on, as it is by default, and the guardrail has `pre_call` among its modes. Without either, the record carries the answer's own id and the call is counted twice. Two cases are still counted twice: an unstreamed call to an endpoint whose own configuration lists `guardrails`, and an `/anthropic` or `/gemini` call that your application also records with this SDK. Let only one of the two report those.
+
 **Speech and transcription are not metered by the gateway.** `ReveniumGuardrail` checks spending caps before a `/v1/audio/speech` or `/v1/audio/transcriptions` call, but sends no usage record when the call succeeds, because LiteLLM does not hand a successful audio call to the guardrail. That spend is not recorded under the gateway caller and does not count toward the caller's budgets or spending caps. A gateway process that also imports `revenium_middleware.openai` records OpenAI audio calls, but without the caller's attribution. A failed audio call is recorded as a failed call with no cost. The gateway has no `/v1/audio/translations` route. To meter audio today, call OpenAI from your own code with the OpenAI integration (see [Audio](#audio)).
 
 **Budget enforcement** reuses the SDK's own circuit breaker, so a proxy enforces
@@ -1358,8 +1388,8 @@ Tags never set the organization, subscriber, subscription, agentic job or trace 
 those are billing identity and trace grouping, and keep coming from headers and the
 virtual key.
 
-**Organization caps and the organization header.** By default the
-`x-revenium-organization-name` header (and the retired `x-revenium-organization-id`)
+**Organization caps and the organization header.** By default, except as described
+under "Pass-through routes" above, the `x-revenium-organization-name` header (and the retired `x-revenium-organization-id`)
 wins over the calling virtual key's team alias, for the budget check and the record
 alike. That means anyone holding a team's key can send another organization's name
 and move their spend off their own organization's cap: the call is checked against,
@@ -1404,7 +1434,9 @@ characters.
 owner of the virtual key it used, which is right when every person has their own key.
 When several people share one key, have each client send
 `x-revenium-subscriber-email` (and optionally `x-revenium-subscriber-id`) naming the
-person making the call. Per-person and department budgets are looked up by that email,
+person making the call. Pass-through routes ignore both headers while spending limits
+are on (see "Pass-through routes" above).
+Per-person and department budgets are looked up by that email,
 so without it a shared key's calls all count against its owner, and a blocked
 developer keeps getting through on the owner's budget. A call that sends someone
 else's email without an id carries no id at all, rather than the key's
@@ -1438,7 +1470,7 @@ for the deprecated callback on pass-through routes). The owner is
 the email LiteLLM has for the key's user, with no id, or the LiteLLM user id when there
 is no email; an id the owner sends beside their own email is dropped. The credential
 name is the key's alias in LiteLLM. A key with no owner still takes the subscriber from
-the call. The setting takes the same values as the
+the call, except as described under "Pass-through routes" above. The setting takes the same values as the
 organization pin above; an unrecognised value leaves it off and logs a warning at
 startup, and the guardrail also warns at startup when limits are enforced and the
 setting was never set. Set it to `false` to keep the default without that warning. The
@@ -1467,10 +1499,9 @@ Before you turn it on:
   for other members, and to change a user's email, with the administrators you trust to
   set who a key counts as. LiteLLM's admin-viewer and organization-admin roles include
   changing their own email.
-- **Pass-through routes.** A gateway on the deprecated callback needs LiteLLM 1.97.0 or
-  later for the setting to hold on pass-through routes such as `/anthropic/v1/messages`.
-  On `/anthropic` and `/openai` pass-through calls, a gateway whose guardrail does the
-  recording checks limits but does not yet record usage. LiteLLM runs no guardrail on
+- **Pass-through routes.** A gateway on the deprecated callback, or on the guardrail with
+  spending limits off, needs LiteLLM 1.97.0 or later for the setting to hold on
+  pass-through routes such as `/anthropic/v1/messages`. LiteLLM runs no guardrail on
   some other pass-through calls, such as a `/vllm` call to a model in the gateway's own
   list, so no limit is checked there.
 - **Claude Code's own reporting.** When Claude Code also reports its usage to Revenium and
@@ -1530,13 +1561,10 @@ export ANTHROPIC_BASE_URL=https://proxy.example.com
 ```
 
 LiteLLM also offers an Anthropic pass-through at `<proxy>/anthropic/v1/messages`, and
-its own API reference recommends that route over `/v1/messages`. The shared identifier
-is minted only on `/v1/messages`. A proxy serving the pass-through route hands the
-provider's response straight back, so nothing is minted there, no `request-id` of ours
-is returned, and the counter described below stays silent on that route by design.
-The flag will appear to be on and the calls will keep being counted twice, with
-nothing in the proxy log to say why. If your Claude Code base URL ends in
-`/anthropic`, drop that suffix.
+its own API reference recommends that route over `/v1/messages`. The guardrail records
+those calls too, under the provider's own `request-id`, but its limit check does not see
+their headers; "Pass-through routes" above lists what differs. The counter described
+below does not cover that route.
 
 Only the guardrail mints. A proxy still on the deprecated callback alone gets no
 identifier and keeps reporting two records, which is one more reason to migrate.
@@ -1621,6 +1649,10 @@ key replaces the subscriber headers on both. Two differences: an embedding sent 
 and a blank value in one of these headers counts as absent on the embedding, while the
 callback's chat row keeps it as sent, so a blank `x-revenium-trace-id` beside
 `x-claude-code-session-id` gives the embedding the session id and the chat row the blank.
+
+If your gateway has pass-through traffic, read "Pass-through routes" above first: with
+spending limits on, the guardrail ignores the subscriber and organization headers of
+those calls.
 
 To migrate, delete the callbacks entry and add the `guardrails` block above:
 
@@ -2672,6 +2704,10 @@ Set `REVENIUM_CB_FAIL_MODE=closed` to refuse calls until at least one rule fetch
 
 When Revenium cannot read a limit's spend, it keeps sending the limit with `spendUnread` set and, when it still holds an earlier figure, `spendReadAt`. A limit whose last-read figure is over the limit blocks in either mode, and `spend_read_at` on the exception says when that figure was read. With `closed`, a call a `BLOCK` limit covers and is not known to be over is refused with `Request blocked by Revenium enforcement rule: <name>. Its spend could not be read and REVENIUM_CB_FAIL_MODE=closed.`, for as long as the last rules read carries the mark (a failed rules read keeps the previous rules, mark included); with `open` it is judged as before. Shadow-mode and warn-only limits never refuse, a per-person limit still judges each person on their own spend, and department budgets are not refused this way.
 
+A budget that gives each person their own number (`ownNumbersOnly`) can also arrive with no per-person reading: its `groupBreakdown` is null or left out, without `spendUnread`. With `closed`, a call that names a subscriber and that such a `BLOCK` budget covers is refused with the same message, and `threshold` is `None`; a call that names nobody goes through. The refusal lasts until a later rules read brings the per-person rows, so it can outlast one polling interval when that read fails. With `open` both go through. An empty `groupBreakdown` without `spendUnread` is not refused.
+
+While rules reads fail, a limit stops blocking when its budget period ends. A person whose own amount is $0 is the exception: with `open` and with `closed`, they stay blocked after the period ends, with no time limit, until a rules read succeeds and no longer has them at $0. `resets_at` on that exception can then be in the past. `REVENIUM_BYPASS=true` lifts the block, along with every other limit; with `open`, so does restarting a process that has no `REVENIUM_CACHE_DIR` snapshot. With `REVENIUM_CACHE_DIR` set, the block survives a restart, and a raised amount takes effect only once a process runs long enough to complete a rules read: a script that makes one call and exits can stay blocked until another process completes one or, with `open`, the saved files are deleted (with `closed`, a process with no saved files refuses its calls until its first rules read completes). A $0 that applies to the current period only is held the same way, because the SDK cannot tell it from a lasting one: that person can stay blocked into a period in which they have money again. The block still ends with the period for a call that names the person only by subscriber id, with no email, and for a call that names nobody, made with a Member's or Department Admin's key.
+
 ### Shadow Mode
 
 Rules with `shadowMode: true` are observe-and-log: they are skipped by `check_enforcement`. Use shadow mode on the server side to audit a rule before flipping it to enforce.
@@ -2773,6 +2809,8 @@ The metering client is normally built from the environment when
 available later (a secrets-vault bootstrap, framework settings hooks, import
 ordering), you don't need to restart: as soon as `REVENIUM_METERING_API_KEY`
 appears in the environment, the next metered call picks it up automatically.
+An address set before that with `initialize_metering(base_url=...)` is kept and
+used for that key.
 You can also configure programmatically at any time:
 
 ```python
@@ -2780,19 +2818,29 @@ import revenium_middleware
 
 revenium_middleware.initialize_metering(
     api_key="hak_your_key",                    # defaults to REVENIUM_METERING_API_KEY
-    base_url="https://api.revenium.ai",        # defaults to REVENIUM_METERING_BASE_URL
+    base_url="https://api.revenium.ai",        # defaults to an address kept from an earlier call, else REVENIUM_METERING_BASE_URL
 )
 ```
 
 `initialize_metering()` returns `True` when metering is enabled after the
-call; invoke it with no arguments to re-read the environment. For a malformed
+call; invoke it with no arguments to re-read the environment.
+
+An address passed while there is no valid key is kept for the first valid key,
+whether that key appears in the environment or is passed in a later call without
+`base_url`. Once a valid key has been accepted, a call that changes the key must
+pass `base_url` again, or the environment's address or the default is used. A
+call with no arguments, or with `api_key=None` and no address, drops a kept
+address.
+
+For a malformed
 key it returns `False` and logs one warning, which never contains the key: your
 AI calls go on, and their usage is not recorded until a valid key is set. One
 exception: with spending limits on and `REVENIUM_CB_FAIL_MODE=closed`, AI calls
 are refused while no limits have loaded for the current address and team.
 Spending limits are not updated while the process-wide key is malformed. After
 a malformed key passed to `initialize_metering()`, a key that appears in the
-environment is not picked up; call `initialize_metering()` again.
+environment is not picked up; call `initialize_metering()` again with a valid
+key; an address passed with the malformed key need not be repeated.
 
 #### Metering Several Customers in One Process
 

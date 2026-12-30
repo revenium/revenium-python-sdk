@@ -42,8 +42,12 @@ against litellm 1.101.0):
   this class meters from ``async_log_success_event``, the ``CustomLogger``
   surface the logging dispatch does reach. A streamed ``/v1/responses`` call
   (``aresponses``, what Codex CLI speaks) ends the same way, so it is metered
-  there too. That method is gated to exactly these two streamed call types,
-  because LiteLLM calls it for every completed request.
+  there too.
+
+``async_log_success_event`` also meters pass-through calls, plain or streamed,
+for the guardrail that owns metering (``_meters_pass_through``). LiteLLM calls
+that method for every completed request, so it is gated to those calls and the
+two streamed call types above.
 
 ``tests/test_litellm/test_proxy_guardrail_streaming.py`` pins every part of
 that contract, including the arming step itself.
@@ -90,6 +94,7 @@ if sys.version_info < (3, 10):  # pragma: no cover - guarded at import time
     )
 
 import collections
+import contextvars
 import datetime
 import importlib.metadata
 import logging
@@ -145,7 +150,7 @@ from .._gemini_images import (
     without_image_tokens,
 )
 from ._health_check import is_litellm_health_check, note_health_check_skipped
-from ._metering_owner import register_metering_guardrail
+from ._metering_owner import is_metering_owner, register_metering_guardrail
 from ._routed_provider import routed_provider
 from .middleware import (
     _KEY_ALIAS,
@@ -174,6 +179,7 @@ from .middleware import (
     read_shared_call_id,
     record_shared_call_id,
     resolve_transaction_id,
+    sources_led_by_an_answering_azure_model,
     stream_requested,
     trace_fields_from_headers,
 )
@@ -257,9 +263,7 @@ def _note_missing_shared_call_id():
     )
 
 
-# The LiteLLM call type both Anthropic-shaped routes carry, one of the two
-# ``async_log_success_event`` meters (the set is
-# ``_STREAMED_CALL_TYPES_METERED_FROM_THE_LOGGING_EVENT``). A literal rather than
+# The LiteLLM call type both Anthropic-shaped routes carry. A literal rather than
 # ``litellm.types.utils.CallTypes.anthropic_messages``: importing the vendor
 # enum here would let a rename break proxy startup, which is a worse failure
 # than a missed row. ``test_proxy_guardrail_streaming`` asserts the two still
@@ -292,6 +296,17 @@ _STREAMED_CALL_TYPES_METERED_HERE = frozenset(
 # (``_meters_logged_request``), so taking another call type out of it also
 # needs the gate in ``async_log_success_event`` widened to that call type.
 _STREAMED_CALL_TYPES_A_NON_OWNER_METERS = _STREAMED_CALL_TYPES_METERED_HERE - {_RESPONSES_CALL_TYPE}
+
+_PASS_THROUGH_CALL_TYPE = "pass_through_endpoint"
+
+# LiteLLM runs the logging event of a stream in a copy of the request's context,
+# and hands that event the provider's response headers only on some releases.
+_streamed_answer_request_id = contextvars.ContextVar("revenium_streamed_answer_request_id", default=None)
+
+# LiteLLM shows the pre-call hook of a pass-through call no request headers, and
+# shows them to the logging event, so without this the limit check and the
+# record would name different people. Set only while limits are enforced.
+_checked_pass_through_caller = contextvars.ContextVar("revenium_checked_pass_through_caller", default=None)
 
 # How many recently metered calls the duplicate guard remembers. Each entry is
 # one short id, so this costs a few hundred kilobytes and covers far more calls
@@ -708,7 +723,8 @@ def _meter_identity(response, shared_call_id=None, request_transaction_id=None):
 
     Args:
         shared_call_id: The id this process minted for this request, when the
-            shared call id is on. It outranks the provider's own response id
+            shared call id is on, or the provider's ``request-id`` on a
+            pass-through call. It outranks the provider's own response id
             because that id never reaches Claude Code, so a row keyed on it can
             never collide with the telemetry row the customer is billed twice
             for.
@@ -1689,6 +1705,10 @@ class ReveniumGuardrail(CustomGuardrail):
                 usage_metadata, model=None, provider=_cap_check_provider(data),
                 job_type=self._recorded_job_type(data, headers, metadata, user_api_key_dict),
             )
+            if call_type == _PASS_THROUGH_CALL_TYPE and _limits_are_enforced():
+                _checked_pass_through_caller.set(
+                    {field: usage_metadata.get(field) for field in ("subscriber", "organization_name")}
+                )
         except BudgetExceededError as error:
             logger.warning(
                 "ReveniumGuardrail: rule '%s' breached (%s/%s) -- blocking",
@@ -1745,11 +1765,14 @@ class ReveniumGuardrail(CustomGuardrail):
             when the shared call id is not live here, when there is no response,
             or when no id this process minted is on the request. ``None`` leaves
             LiteLLM's own headers untouched, which is what keeps the provider's
-            ``request-id`` intact on the pass-through route.
+            ``request-id`` intact on the pass-through route. That id is kept
+            for the call's record (``_received_request_id``).
         """
         try:
             if not self._shared_id_active or response is None:
                 return None
+            provider_headers = _as_mapping(getattr(response, "headers", None))
+            _streamed_answer_request_id.set(provider_headers.get("request-id"))
             call_id = read_shared_call_id(data, self._shared_id_active)
             if not call_id:
                 return None
@@ -1928,11 +1951,11 @@ class ReveniumGuardrail(CustomGuardrail):
             # the billed input count.
             logging_obj = data.get("litellm_logging_obj")
             model_call_details = getattr(logging_obj, "model_call_details", None)
-            upstream_sources = (
+            upstream_sources = sources_led_by_an_answering_azure_model(model_call_details, (
                 getattr(response, "_hidden_params", None),
                 model_call_details,
                 data.get("litellm_params"),
-            )
+            ))
             completion_args = self._completion_args(
                 data=data,
                 headers=headers,
@@ -1990,8 +2013,33 @@ class ReveniumGuardrail(CustomGuardrail):
             is True
         )
 
+    def _received_request_id(self, response_obj, is_streamed):
+        """The provider's ``request-id`` for a pass-through answer, or ``None`` when the shared call id is off.
+
+        LiteLLM hands that header on to the caller, and Claude Code reports the
+        call under it. A plain answer keeps it in its hidden params, because
+        LiteLLM can log the call before it runs the response-headers hook.
+        """
+        if not self._shared_id_active:
+            return None
+        if is_streamed:
+            return _streamed_answer_request_id.get()
+        provider_headers = _as_mapping(getattr(response_obj, "_hidden_params", None)).get("additional_headers")
+        return _as_mapping(provider_headers).get("llm_provider-request-id")
+
+    def _meters_pass_through(self, logging_obj, response_obj, is_streamed):
+        """Whether the logging event is where a pass-through call is recorded.
+
+        Only a model's answer carries usage; a list of models does not. LiteLLM
+        also runs the post-call hook, which records the call, on an unstreamed
+        call to an endpoint whose own configuration lists guardrails.
+        """
+        if not is_metering_owner(self) or getattr(response_obj, "usage", None) is None:
+            return False
+        return is_streamed or not getattr(logging_obj, "passthrough_guardrails_config", None)
+
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        """Meter a streamed Anthropic-route or Responses call, which no other hook sees.
+        """Meter a streamed Anthropic-route or Responses call, or a pass-through call, which no other hook sees.
 
         ``/v1/messages`` with ``stream: true`` is the one route where LiteLLM
         never calls ``async_post_call_success_hook``: the vendor arms
@@ -2008,6 +2056,9 @@ class ReveniumGuardrail(CustomGuardrail):
         bridges through ``litellm.acompletion``, and a row here would be its
         second.
 
+        A pass-through call, such as one to ``/anthropic/v1/messages``, is
+        metered here plain or streamed (``_meters_pass_through``).
+
         LiteLLM calls this for **every** completed request, so the route gate is
         load-bearing: without it, every call already metered by the post-call
         hook would get a second row. The duplicate guard behind the gate is the
@@ -2023,26 +2074,29 @@ class ReveniumGuardrail(CustomGuardrail):
                 flag and ``litellm_call_id`` at the top level, with metadata
                 under ``litellm_params`` rather than at the top level as a
                 guardrail hook receives it.
-            response_obj: The response LiteLLM assembled from the finished
-                stream, carrying the full usage totals.
+            response_obj: The response LiteLLM built from the plain answer or
+                the finished stream, carrying the full usage totals.
             start_time: When the call started.
-            end_time: When the stream completed.
+            end_time: When the call completed.
         """
         try:
             if is_litellm_health_check(kwargs.get("litellm_params")):
                 note_health_check_skipped("guardrail")
                 return
             call_type = kwargs.get("call_type")
-            if (
-                call_type not in _STREAMED_CALL_TYPES_METERED_FROM_THE_LOGGING_EVENT
-                or not stream_requested(kwargs)
-            ):
-                return
+            is_streamed = stream_requested(kwargs)
             litellm_params = _as_mapping(kwargs.get("litellm_params"))
+            logging_obj = litellm_params.get("litellm_logging_obj")
+            is_pass_through = call_type == _PASS_THROUGH_CALL_TYPE
+            if is_pass_through:
+                if not self._meters_pass_through(logging_obj, response_obj, is_streamed):
+                    return
+            elif call_type not in _STREAMED_CALL_TYPES_METERED_FROM_THE_LOGGING_EVENT or not is_streamed:
+                return
             if call_type == _RESPONSES_CALL_TYPE and not self._meters_logged_request(call_type, litellm_params):
                 return
             logger.debug(
-                "ReveniumGuardrail.async_log_success_event fired for a streamed %s call",
+                "ReveniumGuardrail.async_log_success_event meters a %s call",
                 call_type,
             )
             metadata = _as_mapping(litellm_params.get("metadata"))
@@ -2065,6 +2119,10 @@ class ReveniumGuardrail(CustomGuardrail):
             transaction_id = self._stream_transaction_id(
                 shared_call_id, _request_transaction_id(meter_key)
             )
+            if is_pass_through:
+                transaction_id, _ = _meter_identity(
+                    response_obj, self._received_request_id(response_obj, is_streamed), transaction_id
+                )
 
             if not self._metered_calls.claim(meter_key):
                 logger.debug(
@@ -2113,13 +2171,14 @@ class ReveniumGuardrail(CustomGuardrail):
                 upstream_sources=upstream_sources,
                 # Known from the gate above, rather than re-derived from hidden
                 # params that this path does not always carry.
-                is_streamed=True,
+                is_streamed=is_streamed,
                 reported_cost=served_perplexity_cost_fields(response_obj, usage, litellm_params, kwargs),
+                generated_images=response_image_count(response_obj, kwargs) if is_pass_through else None,
             )
             self._submit(completion_args, "success")
         except Exception as error:
             logger.error(
-                "ReveniumGuardrail: streamed Anthropic metering failed (%s: %s)",
+                "ReveniumGuardrail: metering from the logging event failed (%s: %s)",
                 type(error).__name__,
                 error,
             )
@@ -2139,9 +2198,8 @@ class ReveniumGuardrail(CustomGuardrail):
         The first link is the same as the post-call hook's and outranks
         everything: the id this proxy minted for the request and handed back as
         the ``request-id`` response header. Claude Code copies that header onto
-        its own usage record, and this is the only route Claude Code speaks, so
-        a streamed row filed under anything else can never collide with the
-        telemetry row the customer is billed twice for.
+        its own usage record, so a streamed row filed under anything else can
+        never collide with the telemetry row the customer is billed twice for.
 
         Args:
             shared_call_id: The minted id, or ``None`` when the flag is off or
@@ -2438,6 +2496,7 @@ class ReveniumGuardrail(CustomGuardrail):
             **trace_fields,
             "middleware_source": "GUARDRAIL",
         }
+        completion_args.update(_checked_pass_through_caller.get() or {})
         completion_args.update(reported_cost or {})
         extra_body = merge_extra_body(None, _job_fields(headers, key_metadata))
         return _BuiltRecord(completion_args, extra_body, main_usage.billed_passes, pass_request(data), image_output)

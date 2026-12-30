@@ -209,10 +209,13 @@ from .agentic_outcomes import AgenticOutcomeClient, AgenticOutcomeSettings  # no
 # Public job-context surface (BACK-777)
 from .job_context import JobContext  # noqa: E402
 from .job_history import (  # noqa: E402
-    JobOutcomeAmendment, get_conversion_funnel, get_job, get_job_roi,
-    get_job_transactions, get_job_transactions_page, get_job_types,
+    JobOutcomeAmendment, get_conversion_funnel, get_job,
+    get_job_cost_breakdown, get_job_cost_composition, get_job_cost_detail,
+    get_job_roi, get_job_roi_totals, get_job_transactions,
+    get_job_transactions_page, get_job_type_unit_economics, get_job_types,
     get_outcome_history, iter_job_transactions, list_job_outcome_metrics,
-    list_jobs,
+    list_job_roi_trends, list_job_roi_types, list_job_roi_by_type,
+    list_job_type_unit_economics, list_jobs, list_top_jobs_by_value,
 )
 from .job_type_economics import (  # noqa: E402
     Baseline, BaselineProvenance, BaselineThroughputPeriod,
@@ -298,6 +301,18 @@ __all__ = [
     # A large job's transactions, page by page (FRONT-4528)
     "get_job_transactions_page",
     "iter_job_transactions",
+    # What a list of jobs cost, and one job call by call (BACK-8436)
+    "get_job_cost_breakdown",
+    "get_job_cost_detail",
+    # ROI across a team's jobs, and what a job type's unit of work cost (BACK-8437)
+    "get_job_roi_totals",
+    "list_job_roi_by_type",
+    "list_job_roi_trends",
+    "list_top_jobs_by_value",
+    "get_job_cost_composition",
+    "list_job_roi_types",
+    "get_job_type_unit_economics",
+    "list_job_type_unit_economics",
     "OutcomeNotReportedError",
     "OutcomeAmendConflictError",
     "PeriodFactEntry",

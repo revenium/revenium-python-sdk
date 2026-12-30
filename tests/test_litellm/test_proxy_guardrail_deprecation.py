@@ -279,6 +279,8 @@ class TestDeprecation:
         assert "ReveniumGuardrail" in message
         assert "twice" in message
         assert "README" in message
+        assert "everything" not in message
+        assert "Pass-through routes" in message
 
     def test_instantiation_also_logs(self, caplog):
         """A proxy usually runs with warnings suppressed; its operator reads logs."""

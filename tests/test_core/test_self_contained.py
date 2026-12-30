@@ -30,6 +30,12 @@ EXPECTED_ALL = {
     "get_job_transactions_page", "iter_job_transactions",
     # BACK-7504: a job's outcome metric values, read back
     "list_job_outcome_metrics",
+    # BACK-8436: what a list of jobs cost, and one job call by call
+    "get_job_cost_breakdown", "get_job_cost_detail",
+    # BACK-8437: ROI across a team's jobs, and what a job type's unit of work cost
+    "get_job_roi_totals", "list_job_roi_by_type", "list_job_roi_trends",
+    "list_top_jobs_by_value", "get_job_cost_composition", "list_job_roi_types",
+    "get_job_type_unit_economics", "list_job_type_unit_economics",
     # BACK-2746: job-type economics, baselines and period facts
     "OutcomeMetricProvenance", "PeriodFactEntry", "Baseline",
     "BaselineProvenance", "JobTypeEconomics", "JobTypeMetricDirection",

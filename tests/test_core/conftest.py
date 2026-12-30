@@ -372,6 +372,16 @@ class RecordingMeter:
 @pytest.fixture()
 def recording_meters():
     """Two recording metering addresses, A and B; both stop when the test ends."""
+    yield from _two_meters_until_the_test_ends()
+
+
+@pytest.fixture()
+def more_recording_meters():
+    """Two further addresses, for a test that must tell four apart."""
+    yield from _two_meters_until_the_test_ends()
+
+
+def _two_meters_until_the_test_ends():
     meters = (RecordingMeter(), RecordingMeter())
     yield meters
     for meter in meters:

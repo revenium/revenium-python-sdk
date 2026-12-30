@@ -1,7 +1,7 @@
 """Which LiteLLM upstreams fold the cache into ``prompt_tokens`` (BACK-4162).
 
-LiteLLM's Bedrock routes (Converse, invoke, mantle) and its Vertex AI Claude
-route build ``prompt_tokens`` as uncached input plus cache read plus cache
+LiteLLM's Bedrock routes (Converse, invoke, mantle) and its Vertex AI and
+``azure_ai`` Claude routes build ``prompt_tokens`` as uncached input plus cache read plus cache
 write, exactly as its direct Anthropic route does. Left gross, the cache is
 billed twice: once at the input rate and again at the cache rates. Gemini on
 Vertex AI is not Claude, so it is left as LiteLLM built it. On Bedrock the
@@ -32,6 +32,10 @@ requires_litellm = pytest.mark.skipif(
                    "litellm_model_name": "bedrock/invoke/anthropic.claude-3-5-haiku-20241022-v1:0"},),
                  id="bedrock-invoke-litellm-model-name"),
     pytest.param(({"custom_llm_provider": "vertex_ai", "model": VERTEX_CLAUDE},), id="vertex-claude"),
+    pytest.param(({"custom_llm_provider": "azure_ai", "model": "claude-haiku-4-5"},), id="azure-ai-claude"),
+    pytest.param(({"custom_llm_provider": "azure_ai", "model": "Claude-Haiku-4-5"},), id="azure-ai-upper-case"),
+    pytest.param(({"custom_llm_provider": "azure_ai", "litellm_model_name": "azure_ai/claude-haiku-4-5"},),
+                 id="azure-ai-litellm-model-name"),
     pytest.param(({"custom_llm_provider": "BEDROCK", "model": "US.ANTHROPIC.CLAUDE-HAIKU-4-5"},), id="upper-case"),
     pytest.param(({"custom_llm_provider": "bedrock"}, {"litellm_model_name": "bedrock/" + BEDROCK_CLAUDE}),
                  id="model-on-a-later-source"),
@@ -40,13 +44,17 @@ requires_litellm = pytest.mark.skipif(
     pytest.param((None, {"custom_llm_provider": "vertex_ai"}, {"model": VERTEX_CLAUDE}),
                  id="missing-source-skipped"),
 ])
-def test_claude_on_bedrock_and_vertex_folds(sources):
+def test_claude_on_a_hosting_provider_folds(sources):
     assert prompt_tokens_fold_cache(*sources) is True
 
 
 @pytest.mark.parametrize("sources", [
     pytest.param(({"custom_llm_provider": "vertex_ai", "model": "gemini-2.5-flash-lite"},), id="vertex-gemini"),
     pytest.param(({"custom_llm_provider": "bedrock"},), id="bedrock-without-a-model"),
+    pytest.param(({"custom_llm_provider": "azure_ai", "model": "gpt-oss-120b"},), id="azure-ai-gpt-oss"),
+    pytest.param(({"custom_llm_provider": "azure_ai", "model": "model_router/model-router"},), id="azure-ai-model-router"),
+    pytest.param(({"custom_llm_provider": "azure_ai"},), id="azure-ai-without-a-model"),
+    pytest.param(({"custom_llm_provider": "azure", "model": "claude-named-deployment"},), id="azure-openai-named-claude"),
     pytest.param(({"custom_llm_provider": "openai", "model": "claude-proxy-alias"},), id="openai-named-claude"),
 ])
 def test_non_claude_models_on_the_same_providers_stay_gross(sources):

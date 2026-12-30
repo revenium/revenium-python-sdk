@@ -1,9 +1,11 @@
 """A local Anthropic Messages upstream for driving real LiteLLM calls offline.
 
-Serves ``/v1/messages`` plain and streamed on a loopback port, answering with
-the usage block the server was started with, so a test exercises LiteLLM's own
-Anthropic transformation (the one that folds cache tokens into
-``prompt_tokens`` and nests the cache-write split) instead of ``mock_response``.
+Serves ``/v1/messages`` plain and streamed, and an empty model list to any GET,
+on a loopback port. Every answer has a ``request-id`` header of its own, as the
+live API's do. A message carries the usage block the server was started with, so
+a test exercises LiteLLM's own Anthropic transformation (the one that folds
+cache tokens into ``prompt_tokens`` and nests the cache-write split) instead of
+``mock_response``.
 A streamed answer carries the ``cache_creation`` split on ``message_start``
 only, never on ``message_delta``, which is what the live API sends.
 
@@ -71,6 +73,9 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        self._send("application/json", json.dumps({"data": [], "has_more": False}).encode())
+
     def do_POST(self):
         length = int(self.headers.get("content-length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
@@ -83,6 +88,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send(self, content_type, payload):
         self.send_response(200)
+        self.send_header("request-id", "req_" + uuid.uuid4().hex)
         self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(payload)))
         self.end_headers()

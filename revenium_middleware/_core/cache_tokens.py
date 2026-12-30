@@ -156,8 +156,8 @@ def billable_input_tokens(
     that provider set lives in isotope's ``AiMetricsCosted`` SQL. Anthropic is
     deliberately absent from both, which is why the SDK must remove Claude's
     overlap itself, exactly once per record: here for the LiteLLM rows (client
-    and gateway), for direct Anthropic and for Claude on Bedrock or Vertex AI,
-    and through ``prompt_folds_claude_cache`` for the OpenAI client's records
+    and gateway), for direct Anthropic and for Claude on Bedrock, Vertex AI or
+    Microsoft Foundry (``azure_ai``), and through ``prompt_folds_claude_cache`` for the OpenAI client's records
     of a gateway serving Claude. On Bedrock the cache is also removed for every
     call ``prompt_tokens_fold_cache`` answers True for, whatever the model is
     called, except the read of an in-Region GPT or Grok id, which callers leave
@@ -187,13 +187,14 @@ def warn_usage_counts_contradict(prompt_tokens: int, cache_read_tokens: int, cac
 
 
 ANTHROPIC_MESSAGES_CALL_TYPE = "anthropic_messages"
+FOUNDRY_UPSTREAM = "azure_ai"
 
 # LiteLLM ``custom_llm_provider`` values whose usage conversion folds the cache
 # buckets into ``prompt_tokens`` *and* whose rows the platform stores as sent.
 # Anthropic-shaped usage is the one usage shape Revenium never normalizes
 # server-side (see billable_input_tokens), so it is the overlap this row
 # removes: here for direct Anthropic, and in ``_CLAUDE_HOSTING_PROVIDERS``
-# for Claude on Bedrock and Vertex AI, plus the Bedrock conversions that build
+# for Claude on Bedrock, Vertex AI and ``azure_ai``, plus the Bedrock conversions that build
 # the same shape whatever the model is named. The only OpenAI-shaped overlap
 # removed is the read on ``_BEDROCK_OPENAI_SHAPED_ROUTES``, unless the id is an
 # in-Region GPT or Grok one.
@@ -201,7 +202,7 @@ _CACHE_FOLDING_PROVIDERS = frozenset({"anthropic", "anthropic_text"})
 
 # Providers that fold the same way when the model they serve is Claude, or, on
 # Bedrock, when LiteLLM's own routing picked a conversion that folds: its Vertex
-# AI Claude route and its Bedrock Converse, invoke-Nova and invoke-Anthropic
+# AI and ``azure_ai`` Claude routes and its Bedrock Converse, invoke-Nova and invoke-Anthropic
 # conversions all build ``prompt_tokens`` as uncached input plus cache read plus
 # cache write. Gemini on Vertex AI is reported gross by Google and left as
 # LiteLLM built it, though the platform nets only some Gemini rows.
@@ -210,7 +211,7 @@ _CACHE_FOLDING_PROVIDERS = frozenset({"anthropic", "anthropic_text"})
 # (``bedrock/mantle/<model>`` reports ``bedrock``). Only Claude is netted there:
 # the platform nets the OpenAI-shaped Mantle rows itself, so netting them here
 # as well would take the read out twice (BACK-6110, BACK-6099).
-_CLAUDE_HOSTING_PROVIDERS = frozenset({"bedrock", "bedrock_mantle", "vertex_ai"})
+_CLAUDE_HOSTING_PROVIDERS = frozenset({FOUNDRY_UPSTREAM, "bedrock", "bedrock_mantle", "vertex_ai"})
 
 # Only the top-level fields LiteLLM fills with the deployment it called.
 _MODEL_FIELDS = ("model", "litellm_model_name")
@@ -335,18 +336,21 @@ def prompt_tokens_fold_cache(*sources):
     LiteLLM only ever serves from an Anthropic-shaped upstream, and covers a
     surface carrying the call type but no provider.
 
-    On ``vertex_ai`` the model decides as well: Claude there is folded like
-    Anthropic (BACK-4162), anything else is not. On ``bedrock`` Claude is folded
-    by name, and any other model is folded when LiteLLM's own routing for it
+    On ``vertex_ai`` and ``azure_ai`` the model's name decides as well: one that
+    contains ``claude`` is folded like Anthropic (BACK-4162, BACK-5800), any other is not.
+    On ``bedrock`` Claude is folded by name, and any other model is folded when LiteLLM's own routing for it
     builds usage with a conversion that counts the cache inside the prompt
     (BACK-5780): an application inference profile ARN, Nova, and the
     OpenAI-compatible runtime routes (BACK-6110). ``cache_read_the_sdk_takes_out``
     then says whether the read comes out here. On ``bedrock_mantle`` only Claude is
     folded. The model is the first top-level ``model`` or ``litellm_model_name`` on
-    any source, both filled by LiteLLM with the deployment it called. The caller's alias, in the
-    request body, its metadata or a gateway's non-streamed ``response.model``,
-    is never handed in by a gateway hook, so it cannot turn a Gemini
-    or Bedrock Mantle GPT deployment's count into a netted one.
+    any source, both normally filled by LiteLLM with the deployment it called. On ``azure_ai``, because
+    LiteLLM can leave the requested model in ``_hidden_params``, another comes first: in client mode the
+    answer's, when it is not Claude, else the fallback's own, when the entry LiteLLM walked names one and the
+    client can tell which entry answered; in the guardrail's post-call hook and the callback's success hook
+    the one in LiteLLM's call details, when it is not Claude. The caller's alias, in the request body, its
+    metadata or a gateway's non-streamed ``response.model``, is never handed in by a gateway hook, so it
+    cannot turn a Gemini or Bedrock Mantle GPT deployment's count into a netted one.
 
     With nothing to read, the prompt count stays as LiteLLM built it: reporting
     a gross count costs the cache overlap twice for Anthropic only, while

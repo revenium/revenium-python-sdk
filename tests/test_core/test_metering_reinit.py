@@ -6,11 +6,13 @@ import-order accidents) were silently ignored forever, and there was no
 programmatic configuration API at all.
 """
 import logging
+import threading
 from collections import OrderedDict
 from unittest.mock import MagicMock
 
 import pytest
 from leaked_key_parts import FAKE_KEY, SCOPED_FAKE_KEY, leaked_key_parts
+from test_core.test_metering_address import DROPPED_PART_WARNING
 
 import revenium_middleware
 from revenium_middleware import _core
@@ -299,3 +301,248 @@ def test_a_malformed_environment_key_read_while_the_retry_builds_wins(unconfigur
 
     has_client = metering.process_client() is not None
     assert not has_client
+
+
+# --- an address set in code is kept until a key arrives ---------------------------
+
+
+@pytest.fixture()
+def addresses_without_a_live_default(unconfigured_client, two_addresses):
+    """Addresses A and B, with the SDK's default address replaced by A, so no fault can reach the live one."""
+    in_code, _in_environment = two_addresses
+    unconfigured_client.setattr(metering, "DEFAULT_METERING_BASE_URL", in_code.meter_url)
+    return two_addresses
+
+
+def key_appears_and_records(monkeypatch):
+    monkeypatch.setenv("REVENIUM_METERING_API_KEY", SCOPED_FAKE_KEY)
+    record_one_ai_call_and_one_tool_event()
+
+
+@pytest.mark.parametrize("key_in_code", [None, "  "], ids=["no-api-key", "blank-api-key"])
+def test_a_key_that_appears_later_records_at_the_address_set_in_code(
+    unconfigured_client, addresses_without_a_live_default, key_in_code
+):
+    in_code, _in_environment = addresses_without_a_live_default
+
+    enabled = metering.initialize_metering(api_key=key_in_code, base_url=in_code.meter_url)
+    key_appears_and_records(unconfigured_client)
+
+    under_the_key_that_appeared = sent_only_under(in_code, SCOPED_FAKE_KEY)
+    assert enabled is False
+    assert request_counts(addresses_without_a_live_default) == [2, 0]
+    assert under_the_key_that_appeared
+
+
+def test_a_later_address_replaces_the_one_kept_for_a_missing_key(
+    unconfigured_client, addresses_without_a_live_default
+):
+    in_code, in_environment = addresses_without_a_live_default
+
+    metering.initialize_metering(base_url=in_environment.meter_url)
+    metering.initialize_metering(base_url=in_code.meter_url)
+    key_appears_and_records(unconfigured_client)
+
+    assert request_counts(addresses_without_a_live_default) == [2, 0]
+
+
+@pytest.mark.parametrize(
+    "setup", ["no-address", "not-http", "unreadable-port", "address-then-no-argument-call"],
+    ids=["no-address", "not-http", "unreadable-port", "address-then-no-argument-call"],
+)
+def test_the_environment_address_is_used_when_no_usable_address_was_set_in_code(
+    unconfigured_client, addresses_without_a_live_default, setup
+):
+    in_code, in_environment = addresses_without_a_live_default
+    results = []
+
+    if setup == "no-address":
+        unconfigured_client.setenv("REVENIUM_METERING_BASE_URL", in_code.meter_url)
+        results.append(metering.initialize_metering())
+        unconfigured_client.setenv("REVENIUM_METERING_BASE_URL", in_environment.meter_url)
+    elif setup == "not-http":
+        results.append(metering.initialize_metering(base_url="localhost:9"))
+    elif setup == "unreadable-port":
+        results.append(metering.initialize_metering(base_url="http://127.0.0.1:not-a-port"))
+    else:
+        results.append(metering.initialize_metering(base_url=in_code.meter_url))
+        results.append(metering.initialize_metering())
+    key_appears_and_records(unconfigured_client)
+
+    assert not any(results)
+    assert request_counts(addresses_without_a_live_default) == [0, 2]
+
+
+def test_a_malformed_key_that_appears_first_does_not_lose_the_address_set_in_code(
+    unconfigured_client, addresses_without_a_live_default, sdk_log_lines
+):
+    in_code, _in_environment = addresses_without_a_live_default
+    metering.initialize_metering(base_url=in_code.meter_url)
+
+    unconfigured_client.setenv("REVENIUM_METERING_API_KEY", malformed_key())
+    record_one_ai_call_and_one_tool_event()
+    counts_while_malformed = request_counts(addresses_without_a_live_default)
+    key_appears_and_records(unconfigured_client)
+
+    warnings = not_recorded_warnings(sdk_log_lines)
+    assert counts_while_malformed == [0, 0]
+    assert request_counts(addresses_without_a_live_default) == [2, 0]
+    assert warnings == 1
+
+
+@pytest.mark.parametrize("middle", ["none", "blank-key", "malformed-key"],
+                         ids=["none", "blank-key", "malformed-key"])
+@pytest.mark.parametrize(
+    "first", ["no-key", "malformed-key-in-code", "malformed-key-in-environment"],
+    ids=["no-key", "malformed-key-in-code", "malformed-key-in-environment"],
+)
+def test_a_key_passed_later_without_an_address_records_at_the_address_set_in_code(
+    unconfigured_client, addresses_without_a_live_default, first, middle
+):
+    in_code, _in_environment = addresses_without_a_live_default
+    if first == "malformed-key-in-environment":
+        unconfigured_client.setenv("REVENIUM_METERING_API_KEY", malformed_key())
+    first_key = malformed_key() if first == "malformed-key-in-code" else None
+    metering.initialize_metering(api_key=first_key, base_url=in_code.meter_url)
+    if middle != "none":
+        metering.initialize_metering(api_key="  " if middle == "blank-key" else malformed_key("other"))
+
+    metering.initialize_metering(api_key=SCOPED_FAKE_KEY)
+    record_one_ai_call_and_one_tool_event()
+
+    under_the_good_key = sent_only_under(in_code, SCOPED_FAKE_KEY)
+    assert request_counts(addresses_without_a_live_default) == [2, 0]
+    assert under_the_good_key
+
+
+def test_an_address_passed_with_the_key_replaces_the_kept_one(addresses_without_a_live_default):
+    in_code, in_environment = addresses_without_a_live_default
+    metering.initialize_metering(base_url=in_code.meter_url)
+
+    metering.initialize_metering(api_key=SCOPED_FAKE_KEY, base_url=in_environment.meter_url)
+    record_one_ai_call_and_one_tool_event()
+
+    assert request_counts(addresses_without_a_live_default) == [0, 2]
+
+
+@pytest.mark.parametrize("junk_address", [None, "localhost:9"], ids=["no-address", "junk-address"])
+def test_an_address_that_did_not_come_from_code_is_never_kept(
+    unconfigured_client, addresses_without_a_live_default, junk_address
+):
+    _in_code, in_environment = addresses_without_a_live_default
+    unconfigured_client.delenv("REVENIUM_METERING_BASE_URL")
+    metering.initialize_metering(api_key=malformed_key(), base_url=junk_address)
+
+    unconfigured_client.setenv("REVENIUM_METERING_BASE_URL", in_environment.meter_url)
+    metering.initialize_metering(api_key=SCOPED_FAKE_KEY)
+    record_one_ai_call_and_one_tool_event()
+
+    assert request_counts(addresses_without_a_live_default) == [0, 2]
+
+
+@pytest.mark.parametrize("malformed_first", [False, True], ids=["no-key", "malformed-key-in-code"])
+def test_a_query_dropped_from_the_address_set_in_code_is_warned_about_once(
+    unconfigured_client, addresses_without_a_live_default, sdk_log_lines, malformed_first
+):
+    in_code, _in_environment = addresses_without_a_live_default
+    metering.initialize_metering(
+        api_key=malformed_key() if malformed_first else None, base_url=f"{in_code.meter_url}?tenant=1"
+    )
+
+    if malformed_first:
+        metering.initialize_metering(api_key=SCOPED_FAKE_KEY)
+    else:
+        unconfigured_client.setenv("REVENIUM_METERING_API_KEY", SCOPED_FAKE_KEY)
+    record_one_ai_call_and_one_tool_event()
+
+    warnings = sum(DROPPED_PART_WARNING in line for line in sdk_log_lines)
+    lines_with_the_query = sum("tenant" in line for line in sdk_log_lines)
+    assert (warnings, lines_with_the_query) == (1, 0)
+    assert request_counts(addresses_without_a_live_default) == [2, 0]
+
+
+# --- another thread sets an address while a key is being set ----------------------
+
+
+@pytest.fixture()
+def four_addresses(unconfigured_client, addresses_without_a_live_default, more_recording_meters):
+    """The address set in code, a newer one set in code, the environment's and the SDK's default."""
+    in_code, in_environment = addresses_without_a_live_default
+    newer_in_code, default = more_recording_meters
+    unconfigured_client.setattr(metering, "DEFAULT_METERING_BASE_URL", default.meter_url)
+    return in_code, newer_in_code, in_environment, default
+
+
+def run_on_another_thread_during_the_next(monkeypatch, step, setup_call):
+    """The next time ``metering.<step>`` is called, another thread first runs ``setup_call`` to its end."""
+    real_step = getattr(metering, step)
+
+    def step_with_a_setup_call_first(*args):
+        monkeypatch.setattr(metering, step, real_step)
+        other = threading.Thread(target=setup_call, daemon=True)
+        other.start()
+        other.join(10)
+        assert not other.is_alive(), "the other thread waited for this one"
+        return real_step(*args)
+
+    monkeypatch.setattr(metering, step, step_with_a_setup_call_first)
+
+
+@pytest.mark.parametrize("address_kept_before", [True, False], ids=["address-kept", "nothing-kept"])
+def test_a_newer_address_set_in_code_while_a_key_is_being_set_wins(
+    unconfigured_client, four_addresses, address_kept_before
+):
+    in_code, newer_in_code, _in_environment, _default = four_addresses
+    if address_kept_before:
+        metering.initialize_metering(base_url=in_code.meter_url)
+    run_on_another_thread_during_the_next(
+        unconfigured_client, "_build_metering_client",
+        lambda: metering.initialize_metering(base_url=newer_in_code.meter_url),
+    )
+
+    enabled = metering.initialize_metering(api_key=SCOPED_FAKE_KEY)
+    record_one_ai_call_and_one_tool_event()
+
+    under_the_key = sent_only_under(newer_in_code, SCOPED_FAKE_KEY)
+    assert enabled is True
+    assert request_counts(four_addresses) == [0, 2, 0, 0]
+    assert under_the_key
+
+
+def test_an_environment_key_picked_up_while_a_key_is_being_set_does_not_lose_the_address_set_in_code(
+    unconfigured_client, four_addresses
+):
+    in_code, _newer_in_code, _in_environment, _default = four_addresses
+    metering.initialize_metering(base_url=in_code.meter_url)
+    picked_up = []
+
+    def first_ai_call_after_the_environment_key_appears():
+        unconfigured_client.setenv("REVENIUM_METERING_API_KEY", f"{SCOPED_FAKE_KEY}_environment")
+        picked_up.append(metering.process_client() is not None)
+
+    run_on_another_thread_during_the_next(
+        unconfigured_client, "_build_metering_client", first_ai_call_after_the_environment_key_appears
+    )
+
+    metering.initialize_metering(api_key=SCOPED_FAKE_KEY)
+    record_one_ai_call_and_one_tool_event()
+
+    under_the_key_in_code = sent_only_under(in_code, SCOPED_FAKE_KEY)
+    assert picked_up == [True]
+    assert request_counts(four_addresses) == [2, 0, 0, 0]
+    assert under_the_key_in_code
+
+
+def test_a_newer_address_set_in_code_while_a_malformed_key_is_checked_is_kept(unconfigured_client, four_addresses):
+    _in_code, newer_in_code, _in_environment, _default = four_addresses
+    run_on_another_thread_during_the_next(
+        unconfigured_client, "key_is_usable",
+        lambda: metering.initialize_metering(base_url=newer_in_code.meter_url),
+    )
+
+    enabled = metering.initialize_metering(api_key=malformed_key())
+    metering.initialize_metering(api_key=SCOPED_FAKE_KEY)
+    record_one_ai_call_and_one_tool_event()
+
+    assert enabled is False
+    assert request_counts(four_addresses) == [0, 2, 0, 0]
